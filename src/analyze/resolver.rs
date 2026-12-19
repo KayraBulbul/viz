@@ -1,0 +1,4324 @@
+use crate::analyze::{
+    rust_crate_context, ExtractedFile, ImportKind, RawCall, RawDef, RawImport, RustCrateContext,
+    RustWorkspaceInfo,
+};
+use crate::schema::{Confidence, Edge, LanguageFamily, Node, SymbolKind};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+const MAX_HEURISTIC_TARGETS: usize = 8;
+const MAX_REEXPORT_DEPTH: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SimpleModTarget {
+    mod_path: String,
+    exp_root: Option<String>,
+    min_attr_seg: usize,
+    has_inline_variant: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ReexportedModTarget {
+    mod_path: String,
+    exp_root: Option<String>,
+    min_attr_seg: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RustPathAttrEntry {
+    file_variants: Vec<String>,
+    has_inline_variant: bool,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedNode {
+    id: String,
+    file_path: String,
+    file_stem: String,
+    name: String,
+    qualified_name: String,
+    container: Option<String>,
+    module_scope: String,
+    lexical_parent_range: Option<(usize, usize)>,
+    kind: SymbolKind,
+    line: usize,
+    col: usize,
+    is_exported: bool,
+    is_main: bool,
+    start_byte: usize,
+    end_byte: usize,
+}
+
+enum ImportLookup {
+    Matched(Vec<(usize, Confidence)>),
+    ExternalImport,
+    NotImported,
+}
+
+enum PyLookup {
+    Found(Vec<usize>),
+    ExternalReexport,
+    NotFound,
+}
+
+type VisitKey = (usize, String, String);
+
+pub fn resolve_graph(
+    files: &[ExtractedFile],
+    rust_ws: &RustWorkspaceInfo,
+) -> (Vec<Node>, Vec<Edge>, Vec<String>) {
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut indexed: Vec<IndexedNode> = Vec::new();
+    let mut file_nodes: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
+    let mut by_name: HashMap<(LanguageFamily, String), Vec<usize>> = HashMap::new();
+    let mut by_qualified: HashMap<(LanguageFamily, String), Vec<usize>> = HashMap::new();
+    let mut by_container_and_name: HashMap<(LanguageFamily, String, String), Vec<usize>> =
+        HashMap::new();
+    let mut by_module_path: HashMap<(LanguageFamily, String), Vec<usize>> = HashMap::new();
+    let mut by_file_path: HashMap<String, usize> = HashMap::with_capacity(files.len());
+    let mut by_class_name: HashMap<(LanguageFamily, String), Vec<usize>> = HashMap::new();
+    let mut python_packages: HashSet<String> = HashSet::new();
+    let mut rust_contexts: Vec<Option<RustCrateContext>> = Vec::with_capacity(files.len());
+    let mut rust_aliased_names: HashSet<String> = HashSet::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+
+    for (file_idx, file) in files.iter().enumerate() {
+        by_file_path.insert(file.path.clone(), file_idx);
+        if file.language.family() == LanguageFamily::Rust {
+            for imp in &file.imports {
+                if imp.is_aliased {
+                    rust_aliased_names.insert(imp.local_name.clone());
+                }
+            }
+        }
+    }
+
+    for (file_idx, file) in files.iter().enumerate() {
+        let family = file.language.family();
+
+        if family == LanguageFamily::Python
+            && (file.path == "__init__.py" || file.path.ends_with("/__init__.py"))
+        {
+            let pkg_dir = file
+                .path
+                .strip_suffix("/__init__.py")
+                .unwrap_or("")
+                .to_string();
+            python_packages.insert(pkg_dir);
+        }
+
+        let rust_ctx = if family == LanguageFamily::Rust {
+            Some(rust_crate_context(
+                &file.path,
+                &rust_ws.manifest_dirs,
+                &by_file_path,
+            ))
+        } else {
+            None
+        };
+        rust_contexts.push(rust_ctx);
+
+        let norm_mod = normalize_module_path(&file.path, family);
+        by_module_path
+            .entry((family, norm_mod))
+            .or_default()
+            .push(file_idx);
+
+        let mut classes_in_file: HashSet<String> = HashSet::new();
+        for cls in file.class_bases.keys() {
+            classes_in_file.insert(cls.clone());
+        }
+
+        let stem = module_stem(&file.path, family);
+        for def in &file.defs {
+            let id = make_unique_id(&file.path, def, &mut used_ids);
+            let idx = indexed.len();
+            nodes.push(Node {
+                id: id.clone(),
+                name: def.name.clone(),
+                qualified_name: def.qualified_name.clone(),
+                kind: def.kind,
+                file: Some(file.path.clone()),
+                line: def.line,
+                end_line: def.end_line,
+                col: def.col,
+                signature: def.signature.clone(),
+                is_entry_point: false,
+                external: false,
+            });
+            indexed.push(IndexedNode {
+                id,
+                file_path: file.path.clone(),
+                file_stem: stem.clone(),
+                name: def.name.clone(),
+                qualified_name: def.qualified_name.clone(),
+                container: def.container.clone(),
+                module_scope: def.module_scope.clone(),
+                lexical_parent_range: def.lexical_parent_range,
+                kind: def.kind,
+                line: def.line,
+                col: def.col,
+                is_exported: def.is_exported,
+                is_main: def.is_main,
+                start_byte: def.start_byte,
+                end_byte: def.end_byte,
+            });
+            file_nodes[file_idx].push(idx);
+            by_name
+                .entry((family, def.name.clone()))
+                .or_default()
+                .push(idx);
+            by_qualified
+                .entry((family, def.qualified_name.clone()))
+                .or_default()
+                .push(idx);
+            if let Some(ref container) = def.container {
+                classes_in_file.insert(container.clone());
+                by_container_and_name
+                    .entry((family, container.clone(), def.name.clone()))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+
+        for cls in classes_in_file {
+            by_class_name
+                .entry((family, cls))
+                .or_default()
+                .push(file_idx);
+        }
+    }
+
+    // Synthetic module entry nodes for scripting languages with top-level calls.
+    let mut module_node_ids: Vec<Option<String>> = vec![None; files.len()];
+    for (file_idx, file) in files.iter().enumerate() {
+        if !file.allow_module_entry {
+            continue;
+        }
+        let has_top_level_call = file
+            .calls
+            .iter()
+            .any(|call| find_enclosing_def(&file_nodes[file_idx], &indexed, call.byte).is_none());
+        if has_top_level_call {
+            let id = format!("{}::<module>:1", file.path);
+            let family = file.language.family();
+            nodes.push(Node {
+                id: id.clone(),
+                name: "<module>".to_string(),
+                qualified_name: format!("{}::<module>", file.path),
+                kind: SymbolKind::Function,
+                file: Some(file.path.clone()),
+                line: 1,
+                end_line: file.line_count,
+                col: 1,
+                signature: format!("<module {}>", file.path),
+                is_entry_point: false,
+                external: false,
+            });
+            indexed.push(IndexedNode {
+                id: id.clone(),
+                file_path: file.path.clone(),
+                file_stem: module_stem(&file.path, family),
+                name: "<module>".to_string(),
+                qualified_name: format!("{}::<module>", file.path),
+                container: None,
+                module_scope: String::new(),
+                lexical_parent_range: None,
+                kind: SymbolKind::Function,
+                line: 1,
+                col: 1,
+                is_exported: true,
+                is_main: true,
+                start_byte: 0,
+                end_byte: usize::MAX,
+            });
+            module_node_ids[file_idx] = Some(id);
+        }
+    }
+
+    // Infer `explicit_root_file` for Rust submodules when both `<crate_dir>/lib.rs` and
+    // `<crate_dir>/main.rs` exist: if a top-level module name is declared exclusively in one
+    // crate root, bind its submodules to that root so `main.rs`'s `#[path]` or items never leak
+    // into `lib.rs` modules (and vice versa).
+    for (file_idx, file) in files.iter().enumerate() {
+        let Some(rctx) = rust_contexts[file_idx].as_ref() else {
+            continue;
+        };
+        if rctx.explicit_root_file.is_some() || rctx.is_crate_root_file {
+            continue;
+        }
+        let lib_path = join_slash(&rctx.crate_dir, "lib.rs");
+        let main_path = join_slash(&rctx.crate_dir, "main.rs");
+        let (Some(&lib_fidx), Some(&main_fidx)) =
+            (by_file_path.get(&lib_path), by_file_path.get(&main_path))
+        else {
+            continue;
+        };
+        let rel = if rctx.crate_dir.is_empty() {
+            file.path.as_str()
+        } else if let Some(stripped) = file.path.strip_prefix(&format!("{}/", rctx.crate_dir)) {
+            stripped
+        } else {
+            continue;
+        };
+        let top_seg = rel.split('/').next().unwrap_or("");
+        let top_mod = top_seg.strip_suffix(".rs").unwrap_or(top_seg);
+        if top_mod.is_empty() {
+            continue;
+        }
+        let norm_file_mod = normalize_module_path(&file.path, LanguageFamily::Rust);
+        let root_owns_file = |root_fidx: usize| -> bool {
+            let root_dir = rust_contexts[root_fidx]
+                .as_ref()
+                .map(|c| c.child_mod_dir.as_str())
+                .unwrap_or("");
+            files[root_fidx].declared_mods.iter().any(|dm| {
+                if !dm.module_scope.is_empty() {
+                    return false;
+                }
+                if dm.name == top_mod && !dm.has_unconditional_path_attr {
+                    return true;
+                }
+                dm.path_attrs.iter().any(|attr_path| {
+                    let target = resolve_relative_rust_path_attr(root_dir, attr_path);
+                    norm_file_mod == target
+                        || norm_file_mod.starts_with(&format!("{target}/"))
+                        || target.rsplit_once('/').is_some_and(|(p, _)| {
+                            p != root_dir
+                                && (root_dir.is_empty() || p.starts_with(&format!("{root_dir}/")))
+                                && norm_file_mod
+                                    .strip_prefix(&format!("{p}/"))
+                                    .and_then(|r| r.split('/').next())
+                                    .is_some_and(|child| {
+                                        by_module_path
+                                            .get(&(LanguageFamily::Rust, target.clone()))
+                                            .is_some_and(|fs| {
+                                                fs.iter().any(|&f| {
+                                                    files[f].declared_mods.iter().any(|d| {
+                                                        d.module_scope.is_empty()
+                                                            && (d.name == child
+                                                                || d.path_attrs.iter().any(|a| {
+                                                                    let t =
+                                                                        resolve_relative_rust_path_attr(
+                                                                            p, a,
+                                                                        );
+                                                                    norm_file_mod == t
+                                                                        || norm_file_mod
+                                                                            .starts_with(&format!(
+                                                                                "{t}/"
+                                                                            ))
+                                                                }))
+                                                    })
+                                                })
+                                            })
+                                    })
+                        })
+                })
+            })
+        };
+        let in_lib = root_owns_file(lib_fidx);
+        let in_main = root_owns_file(main_fidx);
+        if in_lib && !in_main {
+            if let Some(rc) = rust_contexts[file_idx].as_mut() {
+                rc.explicit_root_file = Some(lib_path);
+            }
+        } else if in_main && !in_lib {
+            if let Some(rc) = rust_contexts[file_idx].as_mut() {
+                rc.explicit_root_file = Some(main_path);
+            }
+        }
+    }
+
+    // Precompute all `#[path]` / `#[cfg_attr(..., path = "...")]` module declarations so lookups
+    // in `resolve_rust_absolute_path` and `resolve_rust_simple_mod_targets` are O(1).
+    let mut rust_path_attr_map: HashMap<VisitKey, RustPathAttrEntry> = HashMap::new();
+    let mut rust_path_attr_names: HashSet<String> = HashSet::new();
+    for (file_idx, file) in files.iter().enumerate() {
+        let Some(rctx) = rust_contexts[file_idx].as_ref() else {
+            continue;
+        };
+        if file.declared_mods.iter().all(|dm| dm.path_attrs.is_empty()) {
+            continue;
+        }
+        let file_parent = Path::new(&file.path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("");
+        let mut mod_keys: HashSet<(String, String)> = HashSet::new();
+        for dm in &file.declared_mods {
+            if !dm.path_attrs.is_empty() {
+                mod_keys.insert((dm.module_scope.clone(), dm.name.clone()));
+            }
+        }
+        for (mod_scope, mod_name) in mod_keys {
+            let scope_dir = join_slash(&rctx.child_mod_dir, &mod_scope.replace("::", "/"));
+            let (primary_dir, secondary_dir) = if mod_scope.is_empty() && file_parent != scope_dir {
+                (file_parent, Some(scope_dir.as_str()))
+            } else if file_parent != scope_dir {
+                (scope_dir.as_str(), Some(file_parent))
+            } else {
+                (scope_dir.as_str(), None)
+            };
+
+            let mut results = Vec::new();
+            let mut saw_any_path_attr = false;
+            let mut include_default_fallback = false;
+            let mut has_inline_variant = false;
+            for dm in &file.declared_mods {
+                if dm.module_scope != mod_scope || dm.name != mod_name {
+                    continue;
+                }
+                if dm.is_inline {
+                    has_inline_variant = true;
+                    continue;
+                }
+                if dm.path_attrs.is_empty() {
+                    if saw_any_path_attr || dm.is_cfg_gated {
+                        include_default_fallback = true;
+                    }
+                    continue;
+                }
+                saw_any_path_attr = true;
+                if !dm.has_unconditional_path_attr {
+                    include_default_fallback = true;
+                }
+                for attr_path in &dm.path_attrs {
+                    let cand1 = resolve_relative_rust_path_attr(primary_dir, attr_path);
+                    if rust_mod_exists_in(&by_module_path, &by_file_path, &cand1) {
+                        if !results.contains(&cand1) {
+                            results.push(cand1);
+                        }
+                        continue;
+                    }
+                    if let Some(sec) = secondary_dir {
+                        let cand2 = resolve_relative_rust_path_attr(sec, attr_path);
+                        if rust_mod_exists_in(&by_module_path, &by_file_path, &cand2)
+                            && !results.contains(&cand2)
+                        {
+                            results.push(cand2);
+                        }
+                    }
+                }
+            }
+            if saw_any_path_attr && include_default_fallback {
+                let default_mod = join_slash(&scope_dir, &mod_name);
+                if rust_mod_exists_in(&by_module_path, &by_file_path, &default_mod)
+                    && !results.contains(&default_mod)
+                {
+                    results.push(default_mod);
+                }
+            }
+            if !results.is_empty() || has_inline_variant {
+                rust_path_attr_names.insert(mod_name.clone());
+                rust_path_attr_map.insert(
+                    (file_idx, mod_scope, mod_name),
+                    RustPathAttrEntry {
+                        file_variants: results,
+                        has_inline_variant,
+                    },
+                );
+            }
+        }
+    }
+
+    let ctx = ResolverCtx {
+        files,
+        indexed: &indexed,
+        file_nodes: &file_nodes,
+        by_name: &by_name,
+        by_qualified: &by_qualified,
+        by_container_and_name: &by_container_and_name,
+        by_module_path: &by_module_path,
+        by_file_path: &by_file_path,
+        by_class_name: &by_class_name,
+        python_packages: &python_packages,
+        rust_contexts: &rust_contexts,
+        rust_aliased_names: &rust_aliased_names,
+        rust_crates: &rust_ws.crate_srcs,
+        rust_path_attr_map: &rust_path_attr_map,
+        rust_path_attr_names: &rust_path_attr_names,
+        reexported_mod_cache: RefCell::new(HashMap::new()),
+        external_import_cache: RefCell::new(HashMap::new()),
+    };
+
+    let mut external_nodes: BTreeMap<String, Node> = BTreeMap::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut seen_edges: HashSet<(String, String, usize, usize)> = HashSet::new();
+
+    for (file_idx, file) in files.iter().enumerate() {
+        for call in &file.calls {
+            let enclosing_idx = find_enclosing_def(&file_nodes[file_idx], &indexed, call.byte);
+            let (caller_id, caller_container, caller_mod_scope) = match enclosing_idx {
+                Some(idx) => (
+                    indexed[idx].id.clone(),
+                    indexed[idx].container.as_deref(),
+                    indexed[idx].module_scope.as_str(),
+                ),
+                None => match &module_node_ids[file_idx] {
+                    Some(mod_id) => (mod_id.clone(), None, ""),
+                    None => continue,
+                },
+            };
+
+            let (resolved, known_external_import) =
+                ctx.resolve_call(file_idx, file, call, caller_container, caller_mod_scope);
+
+            if resolved.is_empty() {
+                let ext_label = format_external_label(call, known_external_import);
+                let ext_id = format!("ext::{ext_label}");
+                external_nodes
+                    .entry(ext_id.clone())
+                    .or_insert_with(|| Node {
+                        id: ext_id.clone(),
+                        name: call.callee_name.clone(),
+                        qualified_name: ext_label.clone(),
+                        kind: SymbolKind::External,
+                        file: None,
+                        line: 0,
+                        end_line: 0,
+                        col: 0,
+                        signature: ext_label,
+                        is_entry_point: false,
+                        external: true,
+                    });
+
+                let key = (caller_id.clone(), ext_id.clone(), call.line, call.col);
+                if seen_edges.insert(key) {
+                    edges.push(Edge {
+                        caller_id,
+                        callee_id: ext_id,
+                        file: file.path.clone(),
+                        line: call.line,
+                        col: call.col,
+                        confidence: Confidence::External,
+                    });
+                }
+            } else {
+                for (target_idx, confidence) in resolved {
+                    let callee_id = indexed[target_idx].id.clone();
+                    let key = (caller_id.clone(), callee_id.clone(), call.line, call.col);
+                    if seen_edges.insert(key) {
+                        edges.push(Edge {
+                            caller_id: caller_id.clone(),
+                            callee_id,
+                            file: file.path.clone(),
+                            line: call.line,
+                            col: call.col,
+                            confidence,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    edges.sort_by(|a, b| {
+        a.caller_id
+            .cmp(&b.caller_id)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.col.cmp(&b.col))
+            .then_with(|| a.callee_id.cmp(&b.callee_id))
+    });
+
+    // Entry-point detection over non-external project nodes.
+    let mut has_incoming: HashSet<&str> = HashSet::new();
+    for edge in &edges {
+        if edge.caller_id != edge.callee_id {
+            has_incoming.insert(edge.callee_id.as_str());
+        }
+    }
+
+    let mut entry_indices: Vec<usize> = Vec::new();
+    for (idx, info) in indexed.iter().enumerate() {
+        if info.is_main || !has_incoming.contains(info.id.as_str()) {
+            entry_indices.push(idx);
+        }
+    }
+
+    if entry_indices.is_empty() && !indexed.is_empty() {
+        let exported: Vec<usize> = indexed
+            .iter()
+            .enumerate()
+            .filter(|(_, info)| info.is_exported)
+            .map(|(i, _)| i)
+            .collect();
+        if !exported.is_empty() {
+            entry_indices = exported;
+        } else {
+            entry_indices = (0..indexed.len()).collect();
+        }
+    }
+
+    entry_indices.sort_by(|&a, &b| {
+        let ia = &indexed[a];
+        let ib = &indexed[b];
+        ib.is_main
+            .cmp(&ia.is_main)
+            .then_with(|| ib.is_exported.cmp(&ia.is_exported))
+            .then_with(|| ia.file_path.cmp(&ib.file_path))
+            .then_with(|| ia.line.cmp(&ib.line))
+            .then_with(|| ia.col.cmp(&ib.col))
+    });
+
+    let mut entry_points: Vec<String> = Vec::with_capacity(entry_indices.len());
+    for idx in entry_indices {
+        nodes[idx].is_entry_point = true;
+        entry_points.push(nodes[idx].id.clone());
+    }
+
+    nodes.extend(external_nodes.into_values());
+
+    (nodes, edges, entry_points)
+}
+
+struct ResolverCtx<'a> {
+    files: &'a [ExtractedFile],
+    indexed: &'a [IndexedNode],
+    file_nodes: &'a [Vec<usize>],
+    by_name: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
+    by_qualified: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
+    by_container_and_name: &'a HashMap<(LanguageFamily, String, String), Vec<usize>>,
+    by_module_path: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
+    by_file_path: &'a HashMap<String, usize>,
+    by_class_name: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
+    python_packages: &'a HashSet<String>,
+    rust_contexts: &'a [Option<RustCrateContext>],
+    rust_aliased_names: &'a HashSet<String>,
+    rust_crates: &'a HashMap<String, String>,
+    /// Precomputed `(file_idx, inline_scope, mod_name) -> RustPathAttrEntry` for Rust `mod`
+    /// declarations with `#[path = "..."]` / `#[cfg_attr(..., path = "...")]` attributes.
+    rust_path_attr_map: &'a HashMap<VisitKey, RustPathAttrEntry>,
+    /// Set of module names that have any `#[path]` declaration anywhere in the project (O(1) fast gate).
+    rust_path_attr_names: &'a HashSet<String>,
+    /// Memoizes `(file_idx, inline_scope, mod_name) -> Vec<ReexportedModTarget>` for Rust
+    /// module re-exports reached via named or chained glob imports.
+    reexported_mod_cache: RefCell<HashMap<VisitKey, Vec<ReexportedModTarget>>>,
+    /// Memoizes `(file_idx, scope, sym) -> bool` for `scope_has_external_named_import` at depth 0.
+    external_import_cache: RefCell<HashMap<VisitKey, bool>>,
+}
+
+impl<'a> ResolverCtx<'a> {
+    fn resolve_call(
+        &self,
+        file_idx: usize,
+        file: &ExtractedFile,
+        call: &RawCall,
+        caller_container: Option<&str>,
+        caller_mod_scope: &str,
+    ) -> (Vec<(usize, Confidence)>, bool) {
+        let family = file.language.family();
+
+        // 1. Receiver `self`/`Self`/`cls`/`this` or `super()` calls.
+        if let Some(qual) = call.qualifier.as_deref() {
+            let is_self_receiver = (call.is_method_call && matches!(qual, "self" | "cls" | "this"))
+                || (!call.is_method_call && qual == "Self");
+            if is_self_receiver {
+                return (
+                    self.resolve_self_call(
+                        file_idx,
+                        family,
+                        call,
+                        caller_container,
+                        caller_mod_scope,
+                    ),
+                    false,
+                );
+            }
+            if call.is_method_call && qual == "super" {
+                return (
+                    self.resolve_super_method(file_idx, family, call, caller_container),
+                    false,
+                );
+            }
+        }
+
+        // In Rust, `.method()` is ALWAYS a receiver method call.
+        if family == LanguageFamily::Rust && call.is_method_call {
+            return (
+                self.heuristic_method_fallback(family, &call.callee_name),
+                false,
+            );
+        }
+
+        // 2. Rust explicit module paths (`std::` -> external; `self::`/`super::`/`crate::` -> exact).
+        if family == LanguageFamily::Rust && !call.is_method_call {
+            if let Some(qual) = call.qualifier.as_deref() {
+                if is_rust_stdlib_path(qual) {
+                    return (Vec::new(), true);
+                }
+                if is_rust_relative_or_crate_path(qual) {
+                    let mut visited = HashSet::new();
+                    let (matches, conf) = self.resolve_rust_module_path(
+                        file_idx,
+                        file,
+                        qual,
+                        &call.callee_name,
+                        caller_mod_scope,
+                        0,
+                        &mut visited,
+                    );
+                    return (tag_matches(matches, conf), false);
+                }
+            }
+        }
+
+        // 3. Same-file lexical scope match.
+        if call.qualifier.is_none() && !call.is_method_call {
+            let same_file = self.same_file_in_scope(file_idx, call, caller_mod_scope);
+            if !same_file.is_empty() {
+                return (tag_matches(same_file, Confidence::Exact), false);
+            }
+            if family == LanguageFamily::Python {
+                let ctor = self.same_file_constructor(file_idx, &call.callee_name);
+                if !ctor.is_empty() {
+                    return (tag_matches(ctor, Confidence::Exact), false);
+                }
+            }
+        } else if let Some(qual) = call.qualifier.as_deref() {
+            let same_file_container = self.same_file_qualified(
+                file_idx,
+                family,
+                qual,
+                &call.callee_name,
+                caller_mod_scope,
+            );
+            if !same_file_container.is_empty() {
+                return (tag_matches(same_file_container, Confidence::Exact), false);
+            }
+        }
+
+        // 4. Import-guided cross-file resolution.
+        match self.resolve_via_imports(file_idx, file, family, call, caller_mod_scope) {
+            ImportLookup::Matched(matches) => {
+                return (matches, false);
+            }
+            ImportLookup::ExternalImport => {
+                return (Vec::new(), true);
+            }
+            ImportLookup::NotImported => {}
+        }
+
+        // 5. Rust local child module / inline module / workspace crate qualified calls (no `use`).
+        if family == LanguageFamily::Rust && !call.is_method_call {
+            if let Some(qual) = call.qualifier.as_deref() {
+                let mut visited = HashSet::new();
+                let (rust_hits, conf) = self.resolve_rust_unprefixed_path(
+                    file_idx,
+                    qual,
+                    &call.callee_name,
+                    caller_mod_scope,
+                    0,
+                    &mut visited,
+                );
+                if !rust_hits.is_empty() {
+                    return (tag_matches(rust_hits, conf), false);
+                }
+            }
+        }
+
+        // 6. Same-language qualified project match (single-segment Type::method or Class.method).
+        if let Some(qual) = call.qualifier.as_deref() {
+            let mut qual_matches: BTreeSet<usize> = BTreeSet::new();
+
+            if !qual.contains("::") && !qual.contains('.') {
+                for sep in ["::", "."] {
+                    let key = format!("{qual}{sep}{}", call.callee_name);
+                    if let Some(list) = self.by_qualified.get(&(family, key)) {
+                        qual_matches.extend(list.iter().copied());
+                    }
+                }
+                if let Some(list) = self.by_container_and_name.get(&(
+                    family,
+                    qual.to_string(),
+                    call.callee_name.clone(),
+                )) {
+                    qual_matches.extend(list.iter().copied());
+                }
+            }
+
+            if !call.is_method_call && family != LanguageFamily::Rust {
+                if let Some(candidates) = self.by_name.get(&(family, call.callee_name.clone())) {
+                    for &idx in candidates {
+                        let info = &self.indexed[idx];
+                        if info.kind != SymbolKind::Method && info.lexical_parent_range.is_none() {
+                            if !qual.contains("::") && !qual.contains('.') {
+                                if info.file_stem == qual {
+                                    qual_matches.insert(idx);
+                                }
+                            } else if path_matches_hint(&info.file_path, qual, family) {
+                                qual_matches.insert(idx);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !qual_matches.is_empty() {
+                let vec: Vec<usize> = qual_matches.into_iter().collect();
+                // Name-only unimported qualified lookup across the project is always Heuristic.
+                return (tag_matches(vec, Confidence::Heuristic), false);
+            }
+        }
+
+        // 7. Same-language project-wide heuristic fallback by symbol name and kind.
+        if call.is_method_call {
+            return (
+                self.heuristic_method_fallback(family, &call.callee_name),
+                false,
+            );
+        }
+
+        if call.qualifier.is_none() {
+            if let Some(candidates) = self.by_name.get(&(family, call.callee_name.clone())) {
+                let filtered: Vec<usize> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        self.indexed[i].kind != SymbolKind::Method
+                            && self.indexed[i].lexical_parent_range.is_none()
+                    })
+                    .collect();
+                if !filtered.is_empty() && filtered.len() <= MAX_HEURISTIC_TARGETS {
+                    return (
+                        filtered
+                            .into_iter()
+                            .map(|i| (i, Confidence::Heuristic))
+                            .collect(),
+                        false,
+                    );
+                }
+            }
+        }
+
+        // 8. Python project-wide class constructor heuristic fallback.
+        if family == LanguageFamily::Python && call.qualifier.is_none() {
+            if let Some(ctors) = self.by_container_and_name.get(&(
+                family,
+                call.callee_name.clone(),
+                "__init__".to_string(),
+            )) {
+                if !ctors.is_empty() && ctors.len() <= MAX_HEURISTIC_TARGETS {
+                    return (
+                        ctors
+                            .iter()
+                            .copied()
+                            .map(|i| (i, Confidence::Heuristic))
+                            .collect(),
+                        false,
+                    );
+                }
+            }
+        }
+
+        (Vec::new(), false)
+    }
+
+    fn heuristic_method_fallback(
+        &self,
+        family: LanguageFamily,
+        callee_name: &str,
+    ) -> Vec<(usize, Confidence)> {
+        if let Some(candidates) = self.by_name.get(&(family, callee_name.to_string())) {
+            let methods: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&i| self.indexed[i].kind == SymbolKind::Method)
+                .collect();
+            if !methods.is_empty() && methods.len() <= MAX_HEURISTIC_TARGETS {
+                return methods
+                    .into_iter()
+                    .map(|i| (i, Confidence::Heuristic))
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    fn resolve_self_call(
+        &self,
+        file_idx: usize,
+        family: LanguageFamily,
+        call: &RawCall,
+        caller_container: Option<&str>,
+        caller_mod_scope: &str,
+    ) -> Vec<(usize, Confidence)> {
+        if let Some(container) = caller_container {
+            // 1a. Same file, same container, SAME module scope -> Exact.
+            let same_scope: Vec<usize> = self.file_nodes[file_idx]
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let info = &self.indexed[i];
+                    info.name == call.callee_name
+                        && info.kind == SymbolKind::Method
+                        && info.container.as_deref() == Some(container)
+                        && info.module_scope == caller_mod_scope
+                })
+                .collect();
+            if !same_scope.is_empty() {
+                return tag_matches(same_scope, Confidence::Exact);
+            }
+
+            // 1a-bis (Rust): Same file, same container in another inline module.
+            // If caller's scope declares the type, match non-declaring scopes (`"" -> mod imp`);
+            // if caller's scope does NOT declare the type (`mod imp`), match the nearest declaring
+            // ancestor scope (`""`) or other non-declaring scopes, while excluding rival mock scopes.
+            if family == LanguageFamily::Rust {
+                let file = &self.files[file_idx];
+                let caller_declares_type = file
+                    .defined_types
+                    .get(caller_mod_scope)
+                    .is_some_and(|types| types.contains(container));
+                let home_scope = find_rust_type_home_scope(file, caller_mod_scope, container);
+                let same_file_other_scope: Vec<usize> = self.file_nodes[file_idx]
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        let info = &self.indexed[i];
+                        if info.name != call.callee_name
+                            || info.kind != SymbolKind::Method
+                            || info.container.as_deref() != Some(container)
+                            || info.module_scope == caller_mod_scope
+                        {
+                            return false;
+                        }
+                        let cand_declares = file
+                            .defined_types
+                            .get(&info.module_scope)
+                            .is_some_and(|types| types.contains(container));
+                        if caller_declares_type {
+                            !cand_declares
+                        } else {
+                            !cand_declares
+                                || home_scope.as_deref() == Some(info.module_scope.as_str())
+                        }
+                    })
+                    .collect();
+                if !same_file_other_scope.is_empty() {
+                    return tag_matches(same_file_other_scope, Confidence::Heuristic);
+                }
+
+                // 1b. Split impl blocks across files in the SAME Cargo crate -> Heuristic.
+                let caller_crate_dir = self.rust_contexts[file_idx]
+                    .as_ref()
+                    .map(|c| c.crate_dir.as_str())
+                    .unwrap_or("");
+                if let Some(cross_file) = self.by_container_and_name.get(&(
+                    family,
+                    container.to_string(),
+                    call.callee_name.clone(),
+                )) {
+                    let methods: Vec<usize> = cross_file
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            let info = &self.indexed[i];
+                            if info.kind != SymbolKind::Method
+                                || info.file_path == self.files[file_idx].path
+                            {
+                                return false;
+                            }
+                            if let Some(&other_fidx) = self.by_file_path.get(&info.file_path) {
+                                let other_crate = self.rust_contexts[other_fidx]
+                                    .as_ref()
+                                    .map(|c| c.crate_dir.as_str())
+                                    .unwrap_or("");
+                                return other_crate == caller_crate_dir
+                                    && info.module_scope.is_empty();
+                            }
+                            false
+                        })
+                        .collect();
+                    if !methods.is_empty() {
+                        return tag_matches(methods, Confidence::Heuristic);
+                    }
+                }
+            }
+
+            if family == LanguageFamily::Python {
+                let base_matches =
+                    self.resolve_in_bases(file_idx, family, container, &call.callee_name);
+                if !base_matches.is_empty() {
+                    return tag_matches(base_matches, Confidence::Exact);
+                }
+            }
+        }
+
+        // For Rust, `self.method()` / `Self::method()` fallback stays inside the same crate
+        // (prevents derived `Self::default()` / `self.clone()` in crate X linking to crate Y).
+        if family == LanguageFamily::Rust {
+            let caller_crate_dir = self.rust_contexts[file_idx]
+                .as_ref()
+                .map(|c| c.crate_dir.as_str())
+                .unwrap_or("");
+            if let Some(candidates) = self.by_name.get(&(family, call.callee_name.clone())) {
+                let methods: Vec<usize> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        let info = &self.indexed[i];
+                        if info.kind != SymbolKind::Method {
+                            return false;
+                        }
+                        if let Some(&other_fidx) = self.by_file_path.get(&info.file_path) {
+                            let other_crate = self.rust_contexts[other_fidx]
+                                .as_ref()
+                                .map(|c| c.crate_dir.as_str())
+                                .unwrap_or("");
+                            return other_crate == caller_crate_dir;
+                        }
+                        false
+                    })
+                    .collect();
+                if !methods.is_empty() && methods.len() <= MAX_HEURISTIC_TARGETS {
+                    return methods
+                        .into_iter()
+                        .map(|i| (i, Confidence::Heuristic))
+                        .collect();
+                }
+            }
+            return Vec::new();
+        }
+
+        self.heuristic_method_fallback(family, &call.callee_name)
+    }
+
+    fn resolve_super_method(
+        &self,
+        file_idx: usize,
+        family: LanguageFamily,
+        call: &RawCall,
+        caller_container: Option<&str>,
+    ) -> Vec<(usize, Confidence)> {
+        let Some(container) = caller_container else {
+            return Vec::new();
+        };
+        let base_matches = self.resolve_in_bases(file_idx, family, container, &call.callee_name);
+        if !base_matches.is_empty() {
+            return tag_matches(base_matches, Confidence::Exact);
+        }
+        Vec::new()
+    }
+
+    fn resolve_in_bases(
+        &self,
+        origin_file_idx: usize,
+        family: LanguageFamily,
+        start_class: &str,
+        method_name: &str,
+    ) -> Vec<usize> {
+        let mut visited: HashSet<(usize, String)> = HashSet::new();
+        visited.insert((origin_file_idx, start_class.to_string()));
+
+        let mut queue: Vec<(usize, String)> = Vec::new();
+        self.enqueue_bases(origin_file_idx, family, start_class, &mut queue);
+
+        let mut results: BTreeSet<usize> = BTreeSet::new();
+        while let Some((cls_file_idx, cls_name)) = queue.pop() {
+            if !visited.insert((cls_file_idx, cls_name.clone())) {
+                continue;
+            }
+            let local: Vec<usize> = self.file_nodes[cls_file_idx]
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let info = &self.indexed[i];
+                    info.name == method_name
+                        && info.kind == SymbolKind::Method
+                        && info.container.as_deref() == Some(cls_name.as_str())
+                })
+                .collect();
+            if !local.is_empty() {
+                results.extend(local);
+            } else {
+                self.enqueue_bases(cls_file_idx, family, &cls_name, &mut queue);
+            }
+        }
+        results.into_iter().collect()
+    }
+
+    fn enqueue_bases(
+        &self,
+        file_idx: usize,
+        family: LanguageFamily,
+        class_name: &str,
+        queue: &mut Vec<(usize, String)>,
+    ) {
+        let file = &self.files[file_idx];
+        let Some(base_exprs) = file.class_bases.get(class_name) else {
+            return;
+        };
+
+        for expr in base_exprs {
+            if let Some((mod_prefix, base_cls)) = expr.rsplit_once('.') {
+                let root_mod = mod_prefix.split('.').next().unwrap_or(mod_prefix);
+                for imp in &file.imports {
+                    if imp.local_name != root_mod {
+                        continue;
+                    }
+                    let mut visited = HashSet::new();
+                    for target_fidx in
+                        self.files_matching_import_module(file_idx, file, imp, mod_prefix, family)
+                    {
+                        for found in self.resolve_python_class_in_file(
+                            target_fidx,
+                            base_cls,
+                            0,
+                            &mut visited,
+                        ) {
+                            queue.push(found);
+                        }
+                    }
+                }
+            } else {
+                if self.file_has_class(file_idx, expr) {
+                    queue.push((file_idx, expr.clone()));
+                    continue;
+                }
+                let mut found_import = false;
+                for imp in &file.imports {
+                    if imp.local_name == *expr {
+                        found_import = true;
+                        let target_cls = imp.imported_name.as_deref().unwrap_or(expr);
+                        let mut visited = HashSet::new();
+                        for target_fidx in self.files_matching_import(file_idx, file, imp, family) {
+                            for found in self.resolve_python_class_in_file(
+                                target_fidx,
+                                target_cls,
+                                0,
+                                &mut visited,
+                            ) {
+                                queue.push(found);
+                            }
+                        }
+                    }
+                }
+                if !found_import {
+                    // O(1) lookup via `by_class_name`: avoids scanning all files for `Exception`, `ABC`, etc.
+                    if let Some(fidxs) = self.by_class_name.get(&(family, expr.clone())) {
+                        for &fidx in fidxs {
+                            if !(fidx == file_idx && expr == class_name) {
+                                queue.push((fidx, expr.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn file_has_class(&self, file_idx: usize, class_name: &str) -> bool {
+        self.files[file_idx].class_bases.contains_key(class_name)
+            || self.file_nodes[file_idx]
+                .iter()
+                .any(|&i| self.indexed[i].container.as_deref() == Some(class_name))
+    }
+
+    fn is_known_rust_crate_path(&self, qual: &str) -> bool {
+        let stripped = qual.strip_prefix("::").unwrap_or(qual);
+        let first = stripped.split("::").next().unwrap_or(stripped);
+        self.rust_crates.contains_key(first)
+    }
+
+    fn resolve_rust_unprefixed_path(
+        &self,
+        file_idx: usize,
+        qual: &str,
+        callee_name: &str,
+        caller_mod_scope: &str,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> (Vec<usize>, Confidence) {
+        let global_only = qual.starts_with("::");
+        let clean_qual = qual.strip_prefix("::").unwrap_or(qual);
+
+        if !global_only {
+            let (first_seg, rest_segs) = match clean_qual.split_once("::") {
+                Some((f, r)) => (f, r),
+                None => (clean_qual, ""),
+            };
+            // Check `#[path]` / `#[cfg_attr(..., path = "...")]` declarations FIRST when present
+            // (including hybrid inline + `#[path]` cfg alternatives) so expanded file paths are
+            // never re-expanded and inline alternatives do not hide `#[path]` variants.
+            if let Some(entry) = self.rust_path_attr_entry(file_idx, caller_mod_scope, first_seg) {
+                let total_variants =
+                    entry.file_variants.len() + usize::from(entry.has_inline_variant);
+                let is_multi = total_variants > 1;
+                let mut exact_attr = Vec::new();
+                let mut heur_attr = Vec::new();
+                if entry.has_inline_variant {
+                    let (hits, conf) = self.find_in_same_file_rust_scope(
+                        file_idx,
+                        caller_mod_scope,
+                        clean_qual,
+                        callee_name,
+                        depth,
+                        visited,
+                    );
+                    if !is_multi && conf == Confidence::Exact {
+                        exact_attr.extend(hits);
+                    } else {
+                        heur_attr.extend(hits);
+                    }
+                }
+                for attr_mod in &entry.file_variants {
+                    let var_segs = attr_mod.split('/').filter(|s| !s.is_empty()).count();
+                    let full = join_slash(attr_mod, &rest_segs.replace("::", "/"));
+                    let (hits, conf) = self.resolve_rust_absolute_path_from(
+                        &full,
+                        callee_name,
+                        None,
+                        var_segs,
+                        depth,
+                        visited,
+                    );
+                    if !is_multi && conf == Confidence::Exact {
+                        exact_attr.extend(hits);
+                    } else {
+                        heur_attr.extend(hits);
+                    }
+                }
+                if !exact_attr.is_empty() {
+                    return (exact_attr, Confidence::Exact);
+                }
+                if !heur_attr.is_empty() {
+                    return (heur_attr, Confidence::Heuristic);
+                }
+                return (Vec::new(), Confidence::Exact);
+            }
+
+            let same_file = self.find_in_same_file_rust_scope(
+                file_idx,
+                caller_mod_scope,
+                clean_qual,
+                callee_name,
+                depth,
+                visited,
+            );
+            if !same_file.0.is_empty() {
+                return same_file;
+            }
+
+            // Chained `use` in the same scope: `use crate::eng; use eng::Client; Client::new()`.
+            if depth < MAX_REEXPORT_DEPTH {
+                let target_file = &self.files[file_idx];
+                for imp in &target_file.imports {
+                    if imp.module_scope == caller_mod_scope
+                        && imp.kind != ImportKind::Glob
+                        && imp.local_name == first_seg
+                        && !is_rust_stdlib_path(&imp.source_hint)
+                    {
+                        let expanded = if rest_segs.is_empty() {
+                            imp.source_hint.clone()
+                        } else {
+                            format!("{}::{rest_segs}", imp.source_hint)
+                        };
+                        if expanded != clean_qual {
+                            let hits = self.resolve_rust_module_path(
+                                file_idx,
+                                target_file,
+                                &expanded,
+                                callee_name,
+                                caller_mod_scope,
+                                depth + 1,
+                                visited,
+                            );
+                            if !hits.0.is_empty() {
+                                return hits;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(rctx) = self.rust_contexts[file_idx].as_ref() {
+                let scope_dir =
+                    join_slash(&rctx.child_mod_dir, &caller_mod_scope.replace("::", "/"));
+                let local_mod_path = join_slash(&scope_dir, &clean_qual.replace("::", "/"));
+                let local_hits = self.resolve_rust_absolute_path_from(
+                    &local_mod_path,
+                    callee_name,
+                    rctx.explicit_root_file.as_deref(),
+                    seg_count(&scope_dir),
+                    depth,
+                    visited,
+                );
+                if !local_hits.0.is_empty() {
+                    return local_hits;
+                }
+            }
+        }
+
+        let (first, rest) = match clean_qual.split_once("::") {
+            Some((f, r)) => (f, r),
+            None => (clean_qual, ""),
+        };
+        if let Some(mapped_src) = self.rust_crates.get(first) {
+            let ws_path = join_slash(mapped_src, &rest.replace("::", "/"));
+            let lib_root = join_slash(mapped_src, "lib.rs");
+            let explicit_lib = if self.by_file_path.contains_key(&lib_root) {
+                Some(lib_root)
+            } else {
+                None
+            };
+            return self.resolve_rust_absolute_path_from(
+                &ws_path,
+                callee_name,
+                explicit_lib.as_deref(),
+                seg_count(mapped_src),
+                depth,
+                visited,
+            );
+        }
+
+        (Vec::new(), Confidence::Exact)
+    }
+
+    fn rust_path_attr_entry(
+        &self,
+        file_idx: usize,
+        caller_mod_scope: &str,
+        mod_name: &str,
+    ) -> Option<&RustPathAttrEntry> {
+        if !self.rust_path_attr_names.contains(mod_name) {
+            return None;
+        }
+        self.rust_path_attr_map
+            .get(&(file_idx, caller_mod_scope.to_string(), mod_name.to_string()))
+    }
+
+    fn candidate_rust_fidxs_for_mod(
+        &self,
+        file_mod: &str,
+        explicit_root_file: Option<&str>,
+    ) -> Vec<usize> {
+        let mut out = Vec::new();
+        if let Some(fidxs) = self
+            .by_module_path
+            .get(&(LanguageFamily::Rust, file_mod.to_string()))
+        {
+            for &fidx in fidxs {
+                if !skip_other_crate_root(
+                    &self.files[fidx].path,
+                    self.rust_contexts[fidx].as_ref(),
+                    explicit_root_file,
+                ) {
+                    out.push(fidx);
+                }
+            }
+        }
+        // Single-file roots such as `src/bin/tool.rs` or `tests/it.rs` normalize to `src/bin/tool`
+        // / `tests/it`, not their `crate_dir` (`src/bin` / `tests`), so include `explicit_root_file`
+        // when its `crate_dir` matches `file_mod`.
+        if let Some(exp) = explicit_root_file {
+            if let Some(&exp_fidx) = self.by_file_path.get(exp) {
+                if self.rust_contexts[exp_fidx]
+                    .as_ref()
+                    .is_some_and(|c| c.crate_dir == file_mod)
+                    && !out.contains(&exp_fidx)
+                {
+                    out.push(exp_fidx);
+                }
+            }
+        }
+        out
+    }
+
+    fn rust_unprefixed_path_is_local(
+        &self,
+        file_idx: usize,
+        path: &str,
+        caller_mod_scope: &str,
+    ) -> bool {
+        let mut seen = HashSet::new();
+        self.rust_unprefixed_path_is_local_inner(file_idx, path, caller_mod_scope, &mut seen)
+    }
+
+    fn rust_unprefixed_path_is_local_inner(
+        &self,
+        file_idx: usize,
+        path: &str,
+        caller_mod_scope: &str,
+        seen: &mut HashSet<String>,
+    ) -> bool {
+        let first = path.split("::").next().unwrap_or(path);
+        if first.is_empty() || !seen.insert(first.to_string()) {
+            return false;
+        }
+        // Check explicit `mod first;` (including `#[path = "..."]`) or inline `mod first { ... }`
+        // in `caller_mod_scope` — works even when an inline mod contains only re-exports.
+        if self.files[file_idx]
+            .declared_mods
+            .iter()
+            .any(|m| m.module_scope == caller_mod_scope && m.name == first)
+        {
+            return true;
+        }
+        // Check inline `mod first` inside the current `caller_mod_scope`.
+        let expected_inline = join_colons(caller_mod_scope, first);
+        let inline_prefix = format!("{expected_inline}::");
+        let has_inline = self.file_nodes[file_idx].iter().any(|&i| {
+            let scope = &self.indexed[i].module_scope;
+            *scope == expected_inline || scope.starts_with(&inline_prefix)
+        });
+        if has_inline {
+            return true;
+        }
+        if let Some(rctx) = self.rust_contexts[file_idx].as_ref() {
+            let scope_dir = join_slash(&rctx.child_mod_dir, &caller_mod_scope.replace("::", "/"));
+            let candidate = join_slash(&scope_dir, first);
+            if self.rust_module_exists(&candidate) {
+                return true;
+            }
+        }
+        // Chained `use` in the same scope: only local if the target import ITSELF resolves in-project
+        // (prevents `use regex::{self, Regex};` or `use tokio::sync; use sync::Mutex;` being treated as local).
+        for imp in &self.files[file_idx].imports {
+            if imp.module_scope != caller_mod_scope
+                || imp.kind == ImportKind::Glob
+                || imp.local_name != first
+                || imp.source_hint == path
+            {
+                continue;
+            }
+            if is_rust_stdlib_path(&imp.source_hint) {
+                continue;
+            }
+            if is_rust_relative_or_crate_path(&imp.source_hint)
+                || self.is_known_rust_crate_path(&imp.source_hint)
+                || self.rust_unprefixed_path_is_local_inner(
+                    file_idx,
+                    &imp.source_hint,
+                    caller_mod_scope,
+                    seen,
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_rust_module_path(
+        &self,
+        file_idx: usize,
+        file: &ExtractedFile,
+        qual: &str,
+        callee_name: &str,
+        caller_mod_scope: &str,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> (Vec<usize>, Confidence) {
+        let family = LanguageFamily::Rust;
+        let Some(rctx) = self.rust_contexts[file_idx].as_ref() else {
+            return (Vec::new(), Confidence::Exact);
+        };
+
+        // `self` or `self::...`
+        if qual == "self" || qual.starts_with("self::") {
+            let rest = qual
+                .strip_prefix("self")
+                .unwrap_or("")
+                .trim_start_matches("::");
+            let (first_seg, rest_segs) = match rest.split_once("::") {
+                Some((f, r)) => (f, r),
+                None => (rest, ""),
+            };
+            if !rest.is_empty() {
+                if let Some(entry) =
+                    self.rust_path_attr_entry(file_idx, caller_mod_scope, first_seg)
+                {
+                    let total_variants =
+                        entry.file_variants.len() + usize::from(entry.has_inline_variant);
+                    let is_multi = total_variants > 1;
+                    let mut exact_attr = Vec::new();
+                    let mut heur_attr = Vec::new();
+                    if entry.has_inline_variant {
+                        let (hits, conf) = self.find_in_same_file_rust_scope(
+                            file_idx,
+                            caller_mod_scope,
+                            rest,
+                            callee_name,
+                            depth,
+                            visited,
+                        );
+                        if !is_multi && conf == Confidence::Exact {
+                            exact_attr.extend(hits);
+                        } else {
+                            heur_attr.extend(hits);
+                        }
+                    }
+                    for attr_mod in &entry.file_variants {
+                        let var_segs = attr_mod.split('/').filter(|s| !s.is_empty()).count();
+                        let full = join_slash(attr_mod, &rest_segs.replace("::", "/"));
+                        let (hits, conf) = self.resolve_rust_absolute_path_from(
+                            &full,
+                            callee_name,
+                            None,
+                            var_segs,
+                            depth,
+                            visited,
+                        );
+                        if !is_multi && conf == Confidence::Exact {
+                            exact_attr.extend(hits);
+                        } else {
+                            heur_attr.extend(hits);
+                        }
+                    }
+                    if !exact_attr.is_empty() {
+                        return (exact_attr, Confidence::Exact);
+                    }
+                    if !heur_attr.is_empty() {
+                        return (heur_attr, Confidence::Heuristic);
+                    }
+                    return (Vec::new(), Confidence::Exact);
+                }
+            }
+            let matches = self.find_in_same_file_rust_scope(
+                file_idx,
+                caller_mod_scope,
+                rest,
+                callee_name,
+                depth,
+                visited,
+            );
+            if !matches.0.is_empty() {
+                return matches;
+            }
+            if !rest.is_empty() {
+                let scope_dir =
+                    join_slash(&rctx.child_mod_dir, &caller_mod_scope.replace("::", "/"));
+                let full = join_slash(&scope_dir, &rest.replace("::", "/"));
+                return self.resolve_rust_absolute_path_from(
+                    &full,
+                    callee_name,
+                    rctx.explicit_root_file.as_deref(),
+                    seg_count(&scope_dir),
+                    depth,
+                    visited,
+                );
+            }
+            return (Vec::new(), Confidence::Exact);
+        }
+
+        // `super` or `super::super::...`
+        if qual == "super" || qual.starts_with("super::") {
+            let (super_count, rest) = count_leading_supers(qual);
+            let inline_parts: Vec<&str> = caller_mod_scope
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            if super_count <= inline_parts.len() {
+                let parent_scope = inline_parts[..inline_parts.len() - super_count].join("::");
+                if !rest.is_empty() {
+                    let (first_seg, rest_segs) = match rest.split_once("::") {
+                        Some((f, r)) => (f, r),
+                        None => (rest, ""),
+                    };
+                    if let Some(entry) =
+                        self.rust_path_attr_entry(file_idx, &parent_scope, first_seg)
+                    {
+                        let total_variants =
+                            entry.file_variants.len() + usize::from(entry.has_inline_variant);
+                        let is_multi = total_variants > 1;
+                        let mut exact_attr = Vec::new();
+                        let mut heur_attr = Vec::new();
+                        if entry.has_inline_variant {
+                            let (hits, conf) = self.find_in_same_file_rust_scope(
+                                file_idx,
+                                &parent_scope,
+                                rest,
+                                callee_name,
+                                depth,
+                                visited,
+                            );
+                            if !is_multi && conf == Confidence::Exact {
+                                exact_attr.extend(hits);
+                            } else {
+                                heur_attr.extend(hits);
+                            }
+                        }
+                        for attr_mod in &entry.file_variants {
+                            let var_segs = attr_mod.split('/').filter(|s| !s.is_empty()).count();
+                            let full = join_slash(attr_mod, &rest_segs.replace("::", "/"));
+                            let (hits, conf) = self.resolve_rust_absolute_path_from(
+                                &full,
+                                callee_name,
+                                None,
+                                var_segs,
+                                depth,
+                                visited,
+                            );
+                            if !is_multi && conf == Confidence::Exact {
+                                exact_attr.extend(hits);
+                            } else {
+                                heur_attr.extend(hits);
+                            }
+                        }
+                        if !exact_attr.is_empty() {
+                            return (exact_attr, Confidence::Exact);
+                        }
+                        if !heur_attr.is_empty() {
+                            return (heur_attr, Confidence::Heuristic);
+                        }
+                        return (Vec::new(), Confidence::Exact);
+                    }
+                }
+                let inline_matches = self.find_in_same_file_rust_scope(
+                    file_idx,
+                    &parent_scope,
+                    rest,
+                    callee_name,
+                    depth,
+                    visited,
+                );
+                if !inline_matches.0.is_empty() {
+                    return inline_matches;
+                }
+                if !rest.is_empty() {
+                    let scope_dir =
+                        join_slash(&rctx.child_mod_dir, &parent_scope.replace("::", "/"));
+                    let full = join_slash(&scope_dir, &rest.replace("::", "/"));
+                    let exp_root = if parent_scope.is_empty() {
+                        rctx.explicit_root_file.as_deref()
+                    } else {
+                        None
+                    };
+                    return self.resolve_rust_absolute_path_from(
+                        &full,
+                        callee_name,
+                        exp_root,
+                        seg_count(&scope_dir),
+                        depth,
+                        visited,
+                    );
+                }
+                if parent_scope.is_empty() {
+                    let full = join_slash(&rctx.child_mod_dir, &rest.replace("::", "/"));
+                    return self.resolve_rust_absolute_path_from(
+                        &full,
+                        callee_name,
+                        rctx.explicit_root_file.as_deref(),
+                        seg_count(&rctx.child_mod_dir),
+                        depth,
+                        visited,
+                    );
+                }
+                return (Vec::new(), Confidence::Exact);
+            }
+
+            let dir_ups = super_count - inline_parts.len();
+            let norm_path = normalize_module_path(&file.path, family);
+            let mut dir_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+            for _ in 0..dir_ups {
+                if dir_segs.is_empty() {
+                    break;
+                }
+                dir_segs.pop();
+            }
+            let base_dir = dir_segs.join("/");
+            let full = join_slash(&base_dir, &rest.replace("::", "/"));
+            return self.resolve_rust_absolute_path_from(
+                &full,
+                callee_name,
+                rctx.explicit_root_file.as_deref(),
+                seg_count(&base_dir),
+                depth,
+                visited,
+            );
+        }
+
+        // `crate` or `crate::...`
+        if qual == "crate" || qual.starts_with("crate::") {
+            let after_crate = qual
+                .strip_prefix("crate")
+                .unwrap_or("")
+                .trim_start_matches("::");
+
+            if let Some(root_file_path) = rctx.explicit_root_file.as_deref() {
+                if let Some(&root_fidx) = self.by_file_path.get(root_file_path) {
+                    let first_after = after_crate.split("::").next().unwrap_or("");
+                    let root_has_path_attr = !first_after.is_empty()
+                        && self
+                            .rust_path_attr_entry(root_fidx, "", first_after)
+                            .is_some();
+                    if !root_has_path_attr {
+                        let in_root = self.find_in_same_file_rust_scope(
+                            root_fidx,
+                            "",
+                            after_crate,
+                            callee_name,
+                            depth,
+                            visited,
+                        );
+                        if !in_root.0.is_empty() {
+                            return in_root;
+                        }
+                    }
+                }
+                if after_crate.is_empty() {
+                    return (Vec::new(), Confidence::Exact);
+                }
+            }
+
+            let full = join_slash(&rctx.crate_dir, &after_crate.replace("::", "/"));
+            return self.resolve_rust_absolute_path_from(
+                &full,
+                callee_name,
+                rctx.explicit_root_file.as_deref(),
+                seg_count(&rctx.crate_dir),
+                depth,
+                visited,
+            );
+        }
+
+        self.resolve_rust_unprefixed_path(
+            file_idx,
+            qual,
+            callee_name,
+            caller_mod_scope,
+            depth,
+            visited,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_rust_absolute_path_from(
+        &self,
+        full_mod_path: &str,
+        callee_name: &str,
+        explicit_root_file: Option<&str>,
+        min_attr_seg: usize,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> (Vec<usize>, Confidence) {
+        let segs: Vec<&str> = full_mod_path.split('/').filter(|s| !s.is_empty()).collect();
+
+        // 0. Before matching literal files on disk, check whether any module segment at or after
+        // `min_attr_seg` is declared with `#[path]` / `#[cfg_attr(..., path = "...")]` in its
+        // parent module. Passing `min_attr_seg = variant_seg_count` on recursion ensures expanded
+        // file paths (e.g. `#[path = "sys.rs"] mod sys_common;`) are never re-expanded through a
+        // sibling `#[path = "sys_linux.rs"] mod sys;`.
+        if !self.rust_path_attr_names.is_empty()
+            && min_attr_seg < segs.len()
+            && depth < MAX_REEXPORT_DEPTH
+        {
+            for sym_idx in min_attr_seg..segs.len() {
+                let next_sym = segs[sym_idx];
+                if !self.rust_path_attr_names.contains(next_sym) {
+                    continue;
+                }
+                let tail = &segs[sym_idx + 1..];
+                let default_here = segs[..=sym_idx].join("/");
+                for file_split in (0..=sym_idx).rev() {
+                    let file_mod = segs[..file_split].join("/");
+                    let inline_scope = segs[file_split..sym_idx].join("::");
+                    let fidxs = self.candidate_rust_fidxs_for_mod(&file_mod, explicit_root_file);
+                    if fidxs.is_empty() {
+                        continue;
+                    }
+
+                    let mut all_file_variants: Vec<String> = Vec::new();
+                    let mut inline_fidxs: Vec<usize> = Vec::new();
+                    let mut saw_attr = false;
+                    let mut has_plain_other_root = false;
+
+                    for &fidx in &fidxs {
+                        if let Some(entry) = self.rust_path_attr_map.get(&(
+                            fidx,
+                            inline_scope.clone(),
+                            next_sym.to_string(),
+                        )) {
+                            saw_attr = true;
+                            for v in &entry.file_variants {
+                                if !all_file_variants.contains(v) {
+                                    all_file_variants.push(v.clone());
+                                }
+                            }
+                            if entry.has_inline_variant && !inline_fidxs.contains(&fidx) {
+                                inline_fidxs.push(fidx);
+                            }
+                        } else if self.rust_module_exists(&default_here) {
+                            has_plain_other_root = true;
+                        }
+                    }
+
+                    if !saw_attr {
+                        continue;
+                    }
+                    if has_plain_other_root && !all_file_variants.contains(&default_here) {
+                        all_file_variants.push(default_here.clone());
+                    }
+
+                    let total_variants = all_file_variants.len() + inline_fidxs.len();
+                    let is_multi = total_variants > 1;
+                    let mut exact_attr = Vec::new();
+                    let mut heur_attr = Vec::new();
+                    let mut any_dispatched = false;
+
+                    for variant in all_file_variants {
+                        let var_segs = variant.split('/').filter(|s| !s.is_empty()).count();
+                        let full_expanded = if tail.is_empty() {
+                            variant
+                        } else {
+                            join_slash(&variant, &tail.join("/"))
+                        };
+                        let vkey = (
+                            fidxs[0],
+                            inline_scope.clone(),
+                            format!("path-attr:{full_expanded}::{callee_name}"),
+                        );
+                        if !visited.insert(vkey) {
+                            continue;
+                        }
+                        any_dispatched = true;
+                        let (hits, conf) = self.resolve_rust_absolute_path_from(
+                            &full_expanded,
+                            callee_name,
+                            None,
+                            var_segs,
+                            depth,
+                            visited,
+                        );
+                        if !is_multi && conf == Confidence::Exact {
+                            exact_attr.extend(hits);
+                        } else {
+                            heur_attr.extend(hits);
+                        }
+                    }
+
+                    for infidx in inline_fidxs {
+                        let rest_colons = if tail.is_empty() {
+                            next_sym.to_string()
+                        } else {
+                            format!("{next_sym}::{}", tail.join("::"))
+                        };
+                        let vkey = (
+                            infidx,
+                            inline_scope.clone(),
+                            format!("path-attr-inline:{rest_colons}::{callee_name}"),
+                        );
+                        if !visited.insert(vkey) {
+                            continue;
+                        }
+                        any_dispatched = true;
+                        let (hits, conf) = self.find_in_same_file_rust_scope(
+                            infidx,
+                            &inline_scope,
+                            &rest_colons,
+                            callee_name,
+                            depth + 1,
+                            visited,
+                        );
+                        if !is_multi && conf == Confidence::Exact {
+                            exact_attr.extend(hits);
+                        } else {
+                            heur_attr.extend(hits);
+                        }
+                    }
+
+                    if any_dispatched {
+                        if !exact_attr.is_empty() {
+                            return (exact_attr, Confidence::Exact);
+                        }
+                        if !heur_attr.is_empty() {
+                            return (heur_attr, Confidence::Heuristic);
+                        }
+                        return (Vec::new(), Confidence::Exact);
+                    }
+                }
+            }
+        }
+
+        // 1. Free function or `use`/`pub use` binding at every `(file_mod, inline_scope)` split.
+        for split in (0..=segs.len()).rev() {
+            let file_mod = segs[..split].join("/");
+            let inline_scope = segs[split..].join("::");
+            let hits = self.find_fn_or_binding_in_rust_mod(
+                &file_mod,
+                &inline_scope,
+                callee_name,
+                explicit_root_file,
+                depth,
+                visited,
+            );
+            if !hits.0.is_empty() {
+                return hits;
+            }
+        }
+
+        // 2. Associated function / method `...::Type::method`.
+        if let Some((&type_name, mod_segs)) = segs.split_last() {
+            for split in (0..=mod_segs.len()).rev() {
+                let file_mod = mod_segs[..split].join("/");
+                let inline_scope = mod_segs[split..].join("::");
+                let hits = self.find_type_method_or_binding_in_rust_mod(
+                    &file_mod,
+                    &inline_scope,
+                    type_name,
+                    callee_name,
+                    explicit_root_file,
+                    depth,
+                    visited,
+                );
+                if !hits.0.is_empty() {
+                    return hits;
+                }
+            }
+
+            // 2b. Re-exported intermediate or trailing module (named OR chained glob, top-level OR inline `mod`),
+            // e.g. `pub use inner::api; crate::api::Client::new()`, `use crate::support::*; mod tests { use super::*; helpers::go(); }`,
+            // or chained preludes `prelude -> base -> net; net::connect()`.
+            // Uses memoized `resolve_rust_reexported_module` so module prefix lookups are O(1) after first compute.
+            if depth < MAX_REEXPORT_DEPTH {
+                for sym_idx in (0..segs.len()).rev() {
+                    let next_sym = segs[sym_idx];
+                    let tail_after_sym = &segs[sym_idx + 1..];
+                    for file_split in (0..=sym_idx).rev() {
+                        let file_mod = segs[..file_split].join("/");
+                        let inline_scope = segs[file_split..sym_idx].join("::");
+                        let Some(fidxs) =
+                            self.by_module_path.get(&(LanguageFamily::Rust, file_mod))
+                        else {
+                            continue;
+                        };
+                        for &fidx in fidxs {
+                            if skip_other_crate_root(
+                                &self.files[fidx].path,
+                                self.rust_contexts[fidx].as_ref(),
+                                explicit_root_file,
+                            ) {
+                                continue;
+                            }
+                            let resolved_mods =
+                                self.resolve_rust_reexported_module(fidx, &inline_scope, next_sym);
+                            if resolved_mods.is_empty() {
+                                continue;
+                            }
+                            let is_multi = resolved_mods.len() > 1;
+                            let mut exact_2b = Vec::new();
+                            let mut heur_2b = Vec::new();
+                            for target in resolved_mods {
+                                let full_expanded = if tail_after_sym.is_empty() {
+                                    target.mod_path.clone()
+                                } else {
+                                    join_slash(&target.mod_path, &tail_after_sym.join("/"))
+                                };
+                                let vkey = (
+                                    fidx,
+                                    inline_scope.clone(),
+                                    format!("2b-mod:{full_expanded}::{callee_name}"),
+                                );
+                                if !visited.insert(vkey) {
+                                    continue;
+                                }
+                                let (hits, conf) = self.resolve_rust_absolute_path_from(
+                                    &full_expanded,
+                                    callee_name,
+                                    target.exp_root.as_deref(),
+                                    target.min_attr_seg,
+                                    depth + 1,
+                                    visited,
+                                );
+                                if !is_multi && conf == Confidence::Exact {
+                                    exact_2b.extend(hits);
+                                } else {
+                                    heur_2b.extend(hits);
+                                }
+                            }
+                            if !exact_2b.is_empty() {
+                                return (exact_2b, Confidence::Exact);
+                            }
+                            if !heur_2b.is_empty() {
+                                return (heur_2b, Confidence::Heuristic);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2c. Same-crate split-impl fallback -> Heuristic (uses `rust_contexts.crate_dir` so
+            // non-`src` paths like `tests/common` stay scoped to `tests` and never match `src/lib.rs`).
+            // Check `by_container_and_name` FIRST in O(1); only check `mod_imports_type_externally`
+            // when a same-crate split-impl candidate actually exists.
+            if let Some(list) = self.by_container_and_name.get(&(
+                LanguageFamily::Rust,
+                type_name.to_string(),
+                callee_name.to_string(),
+            )) {
+                let mod_path = mod_segs.join("/");
+                if let Some(target_crate_dir) = self.crate_dir_for_rust_mod(&mod_path) {
+                    let split_matches: Vec<usize> = list
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            self.by_file_path
+                                .get(&self.indexed[i].file_path)
+                                .and_then(|&fidx| self.rust_contexts[fidx].as_ref())
+                                .is_some_and(|c| c.crate_dir == target_crate_dir)
+                        })
+                        .collect();
+                    if !split_matches.is_empty() {
+                        let mod_imports_type_externally = self
+                            .by_module_path
+                            .get(&(LanguageFamily::Rust, mod_path))
+                            .is_some_and(|fidxs| {
+                                fidxs.iter().any(|&fidx| {
+                                    !skip_other_crate_root(
+                                        &self.files[fidx].path,
+                                        self.rust_contexts[fidx].as_ref(),
+                                        explicit_root_file,
+                                    ) && {
+                                        let mut ext_visited = HashSet::new();
+                                        self.scope_has_external_named_import(
+                                            fidx,
+                                            "",
+                                            type_name,
+                                            0,
+                                            &mut ext_visited,
+                                        )
+                                    }
+                                })
+                            });
+                        if !mod_imports_type_externally {
+                            return (split_matches, Confidence::Heuristic);
+                        }
+                    }
+                }
+            }
+        }
+
+        (Vec::new(), Confidence::Exact)
+    }
+
+    /// Memoized resolver for a Rust module segment `mod_name` visible inside `(fidx, inline_scope)`
+    /// via `#[path]` attributes, a direct child file, a named `use`, or chained glob imports.
+    /// Returns all candidate module targets (multiple when cfg-gated `#[path]` variants exist).
+    fn resolve_rust_reexported_module(
+        &self,
+        fidx: usize,
+        inline_scope: &str,
+        mod_name: &str,
+    ) -> Vec<ReexportedModTarget> {
+        let key = (fidx, inline_scope.to_string(), mod_name.to_string());
+        if let Some(cached) = self.reexported_mod_cache.borrow().get(&key) {
+            return cached.clone();
+        }
+        let mut active = HashSet::new();
+        let result = self.resolve_rust_reexported_module_uncached(
+            fidx,
+            inline_scope,
+            mod_name,
+            0,
+            &mut active,
+        );
+        self.reexported_mod_cache
+            .borrow_mut()
+            .insert(key, result.clone());
+        result
+    }
+
+    fn resolve_rust_reexported_module_uncached(
+        &self,
+        fidx: usize,
+        inline_scope: &str,
+        mod_name: &str,
+        depth: usize,
+        active: &mut HashSet<VisitKey>,
+    ) -> Vec<ReexportedModTarget> {
+        let key = (fidx, inline_scope.to_string(), mod_name.to_string());
+        if let Some(cached) = self.reexported_mod_cache.borrow().get(&key) {
+            return cached.clone();
+        }
+        if depth >= MAX_REEXPORT_DEPTH || !active.insert(key) {
+            return Vec::new();
+        }
+
+        // Direct child module of this file (in top-level or inline `mod` scope).
+        if let Some(rctx) = self.rust_contexts[fidx].as_ref() {
+            let scope_dir = join_slash(&rctx.child_mod_dir, &inline_scope.replace("::", "/"));
+            if let Some(entry) = self.rust_path_attr_entry(fidx, inline_scope, mod_name) {
+                if entry.has_inline_variant {
+                    return vec![ReexportedModTarget {
+                        mod_path: join_slash(&scope_dir, mod_name),
+                        exp_root: rctx.explicit_root_file.clone(),
+                        min_attr_seg: seg_count(&scope_dir),
+                    }];
+                }
+                return entry
+                    .file_variants
+                    .iter()
+                    .map(|m| ReexportedModTarget {
+                        min_attr_seg: seg_count(m),
+                        mod_path: m.clone(),
+                        exp_root: None,
+                    })
+                    .collect();
+            }
+            let child = join_slash(&scope_dir, mod_name);
+            if self.rust_module_exists(&child) {
+                return vec![ReexportedModTarget {
+                    min_attr_seg: seg_count(&child),
+                    mod_path: child,
+                    exp_root: None,
+                }];
+            }
+        }
+
+        let target_file = &self.files[fidx];
+
+        // Pass 1: named import of a module in `(fidx, inline_scope)`.
+        for imp in &target_file.imports {
+            if imp.module_scope != inline_scope
+                || imp.kind == ImportKind::Glob
+                || imp.local_name != mod_name
+            {
+                continue;
+            }
+            if is_rust_stdlib_path(&imp.source_hint) {
+                return Vec::new();
+            }
+            let mut out: Vec<ReexportedModTarget> = Vec::new();
+            let mut ts = self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
+            if ts.iter().any(|t| t.has_inline_variant) {
+                ts.retain(|t| t.has_inline_variant);
+            }
+            for t in ts {
+                if (t.has_inline_variant || self.rust_module_exists(&t.mod_path))
+                    && !out.iter().any(|x| x.mod_path == t.mod_path)
+                {
+                    out.push(ReexportedModTarget {
+                        mod_path: t.mod_path,
+                        exp_root: t.exp_root,
+                        min_attr_seg: t.min_attr_seg,
+                    });
+                }
+            }
+            return out;
+        }
+
+        // Pass 2: glob imports in `(fidx, inline_scope)`.
+        let mut out: Vec<ReexportedModTarget> = Vec::new();
+        for imp in &target_file.imports {
+            if imp.module_scope != inline_scope
+                || imp.kind != ImportKind::Glob
+                || is_rust_stdlib_path(&imp.source_hint)
+            {
+                continue;
+            }
+            let ts = self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
+            let hybrid = ts.iter().find(|t| t.has_inline_variant).cloned();
+            for t in ts {
+                if t.has_inline_variant {
+                    continue;
+                }
+                let direct_child = join_slash(&t.mod_path, mod_name);
+                if let Some(h) = hybrid
+                    .as_ref()
+                    .filter(|_| self.rust_module_exists(&direct_child))
+                {
+                    let hp = join_slash(&h.mod_path, mod_name);
+                    if !out.iter().any(|x| x.mod_path == hp) {
+                        out.push(ReexportedModTarget {
+                            mod_path: hp,
+                            exp_root: h.exp_root.clone(),
+                            min_attr_seg: h.min_attr_seg,
+                        });
+                    }
+                    continue;
+                }
+                if self.rust_module_exists(&direct_child)
+                    && !out.iter().any(|x| x.mod_path == direct_child)
+                {
+                    out.push(ReexportedModTarget {
+                        min_attr_seg: seg_count(&direct_child),
+                        mod_path: direct_child,
+                        exp_root: None,
+                    });
+                }
+                if let Some(glob_fidxs) = self
+                    .by_module_path
+                    .get(&(LanguageFamily::Rust, t.mod_path.clone()))
+                {
+                    for &gfidx in glob_fidxs {
+                        if skip_other_crate_root(
+                            &self.files[gfidx].path,
+                            self.rust_contexts[gfidx].as_ref(),
+                            t.exp_root.as_deref(),
+                        ) {
+                            continue;
+                        }
+                        for found in self.resolve_rust_reexported_module_uncached(
+                            gfidx,
+                            "",
+                            mod_name,
+                            depth + 1,
+                            active,
+                        ) {
+                            let found = match hybrid.as_ref() {
+                                Some(h) => ReexportedModTarget {
+                                    mod_path: join_slash(&h.mod_path, mod_name),
+                                    exp_root: h.exp_root.clone(),
+                                    min_attr_seg: h.min_attr_seg,
+                                },
+                                None => found,
+                            };
+                            if !out.iter().any(|x| x.mod_path == found.mod_path) {
+                                out.push(found);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    fn crate_dir_for_rust_mod(&self, mod_path: &str) -> Option<String> {
+        if let Some(fidxs) = self
+            .by_module_path
+            .get(&(LanguageFamily::Rust, mod_path.to_string()))
+        {
+            if let Some(&first) = fidxs.first() {
+                if let Some(rctx) = self.rust_contexts[first].as_ref() {
+                    return Some(rctx.crate_dir.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Expands a normalized Rust module path (such as `"src/sys"`) through any `#[path]` /
+    /// `#[cfg_attr(..., path = "...")]` declarations on its segments at or after `min_attr_seg`,
+    /// so glob fast paths see all platform variants without re-expanding already-expanded prefixes.
+    fn expand_rust_path_attr_targets(
+        &self,
+        mod_path: String,
+        exp_root: Option<String>,
+        min_attr_seg: usize,
+        depth: usize,
+    ) -> Vec<SimpleModTarget> {
+        let leaf_min = seg_count(&mod_path);
+        if self.rust_path_attr_names.is_empty() || depth >= MAX_REEXPORT_DEPTH {
+            return vec![SimpleModTarget {
+                mod_path,
+                exp_root,
+                min_attr_seg: leaf_min,
+                has_inline_variant: false,
+            }];
+        }
+        let segs: Vec<&str> = mod_path.split('/').filter(|s| !s.is_empty()).collect();
+        if min_attr_seg >= segs.len() {
+            return vec![SimpleModTarget {
+                mod_path,
+                exp_root,
+                min_attr_seg: leaf_min,
+                has_inline_variant: false,
+            }];
+        }
+        for sym_idx in min_attr_seg..segs.len() {
+            let next_sym = segs[sym_idx];
+            if !self.rust_path_attr_names.contains(next_sym) {
+                continue;
+            }
+            let tail = &segs[sym_idx + 1..];
+            let default_here = segs[..=sym_idx].join("/");
+            for file_split in (0..=sym_idx).rev() {
+                let file_mod = segs[..file_split].join("/");
+                let inline_scope = segs[file_split..sym_idx].join("::");
+                let fidxs = self.candidate_rust_fidxs_for_mod(&file_mod, exp_root.as_deref());
+                if fidxs.is_empty() {
+                    continue;
+                }
+                let mut all_file_variants: Vec<String> = Vec::new();
+                let mut saw_attr = false;
+                let mut any_inline = false;
+                let mut has_plain_other_root = false;
+                for &fidx in &fidxs {
+                    if let Some(entry) = self.rust_path_attr_map.get(&(
+                        fidx,
+                        inline_scope.clone(),
+                        next_sym.to_string(),
+                    )) {
+                        saw_attr = true;
+                        if entry.has_inline_variant {
+                            any_inline = true;
+                        }
+                        for v in &entry.file_variants {
+                            if !all_file_variants.contains(v) {
+                                all_file_variants.push(v.clone());
+                            }
+                        }
+                    } else if self.rust_module_exists(&default_here) {
+                        has_plain_other_root = true;
+                    }
+                }
+                if !saw_attr {
+                    continue;
+                }
+                if any_inline {
+                    // Preserve the unexpanded path with `min_attr_seg = sym_idx` and
+                    // `has_inline_variant = true` alongside the expanded file variants so
+                    // Pass 2 module re-exports and external-import checks see the file variants
+                    // while hybrid dispatches keep both file and inline variants.
+                    let mut out = vec![SimpleModTarget {
+                        mod_path: mod_path.clone(),
+                        exp_root,
+                        min_attr_seg: sym_idx,
+                        has_inline_variant: true,
+                    }];
+                    for v in all_file_variants {
+                        let vs = seg_count(&v);
+                        for sub in self.expand_rust_path_attr_targets(
+                            join_slash(&v, &tail.join("/")),
+                            None,
+                            vs,
+                            depth + 1,
+                        ) {
+                            if !out.contains(&sub) {
+                                out.push(sub);
+                            }
+                        }
+                    }
+                    return out;
+                }
+                if has_plain_other_root && !all_file_variants.contains(&default_here) {
+                    all_file_variants.push(default_here.clone());
+                }
+                let mut expanded = Vec::new();
+                for variant in all_file_variants {
+                    let var_segs = seg_count(&variant);
+                    let full = if tail.is_empty() {
+                        variant
+                    } else {
+                        join_slash(&variant, &tail.join("/"))
+                    };
+                    let sub_exp = if full == mod_path {
+                        exp_root.clone()
+                    } else {
+                        None
+                    };
+                    for sub in
+                        self.expand_rust_path_attr_targets(full, sub_exp, var_segs, depth + 1)
+                    {
+                        if !expanded.contains(&sub) {
+                            expanded.push(sub);
+                        }
+                    }
+                }
+                if !expanded.is_empty() {
+                    return expanded;
+                }
+            }
+        }
+        vec![SimpleModTarget {
+            mod_path,
+            exp_root,
+            min_attr_seg: leaf_min,
+            has_inline_variant: false,
+        }]
+    }
+
+    /// Resolves a Rust glob import prefix (like `inner`, `crate::inner`, `super`, `mycrate`)
+    /// directly to all `SimpleModTarget` candidates without recursion, returning multiple entries
+    /// when cfg-gated `#[path]` variants exist.
+    fn resolve_rust_simple_mod_targets(
+        &self,
+        file_idx: usize,
+        hint: &str,
+        inline_scope: &str,
+    ) -> Vec<SimpleModTarget> {
+        let Some(rctx) = self.rust_contexts[file_idx].as_ref() else {
+            return Vec::new();
+        };
+        if hint == "crate" || hint.starts_with("crate::") {
+            let rest = hint
+                .strip_prefix("crate")
+                .unwrap_or("")
+                .trim_start_matches("::");
+            let path = join_slash(&rctx.crate_dir, &rest.replace("::", "/"));
+            return self.expand_rust_path_attr_targets(
+                path,
+                rctx.explicit_root_file.clone(),
+                seg_count(&rctx.crate_dir),
+                0,
+            );
+        }
+        if hint == "self" || hint.starts_with("self::") {
+            // Inside an inline module, `self::` refers to a child inline module, not a top-level file.
+            if !inline_scope.is_empty() {
+                return Vec::new();
+            }
+            let rest = hint
+                .strip_prefix("self")
+                .unwrap_or("")
+                .trim_start_matches("::");
+            let path = join_slash(&rctx.child_mod_dir, &rest.replace("::", "/"));
+            return self.expand_rust_path_attr_targets(
+                path,
+                rctx.explicit_root_file.clone(),
+                seg_count(&rctx.child_mod_dir),
+                0,
+            );
+        }
+        if hint == "super" || hint.starts_with("super::") {
+            let (super_count, rest) = count_leading_supers(hint);
+            let inline_parts: Vec<&str> =
+                inline_scope.split("::").filter(|s| !s.is_empty()).collect();
+            if super_count <= inline_parts.len() {
+                return Vec::new();
+            }
+            let dir_ups = super_count - inline_parts.len();
+            let norm_path = normalize_module_path(&self.files[file_idx].path, LanguageFamily::Rust);
+            let mut dir_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+            for _ in 0..dir_ups {
+                dir_segs.pop();
+            }
+            let base_dir = dir_segs.join("/");
+            let path = join_slash(&base_dir, &rest.replace("::", "/"));
+            return self.expand_rust_path_attr_targets(
+                path,
+                rctx.explicit_root_file.clone(),
+                seg_count(&base_dir),
+                0,
+            );
+        }
+        let clean_hint = hint.strip_prefix("::").unwrap_or(hint);
+        if !hint.starts_with("::") {
+            let (first_seg, rest_segs) = match clean_hint.split_once("::") {
+                Some((f, r)) => (f, r),
+                None => (clean_hint, ""),
+            };
+            let scope_dir = join_slash(&rctx.child_mod_dir, &inline_scope.replace("::", "/"));
+            if let Some(entry) = self.rust_path_attr_entry(file_idx, inline_scope, first_seg) {
+                if entry.has_inline_variant {
+                    let mut out = vec![SimpleModTarget {
+                        mod_path: join_slash(&scope_dir, &clean_hint.replace("::", "/")),
+                        exp_root: rctx.explicit_root_file.clone(),
+                        min_attr_seg: seg_count(&scope_dir),
+                        has_inline_variant: true,
+                    }];
+                    let tail = rest_segs.replace("::", "/");
+                    for v in &entry.file_variants {
+                        for sub in self.expand_rust_path_attr_targets(
+                            join_slash(v, &tail),
+                            None,
+                            seg_count(v),
+                            1,
+                        ) {
+                            if !out.contains(&sub) {
+                                out.push(sub);
+                            }
+                        }
+                    }
+                    return out;
+                }
+                let tail = rest_segs.replace("::", "/");
+                let mut out = Vec::new();
+                for m in &entry.file_variants {
+                    let var_segs = seg_count(m);
+                    for sub in
+                        self.expand_rust_path_attr_targets(join_slash(m, &tail), None, var_segs, 1)
+                    {
+                        if !out.contains(&sub) {
+                            out.push(sub);
+                        }
+                    }
+                }
+                return out;
+            }
+            let local = join_slash(&scope_dir, &clean_hint.replace("::", "/"));
+            if self.rust_module_exists(&local) {
+                return self.expand_rust_path_attr_targets(
+                    local,
+                    rctx.explicit_root_file.clone(),
+                    seg_count(&scope_dir),
+                    0,
+                );
+            }
+        }
+        let (first, rest) = match clean_hint.split_once("::") {
+            Some((f, r)) => (f, r),
+            None => (clean_hint, ""),
+        };
+        let Some(mapped_src) = self.rust_crates.get(first) else {
+            return Vec::new();
+        };
+        let lib_root = join_slash(mapped_src, "lib.rs");
+        let explicit_lib = if self.by_file_path.contains_key(&lib_root) {
+            Some(lib_root)
+        } else {
+            None
+        };
+        let path = join_slash(mapped_src, &rest.replace("::", "/"));
+        self.expand_rust_path_attr_targets(path, explicit_lib, seg_count(mapped_src), 0)
+    }
+
+    fn find_fn_or_binding_in_rust_mod(
+        &self,
+        file_mod: &str,
+        inline_scope: &str,
+        callee_name: &str,
+        explicit_root_file: Option<&str>,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> (Vec<usize>, Confidence) {
+        let Some(fidxs) = self
+            .by_module_path
+            .get(&(LanguageFamily::Rust, file_mod.to_string()))
+        else {
+            return (Vec::new(), Confidence::Exact);
+        };
+
+        let mut exact = Vec::new();
+        let mut heur = Vec::new();
+        for &fidx in fidxs {
+            if skip_other_crate_root(
+                &self.files[fidx].path,
+                self.rust_contexts[fidx].as_ref(),
+                explicit_root_file,
+            ) {
+                continue;
+            }
+            let (hits, conf) = self.find_fn_or_binding_in_single_rust_file(
+                fidx,
+                inline_scope,
+                callee_name,
+                depth,
+                visited,
+            );
+            if conf == Confidence::Exact {
+                exact.extend(hits);
+            } else {
+                heur.extend(hits);
+            }
+        }
+        if !exact.is_empty() {
+            (exact, Confidence::Exact)
+        } else {
+            (heur, Confidence::Heuristic)
+        }
+    }
+
+    fn find_fn_or_binding_in_single_rust_file(
+        &self,
+        fidx: usize,
+        inline_scope: &str,
+        callee_name: &str,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> (Vec<usize>, Confidence) {
+        let key = (fidx, inline_scope.to_string(), callee_name.to_string());
+        if !visited.insert(key) {
+            return (Vec::new(), Confidence::Exact);
+        }
+
+        let mut exact = Vec::new();
+        for &node_idx in &self.file_nodes[fidx] {
+            let info = &self.indexed[node_idx];
+            if info.name == callee_name
+                && info.kind != SymbolKind::Method
+                && info.module_scope == inline_scope
+                && info.lexical_parent_range.is_none()
+            {
+                exact.push(node_idx);
+            }
+        }
+        if !exact.is_empty() || depth >= MAX_REEXPORT_DEPTH {
+            return (exact, Confidence::Exact);
+        }
+
+        let mut heur = Vec::new();
+        let target_file = &self.files[fidx];
+        // Pass 1: named imports in `(fidx, inline_scope)`.
+        for imp in &target_file.imports {
+            if imp.module_scope != inline_scope || imp.kind == ImportKind::Glob {
+                continue;
+            }
+            if imp.kind == ImportKind::Symbol && imp.local_name == callee_name {
+                let orig = imp.imported_name.as_deref().unwrap_or(callee_name);
+                if let Some((parent, _)) = imp.source_hint.rsplit_once("::") {
+                    if !is_rust_stdlib_path(parent) {
+                        let (hits, conf) = self.resolve_rust_module_path(
+                            fidx,
+                            target_file,
+                            parent,
+                            orig,
+                            inline_scope,
+                            depth + 1,
+                            visited,
+                        );
+                        if conf == Confidence::Exact {
+                            exact.extend(hits);
+                        } else {
+                            heur.extend(hits);
+                        }
+                    }
+                }
+            }
+        }
+        if !exact.is_empty() {
+            return (exact, Confidence::Exact);
+        }
+
+        // In Rust, a named external import in this scope shadows any glob in the same scope
+        // (after local definitions and named in-project imports have been checked above).
+        if self.scope_has_direct_external_named_import(fidx, inline_scope, callee_name) {
+            return (Vec::new(), Confidence::Exact);
+        }
+
+        // Pass 2: glob imports in `(fidx, inline_scope)`.
+        // Fast path: check `by_name` directly against this scope's glob targets before recursing
+        // through every glob (turns 50-module mutual-glob scans from quadratic into O(1) per call).
+        let candidate_nodes = self
+            .by_name
+            .get(&(LanguageFamily::Rust, callee_name.to_string()));
+        let has_non_method_cand = candidate_nodes.is_some_and(|cands| {
+            cands
+                .iter()
+                .any(|&i| self.indexed[i].kind != SymbolKind::Method)
+        });
+        let is_aliased = self.rust_aliased_names.contains(callee_name);
+        if !has_non_method_cand && !is_aliased {
+            return (heur, Confidence::Heuristic);
+        }
+
+        let mut glob_targets: Vec<(&RawImport, Vec<SimpleModTarget>)> = Vec::new();
+        for imp in &target_file.imports {
+            if imp.module_scope != inline_scope
+                || imp.kind != ImportKind::Glob
+                || is_rust_stdlib_path(&imp.source_hint)
+            {
+                continue;
+            }
+            let targets =
+                self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
+            glob_targets.push((imp, targets));
+        }
+
+        if let Some(cands) = candidate_nodes {
+            let mut fast_multi = false;
+            for &node_idx in cands {
+                let info = &self.indexed[node_idx];
+                if info.kind == SymbolKind::Method
+                    || !info.module_scope.is_empty()
+                    || info.lexical_parent_range.is_some()
+                {
+                    continue;
+                }
+                let node_mod = normalize_module_path(&info.file_path, LanguageFamily::Rust);
+                let cand_ctx = self
+                    .by_file_path
+                    .get(&info.file_path)
+                    .and_then(|&cfidx| self.rust_contexts[cfidx].as_ref());
+                let mut matched = false;
+                for (_, targets) in &glob_targets {
+                    if targets.iter().any(|t| t.has_inline_variant) {
+                        continue;
+                    }
+                    if targets.iter().any(|t| {
+                        t.mod_path == node_mod
+                            && !skip_other_crate_root(
+                                &info.file_path,
+                                cand_ctx,
+                                t.exp_root.as_deref(),
+                            )
+                    }) {
+                        matched = true;
+                        if targets.len() > 1 {
+                            fast_multi = true;
+                        }
+                    }
+                }
+                if matched {
+                    exact.push(node_idx);
+                }
+            }
+            if !exact.is_empty() {
+                let conf = if fast_multi {
+                    Confidence::Heuristic
+                } else {
+                    Confidence::Exact
+                };
+                return (exact, conf);
+            }
+        }
+
+        // Fallback: multi-hop glob chains or aliased re-exports inside globbed modules.
+        for (imp, _) in glob_targets {
+            let (hits, conf) = self.resolve_rust_module_path(
+                fidx,
+                target_file,
+                &imp.source_hint,
+                callee_name,
+                inline_scope,
+                depth + 1,
+                visited,
+            );
+            if conf == Confidence::Exact {
+                exact.extend(hits);
+            } else {
+                heur.extend(hits);
+            }
+        }
+        if !exact.is_empty() {
+            (exact, Confidence::Exact)
+        } else {
+            (heur, Confidence::Heuristic)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_type_method_or_binding_in_rust_mod(
+        &self,
+        file_mod: &str,
+        inline_scope: &str,
+        type_name: &str,
+        callee_name: &str,
+        explicit_root_file: Option<&str>,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> (Vec<usize>, Confidence) {
+        let Some(fidxs) = self
+            .by_module_path
+            .get(&(LanguageFamily::Rust, file_mod.to_string()))
+        else {
+            return (Vec::new(), Confidence::Exact);
+        };
+
+        let mut exact = Vec::new();
+        let mut heur = Vec::new();
+        for &fidx in fidxs {
+            if skip_other_crate_root(
+                &self.files[fidx].path,
+                self.rust_contexts[fidx].as_ref(),
+                explicit_root_file,
+            ) {
+                continue;
+            }
+            let (hits, conf) = self.find_type_method_or_binding_in_single_rust_file(
+                fidx,
+                inline_scope,
+                type_name,
+                callee_name,
+                depth,
+                visited,
+            );
+            if conf == Confidence::Exact {
+                exact.extend(hits);
+            } else {
+                heur.extend(hits);
+            }
+        }
+        if !exact.is_empty() {
+            (exact, Confidence::Exact)
+        } else {
+            (heur, Confidence::Heuristic)
+        }
+    }
+
+    fn find_type_method_or_binding_in_single_rust_file(
+        &self,
+        fidx: usize,
+        inline_scope: &str,
+        type_name: &str,
+        callee_name: &str,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> (Vec<usize>, Confidence) {
+        let key = (
+            fidx,
+            inline_scope.to_string(),
+            format!("{type_name}::{callee_name}"),
+        );
+        if !visited.insert(key) {
+            return (Vec::new(), Confidence::Exact);
+        }
+
+        let mut exact = Vec::new();
+        for &node_idx in &self.file_nodes[fidx] {
+            let info = &self.indexed[node_idx];
+            if info.name == callee_name
+                && info.container.as_deref() == Some(type_name)
+                && info.module_scope == inline_scope
+            {
+                exact.push(node_idx);
+            }
+        }
+        if !exact.is_empty() || depth >= MAX_REEXPORT_DEPTH {
+            return (exact, Confidence::Exact);
+        }
+
+        let mut heur = Vec::new();
+        let target_file = &self.files[fidx];
+        // Pass 1: named imports in `(fidx, inline_scope)`.
+        for imp in &target_file.imports {
+            if imp.module_scope != inline_scope || imp.kind == ImportKind::Glob {
+                continue;
+            }
+            if imp.local_name == type_name && !is_rust_stdlib_path(&imp.source_hint) {
+                let (hits, conf) = self.resolve_rust_module_path(
+                    fidx,
+                    target_file,
+                    &imp.source_hint,
+                    callee_name,
+                    inline_scope,
+                    depth + 1,
+                    visited,
+                );
+                if conf == Confidence::Exact {
+                    exact.extend(hits);
+                } else {
+                    heur.extend(hits);
+                }
+            }
+        }
+        if !exact.is_empty() {
+            return (exact, Confidence::Exact);
+        }
+
+        // A named external import for `type_name` in this scope shadows globs (e.g. `use std::process::Command; use crate::cli::*;`),
+        // after local definitions and named in-project imports have been checked above.
+        if self.scope_has_direct_external_named_import(fidx, inline_scope, type_name) {
+            return (Vec::new(), Confidence::Exact);
+        }
+
+        // Pass 2: glob imports in `(fidx, inline_scope)`.
+        // Gate glob type fan-out in O(1) and check `by_container_and_name` directly against
+        // this scope's glob targets before recursing through every glob.
+        let candidate_nodes = self.by_container_and_name.get(&(
+            LanguageFamily::Rust,
+            type_name.to_string(),
+            callee_name.to_string(),
+        ));
+        let is_aliased = self.rust_aliased_names.contains(type_name);
+        if candidate_nodes.is_none() && !is_aliased {
+            return (heur, Confidence::Heuristic);
+        }
+
+        let mut glob_targets: Vec<(&RawImport, Vec<SimpleModTarget>)> = Vec::new();
+        for imp in &target_file.imports {
+            if imp.module_scope != inline_scope
+                || imp.kind != ImportKind::Glob
+                || is_rust_stdlib_path(&imp.source_hint)
+            {
+                continue;
+            }
+            let targets =
+                self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
+            glob_targets.push((imp, targets));
+        }
+
+        if let Some(cands) = candidate_nodes {
+            let mut fast_multi = false;
+            for &node_idx in cands {
+                let info = &self.indexed[node_idx];
+                if !info.module_scope.is_empty() {
+                    continue;
+                }
+                let node_mod = normalize_module_path(&info.file_path, LanguageFamily::Rust);
+                let cand_ctx = self
+                    .by_file_path
+                    .get(&info.file_path)
+                    .and_then(|&cfidx| self.rust_contexts[cfidx].as_ref());
+                let mut matched = false;
+                for (_, targets) in &glob_targets {
+                    if targets.iter().any(|t| t.has_inline_variant) {
+                        continue;
+                    }
+                    if targets.iter().any(|t| {
+                        t.mod_path == node_mod
+                            && !skip_other_crate_root(
+                                &info.file_path,
+                                cand_ctx,
+                                t.exp_root.as_deref(),
+                            )
+                    }) {
+                        matched = true;
+                        if targets.len() > 1 {
+                            fast_multi = true;
+                        }
+                    }
+                }
+                if matched {
+                    exact.push(node_idx);
+                }
+            }
+            if !exact.is_empty() {
+                let conf = if fast_multi {
+                    Confidence::Heuristic
+                } else {
+                    Confidence::Exact
+                };
+                return (exact, conf);
+            }
+        }
+
+        for (imp, _) in glob_targets {
+            let glob_type_path = format!("{}::{type_name}", imp.source_hint);
+            let (hits, conf) = self.resolve_rust_module_path(
+                fidx,
+                target_file,
+                &glob_type_path,
+                callee_name,
+                inline_scope,
+                depth + 1,
+                visited,
+            );
+            if conf == Confidence::Exact {
+                exact.extend(hits);
+            } else {
+                heur.extend(hits);
+            }
+        }
+        if !exact.is_empty() {
+            (exact, Confidence::Exact)
+        } else {
+            (heur, Confidence::Heuristic)
+        }
+    }
+
+    fn find_in_same_file_rust_scope(
+        &self,
+        file_idx: usize,
+        base_scope: &str,
+        rest: &str,
+        callee_name: &str,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> (Vec<usize>, Confidence) {
+        let target_scope = join_colons(base_scope, rest);
+        let fn_matches = self.find_fn_or_binding_in_single_rust_file(
+            file_idx,
+            &target_scope,
+            callee_name,
+            depth,
+            visited,
+        );
+        if !fn_matches.0.is_empty() {
+            return fn_matches;
+        }
+
+        if !rest.is_empty() {
+            let (mod_sub, type_name) = split_mod_and_type(rest);
+            let method_scope = join_colons(base_scope, mod_sub);
+            return self.find_type_method_or_binding_in_single_rust_file(
+                file_idx,
+                &method_scope,
+                type_name,
+                callee_name,
+                depth,
+                visited,
+            );
+        }
+        (Vec::new(), Confidence::Exact)
+    }
+
+    fn rust_module_exists(&self, module_path: &str) -> bool {
+        self.by_module_path
+            .contains_key(&(LanguageFamily::Rust, module_path.to_string()))
+            || self.by_file_path.contains_key(&format!("{module_path}.rs"))
+            || self
+                .by_file_path
+                .contains_key(&format!("{module_path}/mod.rs"))
+    }
+
+    fn same_file_in_scope(
+        &self,
+        file_idx: usize,
+        call: &RawCall,
+        caller_mod_scope: &str,
+    ) -> Vec<usize> {
+        let mut nested_matches = Vec::new();
+        let mut top_matches = Vec::new();
+
+        for &i in &self.file_nodes[file_idx] {
+            let info = &self.indexed[i];
+            if info.name != call.callee_name || info.kind == SymbolKind::Method {
+                continue;
+            }
+            if info.module_scope != caller_mod_scope {
+                continue;
+            }
+            match info.lexical_parent_range {
+                Some((p_start, p_end)) => {
+                    if p_start <= call.byte && call.byte < p_end {
+                        nested_matches.push(i);
+                    }
+                }
+                None => top_matches.push(i),
+            }
+        }
+
+        if !nested_matches.is_empty() {
+            nested_matches
+        } else {
+            top_matches
+        }
+    }
+
+    fn same_file_constructor(&self, file_idx: usize, class_name: &str) -> Vec<usize> {
+        let direct: Vec<usize> = self.file_nodes[file_idx]
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let info = &self.indexed[i];
+                info.name == "__init__"
+                    && info.kind == SymbolKind::Method
+                    && info.container.as_deref() == Some(class_name)
+            })
+            .collect();
+        if !direct.is_empty() {
+            return direct;
+        }
+        if self.file_has_class(file_idx, class_name) {
+            return self.resolve_in_bases(file_idx, LanguageFamily::Python, class_name, "__init__");
+        }
+        Vec::new()
+    }
+
+    fn same_file_qualified(
+        &self,
+        file_idx: usize,
+        family: LanguageFamily,
+        qual: &str,
+        callee_name: &str,
+        caller_mod_scope: &str,
+    ) -> Vec<usize> {
+        let direct: Vec<usize> = self.file_nodes[file_idx]
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let info = &self.indexed[i];
+                info.name == callee_name
+                    && info.module_scope == caller_mod_scope
+                    && (info.container.as_deref() == Some(qual)
+                        || info.qualified_name == format!("{qual}::{callee_name}")
+                        || info.qualified_name == format!("{qual}.{callee_name}"))
+            })
+            .collect();
+        if !direct.is_empty() {
+            return direct;
+        }
+        if family == LanguageFamily::Python && self.file_has_class(file_idx, qual) {
+            return self.resolve_in_bases(file_idx, family, qual, callee_name);
+        }
+        Vec::new()
+    }
+
+    /// Resolves Rust `use` statements strictly inside `caller_mod_scope` (in Rust, child `mod` blocks
+    /// do not inherit parent `use` bindings). Checks named imports first, then glob imports for both
+    /// unqualified calls (`go()`) and qualified calls (`Client::new()`, `api::Client::new()`).
+    fn resolve_rust_imports_in_scope(
+        &self,
+        file_idx: usize,
+        file: &ExtractedFile,
+        call: &RawCall,
+        caller_mod_scope: &str,
+    ) -> ImportLookup {
+        let mut matched_external_import = false;
+        let mut matched_project_import = false;
+        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
+        let mut heur_matches: BTreeSet<usize> = BTreeSet::new();
+
+        // Pass A: named imports in `caller_mod_scope`.
+        for imp in &file.imports {
+            if imp.module_scope != caller_mod_scope || imp.kind == ImportKind::Glob {
+                continue;
+            }
+            if call.qualifier.is_none()
+                && !call.is_method_call
+                && imp.local_name == call.callee_name
+            {
+                let target_name = imp.imported_name.as_deref().unwrap_or(&call.callee_name);
+                if let Some((parent_mod, _)) = imp.source_hint.rsplit_once("::") {
+                    if is_rust_stdlib_path(parent_mod) {
+                        matched_external_import = true;
+                        continue;
+                    }
+                    let is_in_project = is_rust_relative_or_crate_path(parent_mod)
+                        || self.rust_unprefixed_path_is_local(
+                            file_idx,
+                            parent_mod,
+                            &imp.module_scope,
+                        )
+                        || self.is_known_rust_crate_path(parent_mod);
+                    if is_in_project {
+                        let mut visited = HashSet::new();
+                        let (hits, conf) = self.resolve_rust_module_path(
+                            file_idx,
+                            file,
+                            parent_mod,
+                            target_name,
+                            &imp.module_scope,
+                            0,
+                            &mut visited,
+                        );
+                        if !hits.is_empty() {
+                            matched_project_import = true;
+                            if conf == Confidence::Exact {
+                                exact_matches.extend(hits);
+                            } else {
+                                heur_matches.extend(hits);
+                            }
+                        } else {
+                            let mut ext_visited = HashSet::new();
+                            if self.glob_target_has_external_import(
+                                file_idx,
+                                parent_mod,
+                                &imp.module_scope,
+                                target_name,
+                                0,
+                                &mut ext_visited,
+                            ) {
+                                matched_external_import = true;
+                            } else {
+                                matched_project_import = true;
+                            }
+                        }
+                    } else {
+                        let first_crate = parent_mod
+                            .strip_prefix("::")
+                            .unwrap_or(parent_mod)
+                            .split("::")
+                            .next()
+                            .unwrap_or("");
+                        if call.callee_name.ends_with('!') || !is_rust_proc_macro_crate(first_crate)
+                        {
+                            matched_external_import = true;
+                        }
+                    }
+                }
+            } else if let Some(qual) = call.qualifier.as_deref() {
+                if qual.starts_with("::") {
+                    continue;
+                }
+                let root_qual = qual.split("::").next();
+                if root_qual != Some(imp.local_name.as_str()) {
+                    continue;
+                }
+                if is_rust_stdlib_path(&imp.source_hint) {
+                    matched_external_import = true;
+                    continue;
+                }
+                let expanded_qual = if qual == imp.local_name {
+                    imp.source_hint.clone()
+                } else if let Some(rest) = qual.strip_prefix(&format!("{}::", imp.local_name)) {
+                    format!("{}::{rest}", imp.source_hint)
+                } else {
+                    continue;
+                };
+                let is_in_project = is_rust_relative_or_crate_path(&expanded_qual)
+                    || self.rust_unprefixed_path_is_local(
+                        file_idx,
+                        &expanded_qual,
+                        &imp.module_scope,
+                    )
+                    || self.is_known_rust_crate_path(&expanded_qual);
+                if is_in_project {
+                    let mut visited = HashSet::new();
+                    let (hits, conf) = self.resolve_rust_module_path(
+                        file_idx,
+                        file,
+                        &expanded_qual,
+                        &call.callee_name,
+                        &imp.module_scope,
+                        0,
+                        &mut visited,
+                    );
+                    if !hits.is_empty() {
+                        matched_project_import = true;
+                        if conf == Confidence::Exact {
+                            exact_matches.extend(hits);
+                        } else {
+                            heur_matches.extend(hits);
+                        }
+                    } else {
+                        let mut ext_visited = HashSet::new();
+                        let is_ext_reexport = self.glob_target_has_external_import(
+                            file_idx,
+                            &expanded_qual,
+                            &imp.module_scope,
+                            &call.callee_name,
+                            0,
+                            &mut ext_visited,
+                        ) || expanded_qual.rsplit_once("::").is_some_and(
+                            |(parent, sym)| {
+                                self.glob_target_has_external_import(
+                                    file_idx,
+                                    parent,
+                                    &imp.module_scope,
+                                    sym,
+                                    0,
+                                    &mut ext_visited,
+                                )
+                            },
+                        );
+                        if is_ext_reexport {
+                            matched_external_import = true;
+                        } else {
+                            matched_project_import = true;
+                        }
+                    }
+                } else {
+                    let first_crate = expanded_qual
+                        .strip_prefix("::")
+                        .unwrap_or(&expanded_qual)
+                        .split("::")
+                        .next()
+                        .unwrap_or("");
+                    if call.callee_name.ends_with('!') || !is_rust_proc_macro_crate(first_crate) {
+                        matched_external_import = true;
+                    }
+                }
+            }
+        }
+
+        if !exact_matches.is_empty() {
+            return ImportLookup::Matched(tag_matches(
+                exact_matches.into_iter().collect(),
+                Confidence::Exact,
+            ));
+        }
+        if !heur_matches.is_empty() {
+            return ImportLookup::Matched(tag_matches(
+                heur_matches.into_iter().collect(),
+                Confidence::Heuristic,
+            ));
+        }
+        if matched_external_import && !matched_project_import {
+            return ImportLookup::ExternalImport;
+        }
+        if matched_project_import {
+            return ImportLookup::NotImported;
+        }
+
+        // Pass B: glob imports in `caller_mod_scope` (handles both `go()` and `Client::new()`).
+        // Resolve exact project definitions FIRST (e.g. `use std::env; fn env() {}` resolves to `fn env`),
+        // then check recursively whether the glob target imports `target_sym` from an external crate
+        // so external imports are not hijacked by heuristic fallbacks.
+        let target_sym = match call.qualifier.as_deref() {
+            None if !call.is_method_call => Some(call.callee_name.as_str()),
+            Some(q) if !q.starts_with("::") => q.split("::").next(),
+            _ => None,
+        };
+        let mut glob_saw_external = false;
+        let mut glob_visited: HashSet<VisitKey> = HashSet::new();
+        let mut ext_visited: HashSet<(usize, String, String)> = HashSet::new();
+        for imp in &file.imports {
+            if imp.module_scope != caller_mod_scope
+                || imp.kind != ImportKind::Glob
+                || is_rust_stdlib_path(&imp.source_hint)
+            {
+                continue;
+            }
+            let glob_qual = match call.qualifier.as_deref() {
+                None if !call.is_method_call => imp.source_hint.clone(),
+                Some(q) if !q.starts_with("::") => format!("{}::{q}", imp.source_hint),
+                _ => continue,
+            };
+            let (glob_hits, conf) = self.resolve_rust_module_path(
+                file_idx,
+                file,
+                &glob_qual,
+                &call.callee_name,
+                &imp.module_scope,
+                0,
+                &mut glob_visited,
+            );
+            if !glob_hits.is_empty() {
+                if conf == Confidence::Exact {
+                    exact_matches.extend(glob_hits);
+                } else {
+                    heur_matches.extend(glob_hits);
+                }
+                continue;
+            }
+            if let Some(sym) = target_sym {
+                if self.glob_target_has_external_import(
+                    file_idx,
+                    &imp.source_hint,
+                    caller_mod_scope,
+                    sym,
+                    0,
+                    &mut ext_visited,
+                ) {
+                    glob_saw_external = true;
+                    continue;
+                }
+            }
+        }
+
+        if !exact_matches.is_empty() {
+            ImportLookup::Matched(tag_matches(
+                exact_matches.into_iter().collect(),
+                Confidence::Exact,
+            ))
+        } else if !heur_matches.is_empty() {
+            ImportLookup::Matched(tag_matches(
+                heur_matches.into_iter().collect(),
+                Confidence::Heuristic,
+            ))
+        } else if glob_saw_external {
+            ImportLookup::ExternalImport
+        } else {
+            ImportLookup::NotImported
+        }
+    }
+
+    fn glob_target_has_external_import(
+        &self,
+        file_idx: usize,
+        glob_source: &str,
+        caller_mod_scope: &str,
+        sym: &str,
+        depth: usize,
+        visited: &mut HashSet<(usize, String, String)>,
+    ) -> bool {
+        if depth >= MAX_REEXPORT_DEPTH {
+            return false;
+        }
+        // Case 1: `use super::*;` inside an inline `mod` -> inspect parent scope in the same file.
+        if glob_source == "super" || glob_source.starts_with("super::") {
+            let (super_count, rest) = count_leading_supers(glob_source);
+            let inline_parts: Vec<&str> = caller_mod_scope
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .collect();
+            if super_count <= inline_parts.len() {
+                let parent_scope = inline_parts[..inline_parts.len() - super_count].join("::");
+                let target_scope = join_colons(&parent_scope, rest);
+                return self.scope_has_external_named_import(
+                    file_idx,
+                    &target_scope,
+                    sym,
+                    depth + 1,
+                    visited,
+                );
+            }
+        }
+        // Case 2: inline sibling/child module in the same file (`use prelude::*;` or `use self::prelude::*;`).
+        let inline_rel = glob_source.strip_prefix("self::").unwrap_or(glob_source);
+        if !inline_rel.is_empty()
+            && !matches!(inline_rel, "crate" | "self" | "super")
+            && !inline_rel.starts_with("crate::")
+            && !inline_rel.starts_with("super::")
+        {
+            let inline_target = join_colons(caller_mod_scope, inline_rel);
+            if self.files[file_idx]
+                .imports
+                .iter()
+                .any(|i| i.module_scope == inline_target)
+                && self.scope_has_external_named_import(
+                    file_idx,
+                    &inline_target,
+                    sym,
+                    depth + 1,
+                    visited,
+                )
+            {
+                return true;
+            }
+        }
+        // Case 3: file-based or file+inline-scope target (`use crate::prelude::*;`, `use crate::app::prelude::*;`,
+        // file-based `use super::*;`, or workspace crate prelude).
+        for target in self.resolve_rust_simple_mod_targets(file_idx, glob_source, caller_mod_scope)
+        {
+            let segs: Vec<&str> = target
+                .mod_path
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
+            for split in (0..=segs.len()).rev() {
+                let file_mod = segs[..split].join("/");
+                let inline_scope = segs[split..].join("::");
+                if let Some(fidxs) = self.by_module_path.get(&(LanguageFamily::Rust, file_mod)) {
+                    for &target_fidx in fidxs {
+                        if skip_other_crate_root(
+                            &self.files[target_fidx].path,
+                            self.rust_contexts[target_fidx].as_ref(),
+                            target.exp_root.as_deref(),
+                        ) {
+                            continue;
+                        }
+                        if self.scope_has_external_named_import(
+                            target_fidx,
+                            &inline_scope,
+                            sym,
+                            depth + 1,
+                            visited,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn scope_has_direct_external_named_import(&self, fidx: usize, scope: &str, sym: &str) -> bool {
+        // Local type/trait/function definitions in this scope take precedence over external imports
+        // (e.g. `use std::env; fn env() {}`, or a local `struct`/`trait` paired with a derive macro).
+        if self.files[fidx]
+            .defined_types
+            .get(scope)
+            .is_some_and(|types| types.contains(sym))
+        {
+            return false;
+        }
+        if self.file_nodes[fidx].iter().any(|&node_idx| {
+            let info = &self.indexed[node_idx];
+            info.name == sym
+                && info.kind != SymbolKind::Method
+                && info.module_scope == scope
+                && info.lexical_parent_range.is_none()
+        }) {
+            return false;
+        }
+
+        let mut saw_external = false;
+        for imp in &self.files[fidx].imports {
+            if imp.module_scope != scope || imp.kind == ImportKind::Glob || imp.local_name != sym {
+                continue;
+            }
+            let check_path = imp
+                .source_hint
+                .rsplit_once("::")
+                .map(|(p, _)| p)
+                .unwrap_or(&imp.source_hint);
+            if is_rust_stdlib_path(check_path) {
+                saw_external = true;
+                continue;
+            }
+            let in_project = is_rust_relative_or_crate_path(check_path)
+                || self.rust_unprefixed_path_is_local(fidx, check_path, scope)
+                || self.is_known_rust_crate_path(check_path);
+            if in_project {
+                // An explicit in-project named import exists in this scope (e.g. `pub use zeroable::Zeroable`
+                // alongside `pub use probe_derive::Zeroable`), so do not suppress it as external.
+                return false;
+            }
+            // Proc-macro / derive crates live strictly in the macro namespace and cannot shadow
+            // types, traits, or functions re-exported via a sibling glob (`pub use zeroable::*; pub use bytemuck_derive::Zeroable;`).
+            let first_crate = check_path
+                .strip_prefix("::")
+                .unwrap_or(check_path)
+                .split("::")
+                .next()
+                .unwrap_or("");
+            if !is_rust_proc_macro_crate(first_crate) {
+                saw_external = true;
+            }
+        }
+        saw_external
+    }
+
+    fn scope_has_external_named_import(
+        &self,
+        fidx: usize,
+        scope: &str,
+        sym: &str,
+        depth: usize,
+        visited: &mut HashSet<(usize, String, String)>,
+    ) -> bool {
+        let key = (fidx, scope.to_string(), sym.to_string());
+        if let Some(&cached) = self.external_import_cache.borrow().get(&key) {
+            if depth == 0 || !cached {
+                return cached;
+            }
+        }
+        if !visited.insert(key.clone()) {
+            return false;
+        }
+        let result = self.scope_has_external_named_import_inner(fidx, scope, sym, depth, visited);
+        if depth == 0 {
+            self.external_import_cache.borrow_mut().insert(key, result);
+        }
+        result
+    }
+
+    fn scope_has_external_named_import_inner(
+        &self,
+        fidx: usize,
+        scope: &str,
+        sym: &str,
+        depth: usize,
+        visited: &mut HashSet<(usize, String, String)>,
+    ) -> bool {
+        if self.scope_has_direct_external_named_import(fidx, scope, sym) {
+            return true;
+        }
+        if depth >= MAX_REEXPORT_DEPTH {
+            return false;
+        }
+        // Follow named in-project re-exports (e.g. `a.rs` has `pub use crate::b::Command`, `b.rs` has `pub use clap::Command`).
+        for imp in &self.files[fidx].imports {
+            if imp.module_scope != scope || imp.kind == ImportKind::Glob || imp.local_name != sym {
+                continue;
+            }
+            let orig = imp.imported_name.as_deref().unwrap_or(sym);
+            if let Some((parent, _)) = imp.source_hint.rsplit_once("::") {
+                if !is_rust_stdlib_path(parent)
+                    && self.glob_target_has_external_import(
+                        fidx,
+                        parent,
+                        scope,
+                        orig,
+                        depth + 1,
+                        visited,
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        // Recurse through nested glob imports (e.g. `use crate::prelude::*;` or nested `mod unix { use super::*; }`).
+        for imp in &self.files[fidx].imports {
+            if imp.module_scope != scope
+                || imp.kind != ImportKind::Glob
+                || is_rust_stdlib_path(&imp.source_hint)
+            {
+                continue;
+            }
+            if self.glob_target_has_external_import(
+                fidx,
+                &imp.source_hint,
+                scope,
+                sym,
+                depth,
+                visited,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn resolve_via_imports(
+        &self,
+        file_idx: usize,
+        file: &ExtractedFile,
+        family: LanguageFamily,
+        call: &RawCall,
+        caller_mod_scope: &str,
+    ) -> ImportLookup {
+        if family == LanguageFamily::Rust {
+            return self.resolve_rust_imports_in_scope(file_idx, file, call, caller_mod_scope);
+        }
+
+        let mut matched_external_import = false;
+        let mut matched_project_import = false;
+        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
+        let mut glob_visited: HashSet<VisitKey> = HashSet::new();
+
+        for imp in &file.imports {
+            if imp.kind == ImportKind::Glob && call.qualifier.is_none() && !call.is_method_call {
+                for target_fidx in self.files_matching_import(file_idx, file, imp, family) {
+                    if let PyLookup::Found(hits) = self.resolve_python_symbol_in_file(
+                        target_fidx,
+                        &call.callee_name,
+                        0,
+                        &mut glob_visited,
+                    ) {
+                        exact_matches.extend(hits);
+                    }
+                }
+                continue;
+            }
+
+            if call.qualifier.is_none()
+                && !call.is_method_call
+                && imp.local_name == call.callee_name
+            {
+                let target_name = imp.imported_name.as_deref().unwrap_or(&call.callee_name);
+
+                let target_files = self.files_matching_import(file_idx, file, imp, family);
+                if target_files.is_empty() {
+                    matched_external_import = true;
+                    continue;
+                }
+                let mut visited = HashSet::new();
+                let mut saw_external_reexport = false;
+                for target_fidx in target_files {
+                    match self.resolve_python_symbol_in_file(
+                        target_fidx,
+                        target_name,
+                        0,
+                        &mut visited,
+                    ) {
+                        PyLookup::Found(hits) => {
+                            matched_project_import = true;
+                            exact_matches.extend(hits);
+                        }
+                        PyLookup::ExternalReexport => {
+                            saw_external_reexport = true;
+                        }
+                        PyLookup::NotFound => {
+                            matched_project_import = true;
+                        }
+                    }
+                }
+                if saw_external_reexport && exact_matches.is_empty() {
+                    matched_external_import = true;
+                }
+            } else if let Some(qual) = call.qualifier.as_deref() {
+                let root_qual = qual.split("::").next().and_then(|s| s.split('.').next());
+                if root_qual != Some(imp.local_name.as_str()) {
+                    continue;
+                }
+
+                let imported_sym = imp.imported_name.as_deref().unwrap_or(&imp.local_name);
+                let exact_mod_files =
+                    self.files_matching_import_module(file_idx, file, imp, qual, family);
+                let base_files = self.files_matching_import(file_idx, file, imp, family);
+                let parent_mod_files = qual
+                    .rsplit_once('.')
+                    .map(|(m, _)| self.files_matching_import_module(file_idx, file, imp, m, family))
+                    .unwrap_or_default();
+
+                let in_project = !exact_mod_files.is_empty()
+                    || !base_files.is_empty()
+                    || !parent_mod_files.is_empty();
+                if !in_project {
+                    matched_external_import = true;
+                    continue;
+                }
+                matched_project_import = true;
+
+                if imp.kind == ImportKind::Symbol && qual == imp.local_name {
+                    let mut visited = HashSet::new();
+                    for &target_fidx in &base_files {
+                        for (cls_fidx, cls_name) in self.resolve_python_class_in_file(
+                            target_fidx,
+                            imported_sym,
+                            0,
+                            &mut visited,
+                        ) {
+                            self.collect_python_class_method(
+                                cls_fidx,
+                                &cls_name,
+                                &call.callee_name,
+                                &mut exact_matches,
+                            );
+                        }
+                    }
+                }
+
+                if exact_matches.is_empty() {
+                    let mut visited = HashSet::new();
+                    let mut saw_external_reexport = false;
+                    for &target_fidx in &exact_mod_files {
+                        match self.resolve_python_symbol_in_file(
+                            target_fidx,
+                            &call.callee_name,
+                            0,
+                            &mut visited,
+                        ) {
+                            PyLookup::Found(hits) => exact_matches.extend(hits),
+                            PyLookup::ExternalReexport => saw_external_reexport = true,
+                            PyLookup::NotFound => {}
+                        }
+                    }
+                    if saw_external_reexport && exact_matches.is_empty() {
+                        return ImportLookup::ExternalImport;
+                    }
+                }
+
+                if exact_matches.is_empty() {
+                    if let Some((_, class_part)) = qual.rsplit_once('.') {
+                        let mut visited = HashSet::new();
+                        for &target_fidx in &parent_mod_files {
+                            for (cls_fidx, cls_name) in self.resolve_python_class_in_file(
+                                target_fidx,
+                                class_part,
+                                0,
+                                &mut visited,
+                            ) {
+                                self.collect_python_class_method(
+                                    cls_fidx,
+                                    &cls_name,
+                                    &call.callee_name,
+                                    &mut exact_matches,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !exact_matches.is_empty() {
+            ImportLookup::Matched(tag_matches(
+                exact_matches.into_iter().collect(),
+                Confidence::Exact,
+            ))
+        } else if matched_external_import && !matched_project_import {
+            ImportLookup::ExternalImport
+        } else {
+            ImportLookup::NotImported
+        }
+    }
+
+    /// Resolves a function or class constructor in `file_idx`, following explicit imports/re-exports
+    /// recorded in that file (e.g. `pkg/__init__.py`) with alias mapping and a visited set.
+    fn resolve_python_symbol_in_file(
+        &self,
+        file_idx: usize,
+        name: &str,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> PyLookup {
+        let key = (file_idx, String::new(), name.to_string());
+        if !visited.insert(key) {
+            return PyLookup::NotFound;
+        }
+
+        let mut results = Vec::new();
+        for &idx in &self.file_nodes[file_idx] {
+            let info = &self.indexed[idx];
+            if info.name == name
+                && info.kind != SymbolKind::Method
+                && info.lexical_parent_range.is_none()
+            {
+                results.push(idx);
+            }
+        }
+        if !results.is_empty() {
+            return PyLookup::Found(results);
+        }
+
+        let ctors = self.same_file_constructor(file_idx, name);
+        if !ctors.is_empty() {
+            return PyLookup::Found(ctors);
+        }
+
+        if depth >= MAX_REEXPORT_DEPTH {
+            return PyLookup::NotFound;
+        }
+
+        // Follow explicit imports inside `file_idx` (e.g. `from .impl import run_impl as run`).
+        let mut saw_external = false;
+        let file = &self.files[file_idx];
+        for imp in &file.imports {
+            if imp.kind == ImportKind::Symbol && imp.local_name == name {
+                let orig = imp.imported_name.as_deref().unwrap_or(name);
+                let targets =
+                    self.files_matching_import(file_idx, file, imp, LanguageFamily::Python);
+                if targets.is_empty() {
+                    saw_external = true;
+                    continue;
+                }
+                for target_fidx in targets {
+                    match self.resolve_python_symbol_in_file(target_fidx, orig, depth + 1, visited)
+                    {
+                        PyLookup::Found(hits) => results.extend(hits),
+                        PyLookup::ExternalReexport => saw_external = true,
+                        PyLookup::NotFound => {}
+                    }
+                }
+            } else if imp.kind == ImportKind::Glob {
+                for target_fidx in
+                    self.files_matching_import(file_idx, file, imp, LanguageFamily::Python)
+                {
+                    if let PyLookup::Found(hits) =
+                        self.resolve_python_symbol_in_file(target_fidx, name, depth + 1, visited)
+                    {
+                        results.extend(hits);
+                    }
+                }
+            }
+        }
+        if !results.is_empty() {
+            PyLookup::Found(results)
+        } else if saw_external {
+            PyLookup::ExternalReexport
+        } else {
+            PyLookup::NotFound
+        }
+    }
+
+    /// Resolves a class `(file_idx, class_name)` defined in or re-exported by `file_idx`.
+    fn resolve_python_class_in_file(
+        &self,
+        file_idx: usize,
+        class_name: &str,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> Vec<(usize, String)> {
+        let key = (file_idx, "cls".to_string(), class_name.to_string());
+        if !visited.insert(key) {
+            return Vec::new();
+        }
+
+        if self.file_has_class(file_idx, class_name) {
+            return vec![(file_idx, class_name.to_string())];
+        }
+        if depth >= MAX_REEXPORT_DEPTH {
+            return Vec::new();
+        }
+
+        let mut results = Vec::new();
+        let file = &self.files[file_idx];
+        for imp in &file.imports {
+            if imp.kind == ImportKind::Symbol && imp.local_name == class_name {
+                let orig = imp.imported_name.as_deref().unwrap_or(class_name);
+                for target_fidx in
+                    self.files_matching_import(file_idx, file, imp, LanguageFamily::Python)
+                {
+                    results.extend(self.resolve_python_class_in_file(
+                        target_fidx,
+                        orig,
+                        depth + 1,
+                        visited,
+                    ));
+                }
+            } else if imp.kind == ImportKind::Glob {
+                for target_fidx in
+                    self.files_matching_import(file_idx, file, imp, LanguageFamily::Python)
+                {
+                    results.extend(self.resolve_python_class_in_file(
+                        target_fidx,
+                        class_name,
+                        depth + 1,
+                        visited,
+                    ));
+                }
+            }
+        }
+        results
+    }
+
+    fn collect_python_class_method(
+        &self,
+        file_idx: usize,
+        class_name: &str,
+        method_name: &str,
+        matches: &mut BTreeSet<usize>,
+    ) {
+        let mut found = false;
+        for &idx in &self.file_nodes[file_idx] {
+            let info = &self.indexed[idx];
+            if info.name == method_name
+                && info.kind == SymbolKind::Method
+                && info.container.as_deref() == Some(class_name)
+            {
+                matches.insert(idx);
+                found = true;
+            }
+        }
+        if !found && self.file_has_class(file_idx, class_name) {
+            matches.extend(self.resolve_in_bases(
+                file_idx,
+                LanguageFamily::Python,
+                class_name,
+                method_name,
+            ));
+        }
+    }
+
+    fn files_matching_import(
+        &self,
+        importing_fidx: usize,
+        file: &ExtractedFile,
+        imp: &RawImport,
+        family: LanguageFamily,
+    ) -> Vec<usize> {
+        let Some(expected) = resolve_import_module_path(file, imp, None) else {
+            return Vec::new();
+        };
+        self.lookup_module_candidates(
+            importing_fidx,
+            &file.path,
+            &expected,
+            family,
+            imp.relative_dots > 0,
+        )
+    }
+
+    fn files_matching_import_module(
+        &self,
+        importing_fidx: usize,
+        file: &ExtractedFile,
+        imp: &RawImport,
+        qual: &str,
+        family: LanguageFamily,
+    ) -> Vec<usize> {
+        let Some(expected) = resolve_import_module_path(file, imp, Some(qual)) else {
+            return Vec::new();
+        };
+        self.lookup_module_candidates(
+            importing_fidx,
+            &file.path,
+            &expected,
+            family,
+            imp.relative_dots > 0,
+        )
+    }
+
+    /// O(1) lookup trying exact relative path, or for absolute imports walking non-package
+    /// ancestor roots (and `<ancestor>/src/`) nearest-first while excluding the importing file itself.
+    fn lookup_module_candidates(
+        &self,
+        importing_fidx: usize,
+        importing_file: &str,
+        expected: &str,
+        family: LanguageFamily,
+        exact_only: bool,
+    ) -> Vec<usize> {
+        for candidate in
+            candidate_module_paths(importing_file, expected, exact_only, self.python_packages)
+        {
+            if let Some(files) = self.by_module_path.get(&(family, candidate)) {
+                let filtered: Vec<usize> = if exact_only {
+                    files.clone()
+                } else {
+                    files
+                        .iter()
+                        .copied()
+                        .filter(|&fidx| fidx != importing_fidx)
+                        .collect()
+                };
+                if !filtered.is_empty() {
+                    return filtered;
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
+/// Generates candidate module paths for a Python/module import.
+/// Skips ancestor directories that contain `__init__.py` (they are packages, not `sys.path` roots),
+/// and tries `<ancestor>/src/<expected>` at each non-package ancestor.
+fn candidate_module_paths(
+    importing_file: &str,
+    expected: &str,
+    exact_only: bool,
+    python_packages: &HashSet<String>,
+) -> Vec<String> {
+    if exact_only {
+        return vec![expected.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut dir_parts: Vec<&str> = importing_file
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    dir_parts.pop(); // drop filename
+
+    loop {
+        let dir_str = dir_parts.join("/");
+        if !python_packages.contains(&dir_str) {
+            let direct = if dir_str.is_empty() {
+                expected.to_string()
+            } else {
+                format!("{dir_str}/{expected}")
+            };
+            if !out.contains(&direct) {
+                out.push(direct);
+            }
+            let via_src = if dir_str.is_empty() {
+                format!("src/{expected}")
+            } else {
+                format!("{dir_str}/src/{expected}")
+            };
+            if !out.contains(&via_src) {
+                out.push(via_src);
+            }
+        }
+        if dir_parts.is_empty() {
+            break;
+        }
+        dir_parts.pop();
+    }
+
+    out
+}
+
+fn find_rust_type_home_scope(
+    file: &ExtractedFile,
+    caller_mod_scope: &str,
+    container: &str,
+) -> Option<String> {
+    let mut parts: Vec<&str> = caller_mod_scope
+        .split("::")
+        .filter(|s| !s.is_empty())
+        .collect();
+    loop {
+        let scope = parts.join("::");
+        if file
+            .defined_types
+            .get(&scope)
+            .is_some_and(|types| types.contains(container))
+        {
+            return Some(scope);
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        parts.pop();
+    }
+}
+
+fn resolve_import_module_path(
+    file: &ExtractedFile,
+    imp: &RawImport,
+    qual: Option<&str>,
+) -> Option<String> {
+    match qual {
+        None => {
+            if imp.relative_dots > 0 {
+                return resolve_relative_python_module(
+                    &file.path,
+                    imp.relative_dots,
+                    &imp.source_hint,
+                );
+            }
+            let cleaned = imp.source_hint.trim().replace('.', "/");
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        }
+        Some(q) => {
+            if imp.kind == ImportKind::Module {
+                if imp.relative_dots > 0 {
+                    if q != imp.local_name {
+                        return None;
+                    }
+                    return resolve_relative_python_module(
+                        &file.path,
+                        imp.relative_dots,
+                        &imp.source_hint,
+                    );
+                }
+                if imp.is_aliased {
+                    // `import pkg.helpers as h`: `h` -> `pkg/helpers`, `h.sub` -> `pkg/helpers/sub`.
+                    if q == imp.local_name {
+                        return Some(imp.source_hint.replace('.', "/"));
+                    }
+                    if let Some(rest) = q.strip_prefix(&format!("{}.", imp.local_name)) {
+                        return Some(format!(
+                            "{}/{}",
+                            imp.source_hint.replace('.', "/"),
+                            rest.replace('.', "/")
+                        ));
+                    }
+                    return None;
+                }
+                // Unaliased `import pkg.helpers` or `import pkg`:
+                // `pkg` maps literally to `pkg` (pkg/__init__.py), `pkg.helpers` maps literally to `pkg/helpers`.
+                if q == imp.local_name || q.starts_with(&format!("{}.", imp.local_name)) {
+                    return Some(q.replace('.', "/"));
+                }
+                None
+            } else {
+                if q != imp.local_name {
+                    return None;
+                }
+                let sym = imp.imported_name.as_deref().unwrap_or(&imp.local_name);
+                if imp.relative_dots > 0 {
+                    let combined = if imp.source_hint.is_empty() {
+                        sym.to_string()
+                    } else {
+                        format!("{}.{}", imp.source_hint, sym)
+                    };
+                    return resolve_relative_python_module(
+                        &file.path,
+                        imp.relative_dots,
+                        &combined,
+                    );
+                }
+                let combined = if imp.source_hint.is_empty() {
+                    sym.to_string()
+                } else {
+                    format!("{}.{}", imp.source_hint, sym)
+                };
+                Some(combined.replace('.', "/"))
+            }
+        }
+    }
+}
+
+fn skip_other_crate_root(
+    candidate_path: &str,
+    candidate_ctx: Option<&RustCrateContext>,
+    explicit_root_file: Option<&str>,
+) -> bool {
+    let Some(exp) = explicit_root_file else {
+        return false;
+    };
+    if candidate_path == exp {
+        return false;
+    }
+    if !candidate_ctx.is_some_and(|c| c.is_crate_root_file) {
+        return false;
+    }
+    // Only skip a rival crate root that shares the same normalized module path (e.g. `src/main.rs` vs `src/lib.rs`),
+    // NEVER skip sibling child modules like `tests/helper.rs` when requested by name from `tests/it.rs`.
+    normalize_module_path(candidate_path, LanguageFamily::Rust)
+        == normalize_module_path(exp, LanguageFamily::Rust)
+}
+
+fn seg_count(path: &str) -> usize {
+    path.split('/').filter(|s| !s.is_empty()).count()
+}
+
+fn rust_mod_exists_in(
+    by_module_path: &HashMap<(LanguageFamily, String), Vec<usize>>,
+    by_file_path: &HashMap<String, usize>,
+    module_path: &str,
+) -> bool {
+    by_module_path.contains_key(&(LanguageFamily::Rust, module_path.to_string()))
+        || by_file_path.contains_key(&format!("{module_path}.rs"))
+        || by_file_path.contains_key(&format!("{module_path}/mod.rs"))
+}
+
+fn is_rust_stdlib_path(path: &str) -> bool {
+    matches!(path, "std" | "core" | "alloc")
+        || path.starts_with("std::")
+        || path.starts_with("core::")
+        || path.starts_with("alloc::")
+}
+
+fn is_rust_proc_macro_crate(crate_name: &str) -> bool {
+    crate_name.ends_with("_derive")
+        || crate_name.ends_with("_macro")
+        || crate_name.ends_with("_macros")
+        || crate_name.ends_with("_proc_macro")
+        || crate_name.ends_with("_attributes")
+}
+
+fn resolve_relative_rust_path_attr(base_dir: &str, attr_path: &str) -> String {
+    let mut segs: Vec<String> = base_dir
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for part in attr_path.replace('\\', "/").split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other.to_string()),
+        }
+    }
+    let joined = segs.join("/");
+    normalize_module_path(&joined, LanguageFamily::Rust)
+}
+
+fn is_rust_relative_or_crate_path(path: &str) -> bool {
+    matches!(path, "self" | "super" | "crate")
+        || path.starts_with("self::")
+        || path.starts_with("super::")
+        || path.starts_with("crate::")
+}
+
+fn count_leading_supers(qual: &str) -> (usize, &str) {
+    let mut count = 0usize;
+    let mut rest = qual;
+    while rest == "super" || rest.starts_with("super::") {
+        count += 1;
+        rest = rest
+            .strip_prefix("super")
+            .unwrap_or("")
+            .trim_start_matches("::");
+    }
+    (count, rest)
+}
+
+fn split_mod_and_type(path: &str) -> (&str, &str) {
+    match path.rsplit_once("::") {
+        Some((m, t)) => (m, t),
+        None => ("", path),
+    }
+}
+
+fn join_colons(a: &str, b: &str) -> String {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => b.to_string(),
+        (false, true) => a.to_string(),
+        (false, false) => format!("{a}::{b}"),
+    }
+}
+
+fn join_slash(a: &str, b: &str) -> String {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => b.to_string(),
+        (false, true) => a.to_string(),
+        (false, false) => format!("{a}/{b}"),
+    }
+}
+
+fn resolve_relative_python_module(
+    importing_file: &str,
+    dots: usize,
+    subpath: &str,
+) -> Option<String> {
+    let mut dir_parts: Vec<&str> = importing_file
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    dir_parts.pop();
+    let ups = dots.saturating_sub(1);
+    if ups > dir_parts.len() {
+        return None;
+    }
+    dir_parts.truncate(dir_parts.len() - ups);
+
+    for seg in subpath.split('.').filter(|s| !s.is_empty()) {
+        dir_parts.push(seg);
+    }
+    Some(dir_parts.join("/"))
+}
+
+fn normalize_module_path(file_path: &str, family: LanguageFamily) -> String {
+    let without_ext = strip_extension(file_path);
+    let mut segs: Vec<&str> = without_ext.split('/').filter(|s| !s.is_empty()).collect();
+    let strip_last = matches!(
+        (family, segs.last().copied()),
+        (LanguageFamily::Rust, Some("mod" | "lib" | "main"))
+            | (LanguageFamily::Python, Some("__init__"))
+            | (LanguageFamily::JsTs, Some("index"))
+            | (LanguageFamily::Lua, Some("init"))
+    );
+    if strip_last {
+        segs.pop();
+    }
+    segs.join("/")
+}
+
+fn path_matches_hint(file_path: &str, hint: &str, family: LanguageFamily) -> bool {
+    let cleaned = hint
+        .trim_start_matches("crate::")
+        .trim_start_matches("self::")
+        .trim_start_matches("super::")
+        .trim_start_matches("./")
+        .trim_start_matches("../");
+    if cleaned.is_empty() || is_rust_stdlib_path(cleaned) {
+        return false;
+    }
+    let hint_segments: Vec<&str> = cleaned
+        .split("::")
+        .flat_map(|s| s.split(['.', '/']))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if hint_segments.is_empty() {
+        return false;
+    }
+
+    let normalized = normalize_module_path(file_path, family);
+    let path_segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if path_segments.len() < hint_segments.len() {
+        return false;
+    }
+    let offset = path_segments.len() - hint_segments.len();
+    path_segments[offset..] == hint_segments[..]
+}
+
+fn strip_extension(path: &str) -> &str {
+    match path.rfind('.') {
+        Some(dot) => match path.rfind('/') {
+            Some(slash) if dot < slash => path,
+            _ => &path[..dot],
+        },
+        None => path,
+    }
+}
+
+fn module_stem(file_path: &str, family: LanguageFamily) -> String {
+    let path = Path::new(file_path);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_path);
+    let use_parent = matches!(
+        (family, stem),
+        (LanguageFamily::Rust, "mod" | "lib" | "main")
+            | (LanguageFamily::Python, "__init__")
+            | (LanguageFamily::JsTs, "index")
+            | (LanguageFamily::Lua, "init")
+    );
+    if use_parent {
+        if let Some(parent_name) = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        {
+            return parent_name.to_string();
+        }
+    }
+    stem.to_string()
+}
+
+fn find_enclosing_def(
+    file_node_indices: &[usize],
+    indexed: &[IndexedNode],
+    byte: usize,
+) -> Option<usize> {
+    file_node_indices
+        .iter()
+        .copied()
+        .filter(|&i| indexed[i].start_byte <= byte && byte < indexed[i].end_byte)
+        .min_by_key(|&i| indexed[i].end_byte - indexed[i].start_byte)
+}
+
+fn make_unique_id(file_path: &str, def: &RawDef, used: &mut HashSet<String>) -> String {
+    let base = format!("{}::{}:{}", file_path, def.qualified_name, def.line);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let with_col = format!("{base}:{}", def.col);
+    if used.insert(with_col.clone()) {
+        return with_col;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{with_col}#{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn tag_matches(mut indices: Vec<usize>, single_confidence: Confidence) -> Vec<(usize, Confidence)> {
+    indices.sort_unstable();
+    indices.dedup();
+    let conf = if indices.len() == 1 {
+        single_confidence
+    } else {
+        Confidence::Heuristic
+    };
+    indices
+        .into_iter()
+        .take(MAX_HEURISTIC_TARGETS)
+        .map(|i| (i, conf))
+        .collect()
+}
+
+fn format_external_label(call: &RawCall, known_external_import: bool) -> String {
+    if call.is_method_call && !known_external_import {
+        return format!(".{}", call.callee_name);
+    }
+    let compact: String = call
+        .raw_target
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if compact.is_empty() || compact.len() > 80 {
+        call.callee_name.clone()
+    } else {
+        compact
+    }
+}

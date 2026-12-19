@@ -1,3 +1,4 @@
+pub mod analyze;
 pub mod cache;
 pub mod schema;
 pub mod walker;
@@ -47,6 +48,7 @@ pub fn scan_project(path: &Path, options: &ScanOptions) -> io::Result<Graph> {
         .to_string();
 
     let files = walker::collect_files(&root)?;
+    let (rust_crates, manifest_fp) = analyze::discover_rust_crates(&root, &files);
 
     let cache_path = if options.use_cache {
         options
@@ -59,10 +61,12 @@ pub fn scan_project(path: &Path, options: &ScanOptions) -> io::Result<Graph> {
     };
 
     if let Some(ref cache_file) = cache_path {
-        if let Some(cached) = cache::load_if_fresh(cache_file, &root_str, &files) {
+        if let Some(cached) = cache::load_if_fresh(cache_file, &root_str, &files, &manifest_fp) {
             return Ok(cached);
         }
     }
+
+    let (nodes, edges, entry_points) = analyze::analyze_files(&root, &files, &rust_crates);
 
     let generated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -74,13 +78,13 @@ pub fn scan_project(path: &Path, options: &ScanOptions) -> io::Result<Graph> {
         root: root_str,
         generated_at,
         files,
-        nodes: Vec::new(),
-        edges: Vec::new(),
-        entry_points: Vec::new(),
+        nodes,
+        edges,
+        entry_points,
     };
 
     if let Some(ref cache_file) = cache_path {
-        if let Err(err) = cache::save(cache_file, &graph) {
+        if let Err(err) = cache::save(cache_file, &graph, &manifest_fp) {
             let _ = writeln!(
                 io::stderr(),
                 "viz: warning: failed to write cache '{}': {err}",
@@ -113,9 +117,9 @@ mod tests {
         let mut first = scan_project(project.path(), &opts).expect("first scan");
         assert_eq!(first.files.len(), 1);
 
-        // Plant a sentinel node in the cache to prove the second scan reads from cache.
         let canonical = project.path().canonicalize().expect("canonicalize");
         let cache_file = cache::cache_path_for(&canonical, cache_dir.path());
+        let (_, fp) = analyze::discover_rust_crates(&canonical, &first.files);
         first.nodes.push(Node {
             id: "sentinel::hit".to_string(),
             name: "hit".to_string(),
@@ -129,29 +133,66 @@ mod tests {
             is_entry_point: true,
             external: false,
         });
-        cache::save(&cache_file, &first).expect("save sentinel");
+        cache::save(&cache_file, &first, &fp).expect("save sentinel");
 
         let second = scan_project(project.path(), &opts).expect("cached scan");
-        assert_eq!(second.nodes.len(), 1);
-        assert_eq!(second.nodes[0].id, "sentinel::hit");
+        assert!(second.nodes.iter().any(|n| n.id == "sentinel::hit"));
 
-        // Disabling cache must neither read the sentinel nor overwrite the cache file.
         let no_cache_opts = ScanOptions {
             use_cache: false,
             cache_dir: Some(cache_dir.path().to_path_buf()),
         };
         let bypassed = scan_project(project.path(), &no_cache_opts).expect("bypass scan");
-        assert!(bypassed.nodes.is_empty());
+        assert!(!bypassed.nodes.iter().any(|n| n.id == "sentinel::hit"));
 
         let still_cached = scan_project(project.path(), &opts).expect("sentinel intact");
-        assert_eq!(still_cached.nodes.len(), 1);
-        assert_eq!(still_cached.nodes[0].id, "sentinel::hit");
+        assert!(still_cached.nodes.iter().any(|n| n.id == "sentinel::hit"));
 
-        // Adding a file invalidates the cache.
         fs::write(project.path().join("extra.py"), "def run(): pass\n").expect("write extra.py");
         let invalidated = scan_project(project.path(), &opts).expect("invalidated scan");
         assert_eq!(invalidated.files.len(), 2);
-        assert!(invalidated.nodes.is_empty());
+        assert!(!invalidated.nodes.iter().any(|n| n.id == "sentinel::hit"));
+    }
+
+    #[test]
+    fn cargo_toml_change_invalidates_cache() {
+        let project = TempDir::new().expect("project dir");
+        let cache_dir = TempDir::new().expect("cache dir");
+        fs::create_dir_all(project.path().join("src")).expect("create src");
+        fs::write(
+            project.path().join("Cargo.toml"),
+            "[package]\nname = \"old_pkg\"\n",
+        )
+        .expect("write Cargo.toml");
+        fs::write(project.path().join("src/lib.rs"), "pub fn go() {}\n").expect("write lib.rs");
+        fs::write(
+            project.path().join("src/main.rs"),
+            "fn main() { new_pkg::go(); }\n",
+        )
+        .expect("write main.rs");
+
+        let opts = ScanOptions {
+            use_cache: true,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+        };
+
+        let first = scan_project(project.path(), &opts).expect("first scan");
+        assert!(first
+            .edges
+            .iter()
+            .any(|e| e.callee_id == "ext::new_pkg::go"));
+
+        fs::write(
+            project.path().join("Cargo.toml"),
+            "[package]\nname = \"new_pkg\"\n",
+        )
+        .expect("rename package in Cargo.toml");
+
+        let second = scan_project(project.path(), &opts).expect("second scan");
+        assert!(second
+            .edges
+            .iter()
+            .any(|e| e.callee_id == "src/lib.rs::go:1"));
     }
 
     #[test]

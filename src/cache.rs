@@ -13,6 +13,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheEnvelope {
     analyzer_version: String,
+    #[serde(default)]
+    manifest_fingerprint: String,
     graph: Graph,
 }
 
@@ -55,6 +57,7 @@ pub fn load_if_fresh(
     cache_path: &Path,
     expected_root: &str,
     current_files: &[FileInfo],
+    manifest_fingerprint: &str,
 ) -> Option<Graph> {
     if current_files
         .iter()
@@ -65,6 +68,9 @@ pub fn load_if_fresh(
     let raw = fs::read_to_string(cache_path).ok()?;
     let envelope: CacheEnvelope = serde_json::from_str(&raw).ok()?;
     if envelope.analyzer_version != ANALYZER_VERSION {
+        return None;
+    }
+    if envelope.manifest_fingerprint != manifest_fingerprint {
         return None;
     }
     if envelope.graph.version != SCHEMA_VERSION {
@@ -79,7 +85,7 @@ pub fn load_if_fresh(
     Some(envelope.graph)
 }
 
-pub fn save(cache_path: &Path, graph: &Graph) -> io::Result<()> {
+pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io::Result<()> {
     let parent = cache_path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache path has no parent"))?;
@@ -87,6 +93,7 @@ pub fn save(cache_path: &Path, graph: &Graph) -> io::Result<()> {
 
     let envelope = CacheEnvelope {
         analyzer_version: ANALYZER_VERSION.to_string(),
+        manifest_fingerprint: manifest_fingerprint.to_string(),
         graph: graph.clone(),
     };
     let serialized = serde_json::to_vec(&envelope)
@@ -175,19 +182,29 @@ mod tests {
 
         let files = sample_files();
         let graph = sample_graph("/tmp/project-a", files.clone());
-        save(&path, &graph).expect("save cache");
+        save(&path, &graph, "fp1").expect("save cache");
 
-        assert_eq!(load_if_fresh(&path, "/tmp/project-a", &files), Some(graph));
+        assert_eq!(
+            load_if_fresh(&path, "/tmp/project-a", &files, "fp1"),
+            Some(graph)
+        );
+        assert_eq!(load_if_fresh(&path, "/tmp/project-a", &files, "fp2"), None);
 
         let mut size_changed = files.clone();
         size_changed[0].size += 1;
-        assert_eq!(load_if_fresh(&path, "/tmp/project-a", &size_changed), None);
+        assert_eq!(
+            load_if_fresh(&path, "/tmp/project-a", &size_changed, "fp1"),
+            None
+        );
 
         let mut mtime_changed = files.clone();
         mtime_changed[0].mtime_secs = Some(11);
-        assert_eq!(load_if_fresh(&path, "/tmp/project-a", &mtime_changed), None);
+        assert_eq!(
+            load_if_fresh(&path, "/tmp/project-a", &mtime_changed, "fp1"),
+            None
+        );
 
-        assert_eq!(load_if_fresh(&path, "/tmp/project-a", &[]), None);
+        assert_eq!(load_if_fresh(&path, "/tmp/project-a", &[], "fp1"), None);
     }
 
     #[test]
@@ -196,33 +213,32 @@ mod tests {
         let path = cache_path_for(Path::new("/tmp/project-b"), dir.path());
         let files = sample_files();
         let graph = sample_graph("/tmp/project-b", files.clone());
-        save(&path, &graph).expect("save cache");
+        save(&path, &graph, "fp1").expect("save cache");
 
-        // Root mismatch
-        assert_eq!(load_if_fresh(&path, "/tmp/other", &files), None);
+        assert_eq!(load_if_fresh(&path, "/tmp/other", &files, "fp1"), None);
 
-        // Missing mtime forces cache miss
         let mut unknown_mtime = files.clone();
         unknown_mtime[0].mtime_secs = None;
-        assert_eq!(load_if_fresh(&path, "/tmp/project-b", &unknown_mtime), None);
+        assert_eq!(
+            load_if_fresh(&path, "/tmp/project-b", &unknown_mtime, "fp1"),
+            None
+        );
 
-        // Schema mismatch
         let mut bad_schema = graph.clone();
         bad_schema.version = SCHEMA_VERSION + 1;
-        save(&path, &bad_schema).expect("save bad schema");
-        assert_eq!(load_if_fresh(&path, "/tmp/project-b", &files), None);
+        save(&path, &bad_schema, "fp1").expect("save bad schema");
+        assert_eq!(load_if_fresh(&path, "/tmp/project-b", &files, "fp1"), None);
 
-        // Analyzer version mismatch
         let old_envelope = serde_json::json!({
             "analyzer_version": "0.0.0-old",
+            "manifest_fingerprint": "fp1",
             "graph": graph,
         });
         fs::write(&path, old_envelope.to_string()).expect("write old analyzer");
-        assert_eq!(load_if_fresh(&path, "/tmp/project-b", &files), None);
+        assert_eq!(load_if_fresh(&path, "/tmp/project-b", &files, "fp1"), None);
 
-        // Corrupt/truncated JSON
         fs::write(&path, "{\"analyzer_version\":").expect("write corrupt");
-        assert_eq!(load_if_fresh(&path, "/tmp/project-b", &files), None);
+        assert_eq!(load_if_fresh(&path, "/tmp/project-b", &files, "fp1"), None);
     }
 
     #[cfg(unix)]

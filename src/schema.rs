@@ -2,7 +2,17 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const ANALYZER_VERSION: &str = "0.1.0-stub";
+pub const ANALYZER_VERSION: &str = "0.1.0-ts-3";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LanguageFamily {
+    Rust,
+    Python,
+    JsTs,
+    Go,
+    Lua,
+    CCpp,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -49,6 +59,17 @@ impl Language {
             Self::Lua => "lua",
             Self::C => "c",
             Self::Cpp => "cpp",
+        }
+    }
+
+    pub fn family(self) -> LanguageFamily {
+        match self {
+            Self::Rust => LanguageFamily::Rust,
+            Self::Python => LanguageFamily::Python,
+            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx => LanguageFamily::JsTs,
+            Self::Go => LanguageFamily::Go,
+            Self::Lua => LanguageFamily::Lua,
+            Self::C | Self::Cpp => LanguageFamily::CCpp,
         }
     }
 }
