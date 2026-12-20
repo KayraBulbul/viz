@@ -177,6 +177,9 @@ impl<'a> ExtractCtx<'a> {
             col: start.column + 1,
             signature: format_signature(sig_source, false),
             is_exported,
+            is_export_only: false,
+            inner_self_name: None,
+            in_anon_wrapper: false,
             is_main,
             start_byte: node.start_byte(),
             end_byte: node.end_byte(),
@@ -348,6 +351,7 @@ impl<'a> ExtractCtx<'a> {
             col: pos.column + 1,
             byte: node.start_byte(),
             is_method_call,
+            is_constructor_call: false,
         });
     }
 }

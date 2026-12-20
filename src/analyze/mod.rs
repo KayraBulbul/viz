@@ -1,3 +1,4 @@
+pub mod jsts;
 pub mod python;
 pub mod resolver;
 pub mod rust;
@@ -27,6 +28,9 @@ pub struct RawDef {
     pub col: usize,
     pub signature: String,
     pub is_exported: bool,
+    pub is_export_only: bool,
+    pub inner_self_name: Option<String>,
+    pub in_anon_wrapper: bool,
     pub is_main: bool,
     pub start_byte: usize,
     pub end_byte: usize,
@@ -60,6 +64,7 @@ pub struct RawCall {
     pub col: usize,
     pub byte: usize,
     pub is_method_call: bool,
+    pub is_constructor_call: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +110,9 @@ pub fn extractor_for(language: Language) -> Option<&'static dyn LanguageExtracto
     match language {
         Language::Rust => Some(&rust::RustExtractor),
         Language::Python => Some(&python::PythonExtractor),
+        Language::TypeScript => Some(&jsts::TsExtractor),
+        Language::Tsx => Some(&jsts::TsxExtractor),
+        Language::JavaScript | Language::Jsx => Some(&jsts::JsExtractor),
         _ => None,
     }
 }
