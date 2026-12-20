@@ -1,0 +1,710 @@
+-- Headless Neovim integration & unit test suite for viz.
+-- Run from repo root (or anywhere): `nvim --headless -u NONE -l tests/nvim/run.lua`
+
+local uv = vim.uv or vim.loop
+
+local function get_repo_root()
+  local info = debug.getinfo(1, "S")
+  local src = info and info.source or ""
+  if src:sub(1, 1) == "@" then
+    src = src:sub(2)
+  end
+  local real = uv.fs_realpath(src) or vim.fs.normalize(vim.fn.fnamemodify(src, ":p"))
+  -- <repo>/tests/nvim/run.lua -> <repo>
+  return vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(real)))
+end
+
+local REPO_ROOT = get_repo_root()
+vim.opt.rtp:prepend(REPO_ROOT)
+
+local passed = 0
+local failed = 0
+
+local function assert_eq(got, want, msg)
+  if not vim.deep_equal(got, want) then
+    error(string.format("%s: got %s, want %s", msg or "assert_eq", vim.inspect(got), vim.inspect(want)), 2)
+  end
+end
+
+local function run_test(name, fn)
+  local ok, err = pcall(fn)
+  if ok then
+    passed = passed + 1
+    print("PASS  " .. name)
+  else
+    failed = failed + 1
+    io.stderr:write("FAIL  " .. name .. "\n  " .. tostring(err) .. "\n")
+  end
+end
+
+local function make_temp_dir(prefix)
+  local dir = vim.fn.tempname() .. "_" .. prefix
+  vim.fn.mkdir(dir, "p")
+  return uv.fs_realpath(dir) or dir
+end
+
+local function cleanup_dir(dir)
+  if dir and dir ~= "" then
+    pcall(vim.fn.delete, dir, "rf")
+  end
+end
+
+-- Load plugin modules
+vim.cmd("runtime plugin/viz.lua")
+vim.cmd("runtime plugin/viz.lua") -- double-source guard
+
+local config = require("viz.config")
+local cli = require("viz.cli")
+local viz = require("viz")
+local tree_mod = require("viz.tree")
+local ui = require("viz.ui")
+local lsp = require("viz.lsp")
+
+-- ============================================================================
+-- Suite 1: Plugin commands & config
+-- ============================================================================
+
+run_test("plugin registers Viz, VizCursor, VizRefresh commands", function()
+  local cmds = vim.api.nvim_get_commands({})
+  assert(cmds.Viz ~= nil, "Viz command missing")
+  assert(cmds.VizCursor ~= nil, "VizCursor command missing")
+  assert(cmds.VizRefresh ~= nil, "VizRefresh command missing")
+end)
+
+run_test("config setup merges, validates, resets, and resolves binary safely", function()
+  local cfg = config.setup({
+    show_external = true,
+    lsp_timeout_ms = 999999,
+    window = { tree_ratio = 0.99, width = -5 },
+    root_markers = { 123, "", ".git", "Cargo.toml" },
+  })
+  assert_eq(cfg.show_external, true, "show_external")
+  assert_eq(cfg.lsp_timeout_ms, 30000, "clamped lsp_timeout_ms")
+  assert_eq(cfg.window.tree_ratio, 0.85, "clamped tree_ratio")
+  assert_eq(cfg.window.width, config.defaults.window.width, "fallback width")
+  assert_eq(cfg.root_markers, { ".git", "Cargo.toml" }, "filtered root_markers")
+  assert_eq(config.defaults.show_external, false, "defaults untouched")
+
+  -- Non-table opts do not throw and reset to defaults
+  local reset = config.setup("invalid")
+  assert_eq(reset.show_external, false, "reset show_external")
+
+  -- Auto-resolved binary exists in repo target/release/viz or PATH
+  local bin, err = config.resolve_bin(reset)
+  assert(bin and not err, "resolve_bin failed: " .. tostring(err))
+
+  -- Non-string and non-executable custom bins return errors without executing shell commands
+  local bad_num, err_num = config.resolve_bin({ bin = 42 })
+  assert(bad_num == nil and err_num ~= nil, "numeric bin should error")
+
+  local tmp = make_temp_dir("bin_sec")
+  local pwn = tmp .. "/PWNED"
+  local bad_cmd, err_cmd = config.resolve_bin({ bin = "x`touch " .. pwn .. "`" })
+  assert(bad_cmd == nil and err_cmd ~= nil, "backtick bin should fail")
+  assert(uv.fs_stat(pwn) == nil, "backtick command must never execute")
+  cleanup_dir(tmp)
+end)
+
+-- ============================================================================
+-- Suite 2: CLI runner, root detection, indexing, and cursor lookup
+-- ============================================================================
+
+run_test("cli paths handle special characters, prefix boundaries, and symlinks without shell expansion", function()
+  local tmp = make_temp_dir("paths")
+  local pwn = tmp .. "/PWNED"
+  local odd_dirs = {
+    "with space",
+    "br[ab]x",
+    "dol$HOME",
+    "tick`touch " .. pwn .. "`",
+  }
+  for _, name in ipairs(odd_dirs) do
+    local d = tmp .. "/" .. name
+    vim.fn.mkdir(d .. "/.git", "p")
+    vim.fn.writefile({ "local function hi() end", "hi()" }, d .. "/a.lua")
+    local buf = vim.fn.bufadd(d .. "/a.lua")
+    vim.fn.bufload(buf)
+    local root = cli.find_root(buf)
+    assert_eq(root, d, "find_root for " .. name)
+    assert_eq(cli.to_relative_path(root, d .. "/a.lua"), "a.lua", "rel path for " .. name)
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  end
+  assert(uv.fs_stat(pwn) == nil, "find_root must never run backticks")
+
+  -- Prefix boundary check
+  assert_eq(cli.to_relative_path("/a/viz", "/a/viz2/x.rs"), nil, "prefix boundary")
+  assert_eq(cli.to_relative_path("/a/viz", "/a/viz/x.rs"), "x.rs", "valid relative path")
+
+  -- Nested workspace under .git and nonexistent nested subdir
+  local ws = tmp .. "/ws"
+  vim.fn.mkdir(ws .. "/.git", "p")
+  vim.fn.mkdir(ws .. "/crates/sub/src", "p")
+  vim.fn.writefile({ "[package]\nname='sub'" }, ws .. "/crates/sub/Cargo.toml")
+  vim.fn.writefile({ "fn main() {}" }, ws .. "/crates/sub/src/main.rs")
+  local sub_buf = vim.fn.bufadd(ws .. "/crates/sub/src/main.rs")
+  assert_eq(cli.find_root(sub_buf), ws, "workspace root prefers .git over member Cargo.toml")
+  local new_buf = vim.fn.bufadd(ws .. "/crates/sub/newdir/deep/new.rs")
+  assert_eq(cli.find_root(new_buf), ws, "new file in nonexistent subdir finds repo root")
+  pcall(vim.api.nvim_buf_delete, sub_buf, { force = true })
+  pcall(vim.api.nvim_buf_delete, new_buf, { force = true })
+
+  -- Symlinked project directory resolves to canonical root
+  local link_ws = tmp .. "/ws_link"
+  local ok_link = uv.fs_symlink(ws, link_ws)
+  if ok_link then
+    local link_buf = vim.fn.bufadd(link_ws .. "/crates/sub/src/main.rs")
+    assert_eq(cli.find_root(link_buf), ws, "symlinked buffer resolves to canonical repo root")
+    assert_eq(cli.to_relative_path(link_ws, ws .. "/crates/sub/src/main.rs"), "crates/sub/src/main.rs", "symlinked rel path")
+    pcall(vim.api.nvim_buf_delete, link_buf, { force = true })
+  end
+
+  -- Special buftype buffer ignored (falls back to cwd root, not the fake buffer name's workspace)
+  local scratch = vim.api.nvim_create_buf(false, true)
+  vim.bo[scratch].buftype = "nofile"
+  vim.api.nvim_buf_set_name(scratch, ws .. "/crates/sub/src/fake")
+  local scratch_root = cli.find_root(scratch)
+  assert_eq(scratch_root, cli.find_root(-1), "nofile buffer matches cwd fallback root")
+  assert(scratch_root ~= ws, "nofile buffer must not adopt its fake name's workspace")
+  pcall(vim.api.nvim_buf_delete, scratch, { force = true })
+
+  cleanup_dir(tmp)
+end)
+
+run_test("cli scans real viz repo asynchronously and indexes nodes without vim.NIL leaks", function()
+  local done, err_got, idx = false, nil, nil
+  cli.scan({ root = REPO_ROOT, no_cache = true }, function(err, index)
+    err_got = err
+    idx = index
+    done = true
+  end)
+  assert(vim.wait(15000, function() return done end, 20), "scan timed out")
+  assert(err_got == nil, "scan failed: " .. tostring(err_got))
+  assert(idx and #idx.all_project_nodes > 50, "expected >50 project nodes in viz repo")
+  assert(#idx.entry_points > 0, "expected entry points")
+
+  for _, n in pairs(idx.nodes_by_id) do
+    assert(n.file ~= vim.NIL, "node.file must never be vim.NIL")
+    if n.external then
+      assert(n.file == nil, "external node file must be nil")
+    end
+  end
+
+  -- Error path on missing directory
+  local err_done, bad_err = false, nil
+  cli.scan({ root = "/nonexistent/viz/path/12345" }, function(err)
+    bad_err = err
+    err_done = true
+  end)
+  assert(vim.wait(3000, function() return err_done end, 10), "error callback timed out")
+  assert(bad_err ~= nil, "expected error on nonexistent root")
+end)
+
+run_test("cli find_node_at_cursor ranks nested declaration lines and same-line functions accurately", function()
+  local idx = cli.index_graph({
+    version = 1,
+    root = "/proj",
+    files = {},
+    nodes = {
+      { id = "a.ts::<module>:1", name = "<module>", qualified_name = "a.ts::<module>", kind = "function", file = "a.ts", line = 1, end_line = 20, col = 1, is_entry_point = true, external = false },
+      { id = "a.ts::outer:2", name = "outer", qualified_name = "outer", kind = "function", file = "a.ts", line = 2, end_line = 10, col = 1, is_entry_point = true, external = false },
+      { id = "a.ts::outer.inner:4", name = "inner", qualified_name = "outer.inner", kind = "function", file = "a.ts", line = 4, end_line = 6, col = 9, is_entry_point = false, external = false },
+      { id = "a.ts::one:12", name = "one", qualified_name = "one", kind = "function", file = "a.ts", line = 12, end_line = 12, col = 1, is_entry_point = false, external = false },
+      { id = "a.ts::two:12", name = "two", qualified_name = "two", kind = "function", file = "a.ts", line = 12, end_line = 12, col = 25, is_entry_point = false, external = false },
+    },
+    edges = {},
+    entry_points = { "a.ts::outer:2" },
+  })
+
+  -- Cursor on nested declaration line at col 1 (before `col = 9`) picks `inner`, not `outer`
+  assert_eq(cli.find_node_at_cursor(idx, "/proj/a.ts", 4, 1).id, "a.ts::outer.inner:4", "nested decl col 1")
+  assert_eq(cli.find_node_at_cursor(idx, "/proj/a.ts", 5, 1).id, "a.ts::outer.inner:4", "nested body")
+  assert_eq(cli.find_node_at_cursor(idx, "/proj/a.ts", 8, 1).id, "a.ts::outer:2", "outer body")
+  -- Two functions on one line
+  assert_eq(cli.find_node_at_cursor(idx, "/proj/a.ts", 12, 10).id, "a.ts::one:12", "same line first")
+  assert_eq(cli.find_node_at_cursor(idx, "/proj/a.ts", 12, 30).id, "a.ts::two:12", "same line second")
+  -- Top-level line falls back to `<module>`
+  assert_eq(cli.find_node_at_cursor(idx, "/proj/a.ts", 18, 1).id, "a.ts::<module>:1", "module fallback")
+end)
+
+run_test("init commands :Viz, :VizCursor, :VizRefresh, get_last_index, and cancel_pending work end-to-end", function()
+  local tmp = make_temp_dir("init_e2e")
+  vim.fn.mkdir(tmp .. "/.git", "p")
+  local f_lua = tmp .. "/app.lua"
+  vim.fn.writefile({
+    "local function leaf()",
+    "  return 1",
+    "end",
+    "local function entry()",
+    "  return leaf()",
+    "end",
+    "entry()",
+  }, f_lua)
+
+  viz.setup({ cache = false })
+
+  -- :Viz <path> opens floating modal and updates get_last_index()
+  vim.cmd("Viz " .. vim.fn.fnameescape(tmp))
+  assert(vim.wait(5000, function() return ui.is_open() end, 15), ":Viz did not open modal")
+  local last_idx = viz.get_last_index()
+  assert(last_idx and last_idx.root == tmp, "get_last_index reflects :Viz root")
+  ui.close()
+  assert(not ui.is_open(), "modal closed")
+
+  -- :VizCursor roots the modal at the function under the cursor
+  vim.cmd("edit " .. vim.fn.fnameescape(f_lua))
+  vim.api.nvim_win_set_cursor(0, { 4, 0 })
+  vim.cmd("VizCursor")
+  assert(vim.wait(5000, function() return ui.is_open() end, 15), ":VizCursor did not open modal")
+  local s = ui.get_session()
+  assert(s and s.rows[1] and s.rows[1].node.name == "entry", "expected cursor root 'entry'")
+
+  -- :VizRefresh refreshes the open modal in place after an edit
+  vim.fn.writefile({
+    "-- added header",
+    "local function leaf()",
+    "  return 1",
+    "end",
+    "local function entry()",
+    "  return leaf()",
+    "end",
+    "entry()",
+  }, f_lua)
+  vim.cmd("VizRefresh")
+  assert(vim.wait(5000, function()
+    return s.rows[1] and s.rows[1].node.line == 5
+  end, 15), ":VizRefresh did not update shifted line")
+  ui.close()
+
+  -- cancel_pending suppresses an in-flight open callback
+  local cancelled_cb_fired = false
+  viz.open({
+    root = tmp,
+    no_cache = true,
+    on_ready = function()
+      cancelled_cb_fired = true
+    end,
+  })
+  viz.cancel_pending()
+  vim.wait(300)
+  assert(not cancelled_cb_fired, "cancel_pending must suppress callback")
+  assert(not ui.is_open(), "cancelled open must not open UI")
+
+  vim.cmd("enew!")
+  viz.setup({})
+  cleanup_dir(tmp)
+end)
+
+-- ============================================================================
+-- Suite 3: Pure call tree engine
+-- ============================================================================
+
+run_test("tree handles cycles, incoming without fallback, dedup, externals, Unicode filter, and overload remapping", function()
+  local idx = cli.index_graph({
+    version = 1,
+    root = "/proj",
+    files = {},
+    nodes = {
+      { id = "a.py::main:1", name = "main", qualified_name = "main", kind = "function", file = "a.py", line = 1, end_line = 5, col = 1, signature = "def main()", is_entry_point = true, external = false },
+      { id = "a.py::Éclair:6", name = "Éclair", qualified_name = "Éclair", kind = "function", file = "a.py", line = 6, end_line = 9, col = 1, signature = "def Éclair()", is_entry_point = false, external = false },
+      { id = "a.py::lonely:10", name = "lonely", qualified_name = "lonely", kind = "function", file = "a.py", line = 10, end_line = 12, col = 1, signature = "def lonely()", is_entry_point = true, external = false },
+      { id = "ext::print", name = "print", qualified_name = "print", kind = "external", file = nil, line = 0, end_line = 0, col = 0, signature = "print", is_entry_point = false, external = true },
+    },
+    edges = {
+      { caller_id = "a.py::main:1", callee_id = "a.py::Éclair:6", file = "a.py", line = 2, col = 5, confidence = "heuristic" },
+      { caller_id = "a.py::main:1", callee_id = "a.py::Éclair:6", file = "a.py", line = 3, col = 5, confidence = "exact" },
+      { caller_id = "a.py::Éclair:6", callee_id = "a.py::main:1", file = "a.py", line = 7, col = 5, confidence = "exact" },
+      { caller_id = "a.py::main:1", callee_id = "ext::print", file = "a.py", line = 4, col = 5, confidence = "external" },
+      { caller_id = "a.py::lonely:10", callee_id = "a.py::Éclair:6", file = "a.py", line = 11, col = 5, confidence = "exact" },
+    },
+    entry_points = { "a.py::main:1" },
+  })
+
+  local st = tree_mod.new(idx)
+  local rows, lines = tree_mod.render(st)
+  -- Single root auto-expands; deduped Éclair x2 with exact confidence; external hidden
+  assert_eq(#rows, 2, "initial row count")
+  assert_eq(rows[2].call_count, 2, "deduped call count")
+  assert_eq(rows[2].edge.confidence, "exact", "best confidence selected")
+  assert(lines[2]:find("×2", 1, true), "repeat marker shown")
+
+  -- Cycle detection
+  assert(tree_mod.toggle(st, rows[2]), "expand Éclair")
+  rows, lines = tree_mod.render(st)
+  assert_eq(#rows, 3, "cycle child shown")
+  assert(rows[3].is_cycle and not rows[3].expandable, "cycle row not expandable")
+  assert(lines[3]:find("[cycle]", 1, true), "[cycle] tag present")
+  assert(not tree_mod.toggle(st, rows[3]), "cannot expand cycle")
+
+  -- Toggle external
+  tree_mod.toggle_external(st)
+  rows = tree_mod.render(st)
+  assert_eq(#rows, 4, "external shown")
+
+  -- Unicode case-insensitive filter
+  tree_mod.set_filter(st, "éCLAIR")
+  rows = tree_mod.render(st)
+  assert_eq(#rows, 1, "unicode filter matched")
+  assert_eq(rows[1].node_id, "a.py::Éclair:6", "matched Éclair")
+  tree_mod.set_filter(st, "")
+
+  -- Incoming mode on `lonely` (which has 0 incoming callers and 1 outgoing edge) must NOT fall back to outgoing!
+  local st_in = tree_mod.new(idx, { root_node_ids = { "a.py::lonely:10" }, mode = "incoming" })
+  rows = tree_mod.render(st_in)
+  assert_eq(#rows, 1, "lonely has zero callers in incoming mode")
+  assert_eq(rows[1].node_id, "a.py::lonely:10", "only lonely itself")
+
+  -- Overload remapping across swapped order
+  local old_ov = cli.index_graph({
+    version = 1,
+    root = "/proj",
+    files = {},
+    nodes = {
+      { id = "o.cpp::f:3", name = "f", qualified_name = "f", kind = "function", file = "o.cpp", line = 3, end_line = 3, col = 1, signature = "void f(int a)", is_entry_point = true, external = false },
+      { id = "o.cpp::f:4", name = "f", qualified_name = "f", kind = "function", file = "o.cpp", line = 4, end_line = 4, col = 1, signature = "void f(double a)", is_entry_point = true, external = false },
+    },
+    edges = {},
+    entry_points = { "o.cpp::f:3", "o.cpp::f:4" },
+  })
+  local new_ov = cli.index_graph({
+    version = 1,
+    root = "/proj",
+    files = {},
+    nodes = {
+      { id = "o.cpp::f:3", name = "f", qualified_name = "f", kind = "function", file = "o.cpp", line = 3, end_line = 3, col = 1, signature = "void f(double a)", is_entry_point = true, external = false },
+      { id = "o.cpp::f:4", name = "f", qualified_name = "f", kind = "function", file = "o.cpp", line = 4, end_line = 4, col = 1, signature = "void f(int a)", is_entry_point = true, external = false },
+    },
+    edges = {},
+    entry_points = { "o.cpp::f:3", "o.cpp::f:4" },
+  })
+  local ov_st = tree_mod.new(old_ov, { root_node_ids = { "o.cpp::f:4" } })
+  local remap = tree_mod.update_index(ov_st, new_ov, "o.cpp::f:4")
+  assert_eq(ov_st.root_node_ids, { "o.cpp::f:3" }, "swapped overload remapped by signature")
+  assert_eq(remap.cursor_path, "o.cpp::f:3", "cursor path remapped")
+  assert_eq(remap.lost_cursor_root, false, "cursor root kept")
+end)
+
+-- ============================================================================
+-- Suite 4: Two-pane floating UI, preview, jump, refresh, and teardown
+-- ============================================================================
+
+run_test("ui opens two-pane modal, updates preview safely, survives placeholders, refreshes, jumps, and cleans up", function()
+  local tmp = make_temp_dir("ui")
+  local f_main = tmp .. "/main.lua"
+  vim.fn.writefile({
+    "local function leaf()",
+    "  return 1",
+    "end",
+    "local function helper()",
+    "  return leaf()",
+    "end",
+    "helper()",
+  }, f_main)
+
+  local done, idx = false, nil
+  cli.scan({ root = tmp, no_cache = true }, function(err, res)
+    assert(not err, err)
+    idx = res
+    done = true
+  end)
+  assert(vim.wait(5000, function() return done end, 10), "fixture scan timed out")
+
+  -- Track FileType autocmds to verify preview never triggers FileType
+  local ft_fired_on_preview = false
+  local aug = vim.api.nvim_create_augroup("VizTestFT", { clear = true })
+  vim.api.nvim_create_autocmd("FileType", {
+    group = aug,
+    callback = function(ev)
+      local s = ui.get_session()
+      if s and ev.buf == s.preview_buf then
+        ft_fired_on_preview = true
+      end
+    end,
+  })
+
+  local helper_node = cli.find_node_at_cursor(idx, f_main, 4, 1)
+  assert(helper_node and helper_node.name == "helper", "found helper node")
+
+  local s = ui.open(idx, { root_node_ids = { helper_node.id } })
+  assert(ui.is_open(), "ui open")
+  assert(not ft_fired_on_preview, "preview must never trigger FileType autocmd")
+  assert_eq(vim.wo[s.tree_win].winfixbuf, true, "tree winfixbuf")
+  assert_eq(vim.wo[s.preview_win].winfixbuf, true, "preview winfixbuf")
+
+  -- Preview shows main.lua content
+  local pv_lines = vim.api.nvim_buf_get_lines(s.preview_buf, 0, -1, false)
+  assert_eq(pv_lines[4], "local function helper()", "preview loaded source")
+
+  -- Filter via `/` to a no-match placeholder, verify placeholder renders, then clear with <C-l>
+  -- and verify the preview reloads real source lines cleanly.
+  local orig_ui_input = vim.ui.input
+  vim.ui.input = function(_, on_confirm)
+    on_confirm("zzz_no_match")
+  end
+  vim.api.nvim_feedkeys("/", "tx", false)
+  vim.ui.input = orig_ui_input
+  local ph_lines = vim.api.nvim_buf_get_lines(s.preview_buf, 0, -1, false)
+  assert_eq(ph_lines[1], "No symbols match filter: zzz_no_match", "placeholder rendered on no-match filter")
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-l>", true, false, true), "tx", false)
+  pv_lines = vim.api.nvim_buf_get_lines(s.preview_buf, 0, -1, false)
+  assert_eq(pv_lines[4], "local function helper()", "preview recovered after filter clear")
+
+  -- Insert a line at top of main.lua on disk, press `r`, verify cursor root & expansion survive shift
+  vim.fn.writefile({
+    "-- shifted line",
+    "local function leaf()",
+    "  return 1",
+    "end",
+    "local function helper()",
+    "  return leaf()",
+    "end",
+    "helper()",
+  }, f_main)
+  ui.refresh()
+  assert(vim.wait(5000, function()
+    return s.rows[1] and s.rows[1].node.line == 5
+  end, 15), "refresh should remap helper to line 5")
+  assert_eq(#s.rows, 2, "helper stays expanded after refresh")
+  assert_eq(s.rows[2].node.line, 2, "leaf remapped to line 2")
+
+  -- Resize handling
+  vim.api.nvim_exec_autocmds("VimResized", {})
+  assert(ui.is_open(), "still open after VimResized")
+
+  -- Jump to leaf (row 2) with <CR>
+  vim.api.nvim_win_set_cursor(s.tree_win, { 2, 0 })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "tx", false)
+  assert(not ui.is_open(), "modal closed after jump")
+  assert_eq(vim.api.nvim_buf_get_name(0), f_main, "jumped to main.lua")
+  assert_eq(vim.api.nvim_win_get_cursor(0)[1], 2, "cursor positioned on shifted leaf line 2")
+
+  -- Verify border="none" and malformed borders fall back cleanly + WinClosed cleans up
+  config.setup({ window = { border = "none" } })
+  local s2 = ui.open(idx)
+  assert(ui.is_open(), "border=none opens")
+  local pwin, tbuf, pbuf = s2.preview_win, s2.tree_buf, s2.preview_buf
+  vim.api.nvim_win_close(s2.tree_win, true)
+  assert(not ui.is_open(), "WinClosed tore down modal")
+  assert(not vim.api.nvim_win_is_valid(pwin), "preview win closed")
+  assert(not vim.api.nvim_buf_is_valid(tbuf), "tree buf wiped")
+  assert(not vim.api.nvim_buf_is_valid(pbuf), "preview buf wiped")
+
+  config.setup({ window = { border = { "你" } } })
+  ui.open(idx)
+  assert(ui.is_open(), "double-width border falls back cleanly")
+  ui.close()
+  config.setup({})
+
+  pcall(vim.api.nvim_del_augroup_by_id, aug)
+  cleanup_dir(tmp)
+end)
+
+-- ============================================================================
+-- Suite 5: Optional LSP call hierarchy enrichment
+-- ============================================================================
+
+run_test("lsp computes positions accurately across keywords, qualifiers, K&R headers, UTF-16, and skips stale buffers", function()
+  local tmp = make_temp_dir("lsp_pos")
+  local f_cpp = tmp .. "/a.cpp"
+  vim.fn.writefile({
+    "static int",
+    "knr_style(int x) { return x; }",
+    "Widget::Widget() {}",
+    "struct node *node(int v) { return nullptr; }",
+    "/* 🚀 */ void café() {}",
+    "class X { get get() { return 1; } };",
+  }, f_cpp)
+
+  local pos_knr = lsp.compute_lsp_position(f_cpp, -1, { name = "knr_style", line = 1, end_line = 2, col = 1 }, "utf-16")
+  assert_eq(pos_knr, { line = 1, character = 0 }, "K&R multiline header")
+
+  local pos_ctor = lsp.compute_lsp_position(f_cpp, -1, { name = "Widget", line = 3, end_line = 3, col = 1 }, "utf-16")
+  assert_eq(pos_ctor, { line = 2, character = 8 }, "Widget::Widget skips qualifier")
+
+  local pos_node = lsp.compute_lsp_position(f_cpp, -1, { name = "node", line = 4, end_line = 4, col = 1 }, "utf-16")
+  assert_eq(pos_node, { line = 3, character = 13 }, "struct node *node skips type")
+
+  -- UTF-16 surrogate pair (`🚀` is 2 UTF-16 code units, 4 UTF-8 bytes): `/* 🚀 */ void ` = 14 UTF-16 units, 16 UTF-8 bytes
+  local pos_utf16 = lsp.compute_lsp_position(f_cpp, -1, { name = "café", line = 5, end_line = 5, col = 1 }, "utf-16")
+  assert_eq(pos_utf16, { line = 4, character = 14 }, "UTF-16 surrogate pair offset for café")
+  local pos_utf8 = lsp.compute_lsp_position(f_cpp, -1, { name = "café", line = 5, end_line = 5, col = 1 }, "utf-8")
+  assert_eq(pos_utf8, { line = 4, character = 16 }, "UTF-8 byte offset for café")
+
+  -- Keyword collision (`get get()`): picks declared method name before `(`, not leading `get`
+  local pos_kw = lsp.compute_lsp_position(f_cpp, -1, { name = "get", line = 6, end_line = 6, col = 1 }, "utf-16")
+  assert_eq(pos_kw, { line = 5, character = 14 }, "keyword collision picks declared name")
+
+  local pos_mod = lsp.compute_lsp_position(f_cpp, -1, { name = "<module>", line = 1, end_line = 6, col = 1 }, "utf-16")
+  assert_eq(pos_mod, nil, "<module> returns nil")
+
+  local pos_missing = lsp.compute_lsp_position(f_cpp, -1, { name = "not_here", line = 3, end_line = 3, col = 1 }, "utf-16")
+  assert_eq(pos_missing, nil, "missing identifier on shifted line returns nil")
+
+  -- Stale modified buffer skips LSP enrichment without issuing any request
+  local buf = vim.fn.bufadd(f_cpp)
+  vim.fn.bufload(buf)
+  vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "// unsaved edit" })
+  assert(vim.bo[buf].modified, "buffer should be modified")
+  local orig_get_clients = vim.lsp.get_clients
+  local req_count = 0
+  vim.lsp.get_clients = function()
+    return {
+      {
+        id = 888,
+        offset_encoding = "utf-16",
+        config = { root_dir = tmp },
+        is_stopped = function() return false end,
+        supports_method = function() return true end,
+        request = function()
+          req_count = req_count + 1
+          return true, 1
+        end,
+      },
+    }
+  end
+  local stale_done, stale_res = false, "unset"
+  lsp.enrich_node({ root = tmp, nodes_by_id = {}, nodes_by_file = {}, outgoing = {}, incoming = {} }, {
+    id = "a.cpp::Widget::Widget:3",
+    name = "Widget",
+    file = "a.cpp",
+    line = 3,
+    end_line = 3,
+    col = 1,
+    external = false,
+  }, "outgoing", function(res)
+    stale_res = res
+    stale_done = true
+  end)
+  assert(vim.wait(1000, function() return stale_done end, 10), "stale callback did not fire")
+  assert_eq(stale_res, nil, "stale buffer returns nil")
+  assert_eq(req_count, 0, "stale modified buffer sends zero LSP requests")
+
+  vim.lsp.get_clients = orig_get_clients
+  pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp merges edges cleanly, disambiguates calls per column, respects constructors, and falls back on timeout", function()
+  local tmp = make_temp_dir("lsp_merge")
+  local f_a = tmp .. "/a.py"
+  vim.fn.writefile({
+    "def main():",
+    "    log(dyn.process())",
+    "    Fake()",
+    "def log(x):",
+    "    pass",
+    "class Fake:",
+    "    pass",
+    "class Real:",
+    "    def __init__(self):",
+    "        pass",
+    "main()",
+  }, f_a)
+
+  local idx = cli.index_graph({
+    version = 1,
+    root = tmp,
+    files = {},
+    nodes = {
+      { id = "a.py::<module>:1", name = "<module>", qualified_name = "a.py::<module>", kind = "function", file = "a.py", line = 1, end_line = 11, col = 1, is_entry_point = true, external = false },
+      { id = "a.py::main:1", name = "main", qualified_name = "main", kind = "function", file = "a.py", line = 1, end_line = 3, col = 1, is_entry_point = false, external = false },
+      { id = "a.py::log:4", name = "log", qualified_name = "log", kind = "function", file = "a.py", line = 4, end_line = 5, col = 1, is_entry_point = false, external = false },
+      { id = "a.py::Real.__init__:9", name = "__init__", qualified_name = "Real.__init__", kind = "method", file = "a.py", line = 9, end_line = 10, col = 5, is_entry_point = false, external = false },
+      { id = "ext::dyn.process", name = "process", qualified_name = "dyn.process", kind = "external", file = nil, line = 0, end_line = 0, col = 0, is_entry_point = false, external = true },
+    },
+    edges = {
+      { caller_id = "a.py::main:1", callee_id = "a.py::log:4", file = "a.py", line = 2, col = 5, confidence = "exact" },
+      { caller_id = "a.py::main:1", callee_id = "ext::dyn.process", file = "a.py", line = 2, col = 13, confidence = "external" },
+      { caller_id = "a.py::<module>:1", callee_id = "a.py::main:1", file = "a.py", line = 11, col = 1, confidence = "exact" },
+    },
+    entry_points = { "a.py::<module>:1" },
+  })
+
+  -- 1. Outgoing merge: resolving `log` at col 5 keeps `dyn.process` at col 13; `Fake` without __init__ does not steal `Real.__init__`; duplicate ranges deduped
+  local merged_out = lsp.merge_edges(idx, idx.nodes_by_id["a.py::main:1"], "outgoing", {
+    {
+      to = {
+        name = "log",
+        kind = 12,
+        uri = vim.uri_from_fname(f_a),
+        range = { start = { line = 3, character = 0 }, ["end"] = { line = 4, character = 8 } },
+        selectionRange = { start = { line = 3, character = 4 }, ["end"] = { line = 3, character = 7 } },
+      },
+      fromRanges = {
+        { start = { line = 1, character = 4 }, ["end"] = { line = 1, character = 7 } },
+        { start = { line = 1, character = 4 }, ["end"] = { line = 1, character = 7 } },
+      },
+    },
+    {
+      to = {
+        name = "Fake",
+        kind = 5,
+        uri = vim.uri_from_fname(f_a),
+        range = { start = { line = 5, character = 6 }, ["end"] = { line = 5, character = 10 } },
+        selectionRange = { start = { line = 5, character = 6 }, ["end"] = { line = 5, character = 10 } },
+      },
+      fromRanges = {
+        { start = { line = 2, character = 4 }, ["end"] = { line = 2, character = 8 } },
+      },
+    },
+  })
+  assert_eq(#merged_out, 3, "expected log [LSP], dyn.process [TS], Fake [LSP]")
+  assert_eq(merged_out[1].callee_id, "a.py::log:4", "log matched")
+  assert_eq(merged_out[1].source, "lsp", "log from lsp")
+  assert_eq(merged_out[2].callee_id, "ext::dyn.process", "sibling call dyn.process preserved")
+  assert_eq(merged_out[3].callee_id, "lsp::a.py::Fake:6", "Fake synthesized without stealing Real.__init__")
+
+  -- 2. Incoming merge: Module item maps to `<module>`, never false self-call to line-1 `main`
+  local merged_in = lsp.merge_edges(idx, idx.nodes_by_id["a.py::main:1"], "incoming", {
+    {
+      from = {
+        name = "(module) a.py",
+        kind = 2,
+        uri = vim.uri_from_fname(f_a),
+        range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 0 } },
+        selectionRange = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 0 } },
+      },
+      fromRanges = {
+        { start = { line = 10, character = 0 }, ["end"] = { line = 10, character = 4 } },
+      },
+    },
+  })
+  assert_eq(#merged_in, 1, "single incoming caller")
+  assert_eq(merged_in[1].caller_id, "a.py::<module>:1", "module item mapped to <module>")
+  assert_eq(merged_in[1].source, "lsp", "lsp source")
+
+  -- 3. Async timeout cancels request and passes timed_out=true
+  local orig_get_clients = vim.lsp.get_clients
+  local cancelled = {}
+  local mock_client = {
+    id = 777,
+    offset_encoding = "utf-16",
+    config = { root_dir = tmp, filetypes = { "python" } },
+    is_stopped = function() return false end,
+    supports_method = function() return true end,
+    cancel_request = function(_, rid) cancelled[#cancelled + 1] = rid end,
+    request = function() return true, 42 end,
+  }
+  vim.lsp.get_clients = function() return { mock_client } end
+  config.setup({ lsp = true, lsp_timeout_ms = 80 })
+
+  local td_done, td_res, td_meta = false, "unset", nil
+  lsp.enrich_node(idx, idx.nodes_by_id["a.py::main:1"], "outgoing", function(res, meta)
+    td_res = res
+    td_meta = meta
+    td_done = true
+  end)
+  assert(vim.wait(1000, function() return td_done end, 10), "timeout callback did not fire")
+  assert_eq(td_res, nil, "timeout returns nil")
+  assert_eq(td_meta and td_meta.timed_out, true, "timeout sets timed_out=true")
+  assert_eq(cancelled, { 42 }, "timeout cancelled request 42")
+
+  vim.lsp.get_clients = orig_get_clients
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
+print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
+if failed > 0 then
+  vim.cmd("cq 1")
+end
+vim.cmd("qa!")
