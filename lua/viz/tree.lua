@@ -99,6 +99,12 @@ function M.mark_lsp_pending(state, mode, node_id)
   end
 end
 
+function M.clear_lsp_pending(state, mode, node_id)
+  if mode == "outgoing" or mode == "incoming" then
+    state.lsp_in_flight[mode][node_id] = nil
+  end
+end
+
 function M.is_lsp_pending(state, mode, node_id)
   return state.lsp_in_flight[mode] and state.lsp_in_flight[mode][node_id] == true
 end
@@ -137,8 +143,9 @@ end
 function M.get_children(state, node_id)
   local mode = state.mode
   local index = state.index
+  local dir_map = index[mode]
   local raw_edges = (state.lsp_edges[mode] and state.lsp_edges[mode][node_id])
-    or (mode == "incoming" and index.incoming[node_id] or index.outgoing[node_id])
+    or (dir_map and dir_map[node_id])
     or {}
 
   local by_target = {}
@@ -578,6 +585,44 @@ local function remap_node_id(old_index, new_index, old_id, cache)
       if not paired_sigs[n.signature or ""] then
         new_rem[#new_rem + 1] = n
         new_rem_by_id[n.id] = n
+      end
+    end
+
+    if
+      old_sig ~= ""
+      and new_by_sig[old_sig]
+      and #new_by_sig[old_sig] > 0
+      and #(old_by_sig[old_sig] or {}) <= #new_by_sig[old_sig]
+    then
+      local og = old_by_sig[old_sig] or {}
+      local ng = new_by_sig[old_sig]
+      local old_pos = nil
+      for pos, n in ipairs(og) do
+        if n.id == old_id then
+          old_pos = pos
+          break
+        end
+      end
+      if old_pos then
+        -- Pick the contiguous window in `ng` of length `#og` with smallest total line distance
+        -- so multiple identical-signature nodes map 1-to-1 without collapsing onto the same target.
+        local best_offset = 0
+        local best_total = math.huge
+        for offset = 0, (#ng - #og) do
+          local total = 0
+          for k = 1, #og do
+            total = total + math.abs((ng[offset + k].line or 0) - (og[k].line or 0))
+          end
+          if total < best_total then
+            best_total = total
+            best_offset = offset
+          end
+        end
+        local chosen = ng[best_offset + old_pos]
+        if chosen then
+          cache[old_id] = chosen.id
+          return chosen.id
+        end
       end
     end
 

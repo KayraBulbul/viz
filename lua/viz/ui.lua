@@ -447,6 +447,22 @@ local function find_jump_window(origin_win, tree_win, preview_win)
   return nil
 end
 
+local function cancel_lsp_handles(s)
+  if not s or not s.pending_lsp_handles then
+    return
+  end
+  for handle in pairs(s.pending_lsp_handles) do
+    if type(handle) == "table" and type(handle.cancel) == "function" then
+      pcall(handle.cancel)
+    end
+  end
+  s.pending_lsp_handles = {}
+end
+
+local function lsp_expand_key(mode, path_key)
+  return mode .. "\0" .. path_key
+end
+
 local function maybe_enrich_lsp(s, row, want_expand)
   if not s or not row or not config.get().lsp then
     return
@@ -462,8 +478,9 @@ local function maybe_enrich_lsp(s, row, want_expand)
   if tree_mod.has_lsp_queried(s.tree, mode, row.node_id) then
     return
   end
+  local exp_key = lsp_expand_key(mode, row.path_key)
   if want_expand then
-    s.lsp_want_expand[row.path_key] = true
+    s.lsp_want_expand[exp_key] = true
   end
   if tree_mod.is_lsp_pending(s.tree, mode, row.node_id) then
     return
@@ -471,13 +488,23 @@ local function maybe_enrich_lsp(s, row, want_expand)
   tree_mod.mark_lsp_pending(s.tree, mode, row.node_id)
   local current_session = s
   local req_index = s.tree.index
-  local ok_call, call_err = pcall(lsp_mod.enrich_node, req_index, row.node, mode, function(edges)
+  local handle_ref = nil
+  local ok_call, handle_or_err = pcall(lsp_mod.enrich_node, req_index, row.node, mode, function(edges, meta)
+    if handle_ref and current_session.pending_lsp_handles then
+      current_session.pending_lsp_handles[handle_ref] = nil
+    end
     if session ~= current_session or current_session.closing or current_session.tree.index ~= req_index then
       return
     end
+    if type(meta) == "table" and meta.timed_out then
+      -- Timed-out requests are retryable once the language server finishes indexing.
+      tree_mod.clear_lsp_pending(current_session.tree, mode, row.node_id)
+      current_session.lsp_want_expand[exp_key] = nil
+      return
+    end
     tree_mod.set_lsp_edges(current_session.tree, mode, row.node_id, edges)
-    local should_expand = current_session.lsp_want_expand[row.path_key] == true
-    current_session.lsp_want_expand[row.path_key] = nil
+    local should_expand = current_session.lsp_want_expand[exp_key] == true
+    current_session.lsp_want_expand[exp_key] = nil
     if should_expand and edges and #edges > 0 and current_session.tree.mode == mode then
       current_session.tree.expanded[row.path_key] = true
     end
@@ -486,9 +513,12 @@ local function maybe_enrich_lsp(s, row, want_expand)
   if not ok_call then
     if current_session.tree.index == req_index then
       tree_mod.set_lsp_edges(current_session.tree, mode, row.node_id, nil)
-      current_session.lsp_want_expand[row.path_key] = nil
+      current_session.lsp_want_expand[exp_key] = nil
     end
-    vim.notify("viz: LSP enrichment failed: " .. tostring(call_err), vim.log.levels.WARN)
+    vim.notify("viz: LSP enrichment failed: " .. tostring(handle_or_err), vim.log.levels.WARN)
+  elseif type(handle_or_err) == "table" and current_session.pending_lsp_handles then
+    handle_ref = handle_or_err
+    current_session.pending_lsp_handles[handle_ref] = true
   end
 end
 
@@ -500,6 +530,7 @@ function M.close()
   s.closing = true
   session = nil
 
+  cancel_lsp_handles(s)
   if s.pending_refresh then
     s.pending_refresh:cancel()
     s.pending_refresh = nil
@@ -679,6 +710,7 @@ function M.refresh(opts)
       return
     end
 
+    cancel_lsp_handles(current_session)
     current_session.file_cache = {}
     current_session.preview_key = nil
     current_session.preview_file = nil
@@ -693,7 +725,7 @@ function M.refresh(opts)
     if remap and remap.lost_cursor_root then
       vim.notify("viz: previous cursor function was removed; showing project entry points", vim.log.levels.INFO)
     end
-    if current_session.rows[1] and current_session.rows[1].expanded then
+    if current_session.rows[1] and current_session.tree.expanded[current_session.rows[1].path_key] then
       maybe_enrich_lsp(current_session, current_session.rows[1], true)
     end
   end)
@@ -731,9 +763,14 @@ function M.open(index, opts)
     origin_win = vim.api.nvim_get_current_win()
   end
 
+  local show_ext = cfg.show_external
+  if opts.show_external ~= nil then
+    show_ext = opts.show_external == true
+  end
+
   local tree_state = tree_mod.new(index, {
     mode = opts.mode or "outgoing",
-    show_external = opts.show_external ~= nil and opts.show_external or cfg.show_external,
+    show_external = show_ext,
     filter = opts.filter or "",
     root_node_ids = opts.root_node_ids,
   })
@@ -832,6 +869,7 @@ function M.open(index, opts)
     rows = {},
     file_cache = {},
     lsp_want_expand = {},
+    pending_lsp_handles = {},
     preview_key = nil,
     preview_file = nil,
     refreshing = false,
@@ -851,10 +889,10 @@ function M.open(index, opts)
     if not row then
       return
     end
-    local was_expanded = s.tree.expanded[row.path_key] == true
+    local was_expanded = row.expanded == true
     local changed = tree_mod.toggle(s.tree, row)
     if was_expanded then
-      s.lsp_want_expand[row.path_key] = nil
+      s.lsp_want_expand[lsp_expand_key(s.tree.mode, row.path_key)] = nil
     end
     if changed then
       render_tree(s, cur)
@@ -871,7 +909,7 @@ function M.open(index, opts)
     local cur = vim.api.nvim_win_get_cursor(s.tree_win)[1]
     local row = s.rows[cur]
     if row then
-      s.lsp_want_expand[row.path_key] = nil
+      s.lsp_want_expand[lsp_expand_key(s.tree.mode, row.path_key)] = nil
     end
     local action, target = tree_mod.collapse_or_parent(s.tree, row)
     if action == "collapsed" then
@@ -891,12 +929,18 @@ function M.open(index, opts)
   bind_keys(tree_buf, km.outgoing, function()
     if session == s and tree_mod.set_mode(s.tree, "outgoing") then
       render_tree(s, 1)
+      if s.rows[1] and s.tree.expanded[s.rows[1].path_key] then
+        maybe_enrich_lsp(s, s.rows[1], true)
+      end
     end
   end, "Viz: outgoing calls")
 
   bind_keys(tree_buf, km.incoming, function()
     if session == s and tree_mod.set_mode(s.tree, "incoming") then
       render_tree(s, 1)
+      if s.rows[1] and s.tree.expanded[s.rows[1].path_key] then
+        maybe_enrich_lsp(s, s.rows[1], true)
+      end
     end
   end, "Viz: incoming calls")
 
@@ -994,7 +1038,7 @@ function M.open(index, opts)
   })
 
   render_tree(s, 1)
-  if s.rows[1] and s.rows[1].expanded then
+  if s.rows[1] and s.tree.expanded[s.rows[1].path_key] then
     maybe_enrich_lsp(s, s.rows[1], true)
   end
   return s
