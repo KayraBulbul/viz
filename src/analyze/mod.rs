@@ -1,4 +1,7 @@
+pub mod ccpp;
+pub mod go;
 pub mod jsts;
+pub mod lua;
 pub mod python;
 pub mod resolver;
 pub mod rust;
@@ -89,6 +92,8 @@ pub struct ExtractedFile {
     pub defined_types: HashMap<String, HashSet<String>>,
     /// Rust `mod x;` and `mod x { ... }` declarations (including `#[path = "..."]` attributes).
     pub declared_mods: Vec<RawDeclaredMod>,
+    /// Go `package <name>` declaration for same-package resolution across sibling `.go` files.
+    pub package_name: Option<String>,
     pub allow_module_entry: bool,
     pub line_count: usize,
 }
@@ -99,6 +104,8 @@ pub struct RustWorkspaceInfo {
     pub crate_srcs: HashMap<String, String>,
     /// Set of relative directories that contain a `Cargo.toml` file (empty string `""` for repo root).
     pub manifest_dirs: HashSet<String>,
+    /// Discovered Go modules as `(module_path, manifest_dir)` pairs sorted by longest `module_path` first.
+    pub go_modules: Vec<(String, String)>,
 }
 
 pub trait LanguageExtractor: Sync {
@@ -113,7 +120,10 @@ pub fn extractor_for(language: Language) -> Option<&'static dyn LanguageExtracto
         Language::TypeScript => Some(&jsts::TsExtractor),
         Language::Tsx => Some(&jsts::TsxExtractor),
         Language::JavaScript | Language::Jsx => Some(&jsts::JsExtractor),
-        _ => None,
+        Language::Go => Some(&go::GoExtractor),
+        Language::Lua => Some(&lua::LuaExtractor),
+        Language::C => Some(&ccpp::CExtractor),
+        Language::Cpp => Some(&ccpp::CppExtractor),
     }
 }
 
@@ -135,9 +145,41 @@ pub fn analyze_files(
 pub fn discover_rust_crates(root: &Path, files: &[FileInfo]) -> (RustWorkspaceInfo, String) {
     let mut info = RustWorkspaceInfo::default();
     let mut checked_manifests: HashSet<String> = HashSet::new();
+    let mut checked_go_mods: HashSet<String> = HashSet::new();
     let mut fingerprint_entries: BTreeMap<String, String> = BTreeMap::new();
 
     for file in files {
+        if file.language == Language::Go {
+            let mut candidate_dirs: Vec<String> = Vec::new();
+            let mut curr = Path::new(&file.path).parent();
+            while let Some(p) = curr {
+                candidate_dirs.push(p.to_string_lossy().into_owned());
+                curr = p.parent();
+            }
+            if candidate_dirs.is_empty() {
+                candidate_dirs.push(String::new());
+            }
+            for dir in candidate_dirs {
+                let go_mod = if dir.is_empty() {
+                    root.join("go.mod")
+                } else {
+                    root.join(&dir).join("go.mod")
+                };
+                if !go_mod.is_file() {
+                    continue;
+                }
+                if checked_go_mods.insert(dir.clone()) {
+                    if let Ok(content) = fs::read_to_string(&go_mod) {
+                        if let Some(mod_path) = parse_go_module_path(&content) {
+                            fingerprint_entries.insert(format!("go.mod:{dir}"), mod_path.clone());
+                            info.go_modules.push((mod_path, dir.clone()));
+                        }
+                    }
+                }
+                break;
+            }
+            continue;
+        }
         if file.language != Language::Rust {
             continue;
         }
@@ -191,6 +233,9 @@ pub fn discover_rust_crates(root: &Path, files: &[FileInfo]) -> (RustWorkspaceIn
             break;
         }
     }
+
+    info.go_modules
+        .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
 
     let mut hasher = Sha256::new();
     for (dir, val) in &fingerprint_entries {
@@ -431,6 +476,21 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
         }
     };
 
+    let is_dot_h = file.language == Language::C && file.path.to_ascii_lowercase().ends_with(".h");
+    if is_dot_h && looks_like_cpp_header(&source) {
+        let mut cpp_parser = Parser::new();
+        if cpp_parser
+            .set_language(&ccpp::CppExtractor.ts_language())
+            .is_ok()
+        {
+            if let Some((_, ext)) =
+                extract_cpp_best(&file.path, &source, Language::C, &mut cpp_parser)
+            {
+                return Some(ext);
+            }
+        }
+    }
+
     let mut parser = Parser::new();
     if let Err(err) = parser.set_language(&extractor.ts_language()) {
         warn(format!(
@@ -441,12 +501,400 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
         return None;
     }
 
+    if file.language == Language::Cpp {
+        if let Some((_, ext)) = extract_cpp_best(&file.path, &source, Language::Cpp, &mut parser) {
+            return Some(ext);
+        }
+        warn(format!("tree-sitter failed to parse '{}'", file.path));
+        return None;
+    }
+
     let Some(tree) = parser.parse(&source, None) else {
         warn(format!("tree-sitter failed to parse '{}'", file.path));
         return None;
     };
 
+    // `.h` headers that didn't trip the C++ heuristic may still fail C parsing (e.g. macros,
+    // templates, or C++ syntax); fall back to C++ when C++ parses with fewer errors.
+    if is_dot_h && tree.root_node().has_error() {
+        let mut cpp_parser = Parser::new();
+        if cpp_parser
+            .set_language(&ccpp::CppExtractor.ts_language())
+            .is_ok()
+        {
+            if let Some((cpp_tree, cpp_ext)) =
+                extract_cpp_best(&file.path, &source, Language::C, &mut cpp_parser)
+            {
+                if !cpp_tree.root_node().has_error()
+                    || count_tree_errors(cpp_tree.root_node()) < count_tree_errors(tree.root_node())
+                {
+                    return Some(cpp_ext);
+                }
+            }
+        }
+    }
+
     Some(extractor.extract(&file.path, &source, &tree))
+}
+
+/// Parses C++ source with `sanitize_cpp_macros`, and when sanitization modifies the file,
+/// compares extracted definition counts against the raw parse so error-recovery regressions
+/// (e.g. complex macro-heavy headers like `doctest.h`) never lose definitions.
+fn extract_cpp_best(
+    path: &str,
+    source: &str,
+    lang_for_output: Language,
+    parser: &mut Parser,
+) -> Option<(tree_sitter::Tree, ExtractedFile)> {
+    if let Some(sanitized) = sanitize_cpp_macros(source) {
+        let san_pair = parser.parse(&sanitized, None).map(|tree| {
+            let ext = ccpp::extract_ccpp(path, source, &tree, lang_for_output);
+            (tree, ext)
+        });
+        let raw_pair = parser.parse(source, None).map(|tree| {
+            let ext = ccpp::extract_ccpp(path, source, &tree, lang_for_output);
+            (tree, ext)
+        });
+        return match (san_pair, raw_pair) {
+            (Some(san), Some(raw)) => {
+                let san_methods = san.1.defs.iter().filter(|d| d.container.is_some()).count();
+                let raw_methods = raw.1.defs.iter().filter(|d| d.container.is_some()).count();
+                if raw.1.defs.len() > san.1.defs.len() && raw_methods >= san_methods {
+                    Some(raw)
+                } else {
+                    Some(san)
+                }
+            }
+            (Some(san), None) => Some(san),
+            (None, Some(raw)) => Some(raw),
+            (None, None) => None,
+        };
+    }
+
+    let tree = parser.parse(source, None)?;
+    let ext = ccpp::extract_ccpp(path, source, &tree, lang_for_output);
+    Some((tree, ext))
+}
+
+/// Blanks out C++ export macros (`class MY_API Name`, `struct MY_API Name`) and bare Qt
+/// meta-object macros (`Q_OBJECT`, `Q_GADGET`, `Q_NAMESPACE`) with same-length ASCII spaces
+/// so `tree-sitter-cpp` parses the class body without error recovery while preserving all
+/// byte offsets, line numbers, and column numbers 1:1. Operates strictly on ASCII bytes so
+/// multibyte UTF-8 characters anywhere on a line never panic.
+fn sanitize_cpp_macros(source: &str) -> Option<String> {
+    let bytes = source.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let line_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' {
+            pos += 1;
+        }
+        let line_end = pos;
+        if pos < bytes.len() && bytes[pos] == b'\n' {
+            pos += 1;
+        }
+
+        let line_bytes = &bytes[line_start..line_end];
+
+        // Skip leading whitespace on the line.
+        let mut ws = 0usize;
+        while ws < line_bytes.len() && line_bytes[ws].is_ascii_whitespace() {
+            ws += 1;
+        }
+        if ws >= line_bytes.len() || line_bytes[ws] == b'#' || line_bytes[ws..].starts_with(b"//") {
+            continue;
+        }
+
+        // 1. Standalone `Q_OBJECT` / `Q_GADGET` / `Q_NAMESPACE` (optionally followed by a comment).
+        let qt_len = if line_bytes[ws..].starts_with(b"Q_OBJECT")
+            || line_bytes[ws..].starts_with(b"Q_GADGET")
+        {
+            Some(8)
+        } else if line_bytes[ws..].starts_with(b"Q_NAMESPACE") {
+            Some(11)
+        } else {
+            None
+        };
+        if let Some(mlen) = qt_len {
+            let after_macro = ws + mlen;
+            let mut rest = after_macro;
+            while rest < line_bytes.len() && line_bytes[rest].is_ascii_whitespace() {
+                rest += 1;
+            }
+            if rest >= line_bytes.len()
+                || line_bytes[rest..].starts_with(b"//")
+                || line_bytes[rest..].starts_with(b"/*")
+            {
+                let buf = out.get_or_insert_with(|| bytes.to_vec());
+                for b in &mut buf[(line_start + ws)..(line_start + after_macro)] {
+                    *b = b' ';
+                }
+                continue;
+            }
+        }
+
+        // 2. `class MACRO Name` / `struct MACRO Name` / `union MACRO Name` export macros
+        // (including two consecutive macros or `MACRO(...)` call-like export macros).
+        let mut i = ws;
+        while i < line_bytes.len() {
+            if line_bytes[i..].starts_with(b"//") {
+                break;
+            }
+            let kw_len = if line_bytes[i..].starts_with(b"class") {
+                5
+            } else if line_bytes[i..].starts_with(b"struct") {
+                6
+            } else if line_bytes[i..].starts_with(b"union") {
+                5
+            } else {
+                i += 1;
+                continue;
+            };
+            let prev_ok = i == 0 || !is_c_ident_char(line_bytes[i - 1]);
+            let after_kw = i + kw_len;
+            let next_ws = after_kw < line_bytes.len() && line_bytes[after_kw].is_ascii_whitespace();
+            if !prev_ok || !next_ws {
+                i += 1;
+                continue;
+            }
+
+            // Collect up to 3 tokens (`[MACRO1] [MACRO2] ClassName`), so an all-caps class name
+            // like `class MY_API URL {` or `class MY_API HTTP final : public Base` is recognized
+            // as the final class name rather than swallowed as a second macro.
+            // Each entry is `(start, full_end, is_macro_like, has_parens)`.
+            let mut tokens: Vec<(usize, usize, bool, bool)> = Vec::new();
+            let mut j = after_kw;
+            let mut unclosed_paren = false;
+            for _ in 0..3 {
+                while j < line_bytes.len() && line_bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let t_start = j;
+                while j < line_bytes.len() && is_c_ident_char(line_bytes[j]) {
+                    j += 1;
+                }
+                let t_ident_end = j;
+                if t_ident_end == t_start {
+                    break;
+                }
+                let ident = &line_bytes[t_start..t_ident_end];
+                if ident == b"final" || ident == b"alignas" {
+                    break;
+                }
+                let is_macro = is_export_macro_bytes(ident);
+                if tokens.is_empty() && !is_macro {
+                    break;
+                }
+                let mut has_parens = false;
+                if is_macro && j < line_bytes.len() && line_bytes[j] == b'(' {
+                    // Bound macro argument scan so repeated unclosed `class AA(` stays O(N).
+                    let limit = (j + 256).min(line_bytes.len());
+                    let mut depth = 0usize;
+                    let mut closed = false;
+                    while j < limit {
+                        if line_bytes[j] == b'(' {
+                            depth += 1;
+                        } else if line_bytes[j] == b')' {
+                            depth = depth.saturating_sub(1);
+                            j += 1;
+                            if depth == 0 {
+                                closed = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        unclosed_paren = true;
+                        break;
+                    }
+                    has_parens = true;
+                }
+                tokens.push((t_start, j, is_macro, has_parens));
+                if !is_macro {
+                    break;
+                }
+            }
+
+            if !unclosed_paren && tokens.len() >= 2 {
+                let &(_, name_end, _, last_has_parens) = tokens.last().unwrap();
+                if !last_has_parens {
+                    let mut k = name_end;
+                    while k < line_bytes.len() && line_bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    let final_kw = line_bytes[k..].starts_with(b"final")
+                        && (k + 5 >= line_bytes.len() || !is_c_ident_char(line_bytes[k + 5]));
+                    let after_name_ok = k >= line_bytes.len()
+                        || matches!(line_bytes[k], b'{' | b':' | b';' | b'<' | b'/')
+                        || final_kw;
+                    if after_name_ok {
+                        let buf = out.get_or_insert_with(|| bytes.to_vec());
+                        for &(ms, me, _, _) in &tokens[..tokens.len() - 1] {
+                            for b in &mut buf[(line_start + ms)..(line_start + me)] {
+                                *b = b' ';
+                            }
+                        }
+                        i = name_end;
+                        continue;
+                    }
+                }
+            }
+            i = after_kw;
+        }
+    }
+
+    out.map(|v| String::from_utf8(v).expect("ASCII space replacement preserves UTF-8"))
+}
+
+fn is_c_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_export_macro_bytes(ident: &[u8]) -> bool {
+    if ident.len() < 2 {
+        return false;
+    }
+    let mut has_upper = false;
+    for &b in ident {
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if !b.is_ascii_digit() && b != b'_' {
+            return false;
+        }
+    }
+    has_upper
+}
+
+fn looks_like_cpp_header(source: &str) -> bool {
+    let mut in_block_comment = false;
+    for raw_line in source.lines() {
+        let mut cleaned = String::with_capacity(raw_line.len());
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        let mut in_str = false;
+        let mut in_char = false;
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                    cleaned.push(' ');
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_str {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_char {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    in_char = false;
+                }
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = true;
+                cleaned.push(' ');
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                in_char = true;
+                cleaned.push(' ');
+                i += 1;
+                continue;
+            }
+            cleaned.push(bytes[i] as char);
+            i += 1;
+        }
+
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.contains("::") {
+            return true;
+        }
+        if matches!(trimmed, "public:" | "private:" | "protected:")
+            || trimmed.starts_with("public:")
+            || trimmed.starts_with("private:")
+            || trimmed.starts_with("protected:")
+            || trimmed.starts_with("namespace ")
+            || trimmed.starts_with("namespace{")
+            || trimmed == "namespace"
+            || trimmed.starts_with("template<")
+            || trimmed.starts_with("template ")
+            || trimmed.starts_with("using namespace ")
+            || trimmed.starts_with("class ")
+            || trimmed.contains(" class ")
+            || trimmed.starts_with("virtual ")
+            || trimmed.starts_with("constexpr ")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn count_tree_errors(root: tree_sitter::Node<'_>) -> usize {
+    let mut errors = 0usize;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            errors += 1;
+            continue;
+        }
+        if node.has_error() {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.has_error() || child.is_error() || child.is_missing() {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    errors
+}
+
+fn parse_go_module_path(content: &str) -> Option<String> {
+    for raw_line in content.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if let Some(rest) = line.strip_prefix("module") {
+            if rest.starts_with(char::is_whitespace) {
+                let mod_path = rest.trim().trim_matches('"').trim_matches('`').trim();
+                if !mod_path.is_empty() {
+                    return Some(mod_path.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn node_text<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> &'a str {

@@ -1,0 +1,1321 @@
+use std::fs;
+use tempfile::TempDir;
+use viz::schema::{Confidence, Graph, Node, SymbolKind};
+use viz::{scan_project, ScanOptions};
+
+fn scan_no_cache(dir: &TempDir) -> Graph {
+    scan_project(
+        dir.path(),
+        &ScanOptions {
+            use_cache: false,
+            cache_dir: None,
+        },
+    )
+    .expect("scan succeeds")
+}
+
+fn find_node<'a>(graph: &'a Graph, file: &str, qualified_name: &str) -> &'a Node {
+    graph
+        .nodes
+        .iter()
+        .find(|n| n.file.as_deref() == Some(file) && n.qualified_name == qualified_name)
+        .unwrap_or_else(|| {
+            let available: Vec<&str> = graph
+                .nodes
+                .iter()
+                .filter(|n| n.file.as_deref() == Some(file))
+                .map(|n| n.qualified_name.as_str())
+                .collect();
+            panic!("node {file}::{qualified_name} not found; available: {available:?}");
+        })
+}
+
+fn edges_from<'a>(graph: &'a Graph, caller_id: &str) -> Vec<(&'a str, Confidence)> {
+    graph
+        .edges
+        .iter()
+        .filter(|e| e.caller_id == caller_id)
+        .map(|e| (e.callee_id.as_str(), e.confidence))
+        .collect()
+}
+
+#[test]
+fn analyzes_go_packages_methods_embedding_go_mod_generics_and_stdlib() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::create_dir_all(dir.path().join("pkg/auth")).expect("create pkg/auth");
+    fs::create_dir_all(dir.path().join("cmd/app")).expect("create cmd/app");
+    fs::create_dir_all(dir.path().join("fmt")).expect("create fake fmt");
+
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/myproj\n\ngo 1.22\n",
+    )
+    .expect("write go.mod");
+
+    // Local `fmt` directory must NOT hijack stdlib `"fmt"` when `go.mod` is present.
+    fs::write(
+        dir.path().join("fmt/fmt.go"),
+        "package fmt\nfunc Println(_ string) {}\n",
+    )
+    .expect("write fake fmt.go");
+
+    // Same package split across two `.go` files (`server.go` + `handlers.go`) with struct embedding.
+    fs::write(
+        dir.path().join("pkg/auth/base.go"),
+        r#"package auth
+
+type Base struct{}
+
+func (b *Base) Audit() {}
+
+func internalHelper() {}
+"#,
+    )
+    .expect("write base.go");
+
+    fs::write(
+        dir.path().join("pkg/auth/server.go"),
+        r#"package auth
+
+type Server struct {
+	Base
+}
+
+func NewServer() *Server {
+	internalHelper()
+	return &Server{}
+}
+
+func (s *Server) Start() {
+	s.handle()
+	s.Audit()
+}
+
+func (s *Server) handle() {
+	internalHelper()
+}
+
+func Identity[T any](v T) T { return v }
+"#,
+    )
+    .expect("write server.go");
+
+    fs::write(
+        dir.path().join("cmd/app/main.go"),
+        r#"package main
+
+import (
+	"fmt"
+	authpkg "example.com/myproj/pkg/auth"
+)
+
+func cleanup() {}
+
+func main() {
+	srv := authpkg.NewServer()
+	go func() {
+		srv.Start()
+	}()
+	defer cleanup()
+	_ = authpkg.Identity[int](42)
+	fmt.Println("ready")
+	_ = len("hello")
+}
+"#,
+    )
+    .expect("write main.go");
+
+    let graph = scan_no_cache(&dir);
+
+    let audit = find_node(&graph, "pkg/auth/base.go", "Base.Audit");
+    let internal_helper = find_node(&graph, "pkg/auth/base.go", "internalHelper");
+    let new_server = find_node(&graph, "pkg/auth/server.go", "NewServer");
+    let srv_start = find_node(&graph, "pkg/auth/server.go", "Server.Start");
+    let srv_handle = find_node(&graph, "pkg/auth/server.go", "Server.handle");
+    let identity = find_node(&graph, "pkg/auth/server.go", "Identity");
+    let cleanup = find_node(&graph, "cmd/app/main.go", "cleanup");
+    let main_fn = find_node(&graph, "cmd/app/main.go", "main");
+
+    // Same-package cross-file call (`NewServer` -> `internalHelper` in `base.go`).
+    assert_eq!(
+        edges_from(&graph, &new_server.id),
+        vec![(internal_helper.id.as_str(), Confidence::Exact)]
+    );
+
+    // Receiver method call (`s.handle()`) and embedded struct promoted method (`s.Audit()`).
+    assert_eq!(
+        edges_from(&graph, &srv_start.id),
+        vec![
+            (srv_handle.id.as_str(), Confidence::Exact),
+            (audit.id.as_str(), Confidence::Exact),
+        ]
+    );
+    assert_eq!(
+        edges_from(&graph, &srv_handle.id),
+        vec![(internal_helper.id.as_str(), Confidence::Exact)]
+    );
+
+    // Cross-package aliased import (`authpkg.NewServer`, `authpkg.Identity[int]`), goroutine,
+    // defer, stdlib `fmt.Println`, and built-in `len`.
+    assert_eq!(
+        edges_from(&graph, &main_fn.id),
+        vec![
+            (new_server.id.as_str(), Confidence::Exact),
+            (srv_start.id.as_str(), Confidence::Heuristic),
+            (cleanup.id.as_str(), Confidence::Exact),
+            (identity.id.as_str(), Confidence::Exact),
+            ("ext::fmt.Println", Confidence::External),
+            ("ext::len", Confidence::External),
+        ]
+    );
+    assert!(main_fn.is_entry_point);
+}
+
+#[test]
+fn analyzes_lua_modules_neovim_layout_methods_self_and_stdlib() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::create_dir_all(dir.path().join("lua/myapp/util")).expect("create lua/myapp/util");
+    fs::create_dir_all(dir.path().join("plugin")).expect("create plugin");
+
+    fs::write(
+        dir.path().join("lua/myapp/util/init.lua"),
+        r#"
+local U = {}
+
+function U.format(name)
+  return string.upper(name)
+end
+
+return U
+"#,
+    )
+    .expect("write util/init.lua");
+
+    fs::write(
+        dir.path().join("lua/myapp/core.lua"),
+        r#"
+local util = require("myapp.util")
+
+local M = {}
+
+local function helper()
+  return util.format("ok")
+end
+
+function M:step()
+  return helper()
+end
+
+function M:run()
+  self:step()
+  vim.notify("done")
+end
+
+return M
+"#,
+    )
+    .expect("write core.lua");
+
+    fs::write(
+        dir.path().join("plugin/myapp.lua"),
+        r#"
+local core = require("myapp.core")
+core:run()
+print("loaded")
+"#,
+    )
+    .expect("write plugin/myapp.lua");
+
+    // Colliding global file should NOT hijack `string.upper` or `vim.notify`.
+    fs::write(
+        dir.path().join("lua/myapp/collide.lua"),
+        r#"
+local S = {}
+function S.upper() end
+function S.notify() end
+return S
+"#,
+    )
+    .expect("write collide.lua");
+
+    let graph = scan_no_cache(&dir);
+
+    let util_format = find_node(&graph, "lua/myapp/util/init.lua", "U.format");
+    let helper = find_node(&graph, "lua/myapp/core.lua", "helper");
+    let core_step = find_node(&graph, "lua/myapp/core.lua", "M.step");
+    let core_run = find_node(&graph, "lua/myapp/core.lua", "M.run");
+    let plugin_mod = find_node(&graph, "plugin/myapp.lua", "plugin/myapp.lua::<module>");
+
+    assert_eq!(
+        edges_from(&graph, &util_format.id),
+        vec![("ext::string.upper", Confidence::External)]
+    );
+    assert_eq!(
+        edges_from(&graph, &helper.id),
+        vec![(util_format.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &core_step.id),
+        vec![(helper.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &core_run.id),
+        vec![
+            (core_step.id.as_str(), Confidence::Exact),
+            ("ext::vim.notify", Confidence::External),
+        ]
+    );
+    assert_eq!(
+        edges_from(&graph, &plugin_mod.id),
+        vec![
+            (core_run.id.as_str(), Confidence::Exact),
+            ("ext::print", Confidence::External),
+        ]
+    );
+    assert!(plugin_mod.is_entry_point);
+}
+
+#[test]
+fn analyzes_c_headers_static_linkage_and_cpp_classes_namespaces_and_std() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::create_dir_all(dir.path().join("include")).expect("create include");
+    fs::create_dir_all(dir.path().join("src")).expect("create src");
+
+    // C project with split `include/math.h` + `src/math.c` + `static` private helper isolation.
+    fs::write(
+        dir.path().join("include/math.h"),
+        r#"
+#pragma once
+int add(int a, int b);
+static inline int double_it(int x) { return add(x, x); }
+"#,
+    )
+    .expect("write math.h");
+
+    fs::write(
+        dir.path().join("src/math.c"),
+        r#"
+#include "math.h"
+
+static int secret_helper(int x) { return x + 1; }
+
+int add(int a, int b) {
+    return secret_helper(a) + b;
+}
+"#,
+    )
+    .expect("write math.c");
+
+    fs::write(
+        dir.path().join("src/main.c"),
+        r#"
+#include <stdio.h>
+#include "math.h"
+
+int main(void) {
+    int r = double_it(3);
+    secret_helper(r);
+    printf("%d\n", r);
+    return 0;
+}
+"#,
+    )
+    .expect("write main.c");
+
+    // C++ project with namespace, class inheritance, out-of-line method, `this->`, `new`, `std::`.
+    fs::write(
+        dir.path().join("src/widget.hpp"),
+        r#"
+#pragma once
+namespace ui {
+class Base {
+public:
+    void paint() {}
+};
+
+class Widget : public Base {
+public:
+    Widget();
+    void render();
+    static void create();
+};
+}
+"#,
+    )
+    .expect("write widget.hpp");
+
+    fs::write(
+        dir.path().join("src/widget.cpp"),
+        r#"
+#include <vector>
+#include "widget.hpp"
+
+namespace ui {
+Widget::Widget() {}
+
+void Widget::render() {
+    this->paint();
+}
+
+void Widget::create() {}
+}
+
+void boot_ui() {
+    ui::Widget::create();
+    auto* w = new ui::Widget();
+    w->render();
+    std::sort(0, 0);
+}
+"#,
+    )
+    .expect("write widget.cpp");
+
+    let graph = scan_no_cache(&dir);
+
+    let c_add = find_node(&graph, "src/math.c", "add");
+    let c_secret = find_node(&graph, "src/math.c", "secret_helper");
+    let h_double = find_node(&graph, "include/math.h", "double_it");
+    let c_main = find_node(&graph, "src/main.c", "main");
+
+    assert_eq!(
+        edges_from(&graph, &h_double.id),
+        vec![(c_add.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &c_add.id),
+        vec![(c_secret.id.as_str(), Confidence::Exact)]
+    );
+    // `main.c` calls `double_it` (Exact), `printf` (External), and MUST NOT link to `math.c`'s
+    // `static secret_helper`.
+    assert_eq!(
+        edges_from(&graph, &c_main.id),
+        vec![
+            (h_double.id.as_str(), Confidence::Exact),
+            ("ext::secret_helper", Confidence::External),
+            ("ext::printf", Confidence::External),
+        ]
+    );
+    assert!(c_main.is_entry_point);
+
+    let base_paint = find_node(&graph, "src/widget.hpp", "ui::Base::paint");
+    let widget_ctor = find_node(&graph, "src/widget.cpp", "ui::Widget::Widget");
+    let widget_render = find_node(&graph, "src/widget.cpp", "ui::Widget::render");
+    let widget_create = find_node(&graph, "src/widget.cpp", "ui::Widget::create");
+    let boot_ui = find_node(&graph, "src/widget.cpp", "boot_ui");
+
+    assert_eq!(
+        edges_from(&graph, &widget_render.id),
+        vec![(base_paint.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &boot_ui.id),
+        vec![
+            (widget_create.id.as_str(), Confidence::Exact),
+            (widget_ctor.id.as_str(), Confidence::Exact),
+            (widget_render.id.as_str(), Confidence::Heuristic),
+            ("ext::std::sort", Confidence::External),
+        ]
+    );
+}
+
+#[test]
+fn go_lua_and_c_deep_expressions_do_not_overflow_stack() {
+    let dir = TempDir::new().expect("temp dir");
+
+    let mut go_src = String::from("package main\nfunc deepGo() int {\n\treturn 1");
+    for _ in 0..4000 {
+        go_src.push_str(" + 1");
+    }
+    go_src.push_str("\n}\n");
+    fs::write(dir.path().join("deep.go"), go_src).expect("write deep.go");
+
+    let mut lua_src = String::from("local function deepLua()\n  return 1");
+    for _ in 0..4000 {
+        lua_src.push_str(" + 1");
+    }
+    lua_src.push_str("\nend\n");
+    fs::write(dir.path().join("deep.lua"), lua_src).expect("write deep.lua");
+
+    let mut c_src = String::from("int deepC(void) {\n  return 1");
+    for _ in 0..4000 {
+        c_src.push_str(" + 1");
+    }
+    c_src.push_str(";\n}\n");
+    fs::write(dir.path().join("deep.c"), c_src).expect("write deep.c");
+
+    let graph = scan_no_cache(&dir);
+    assert!(graph.nodes.iter().any(|n| n.name == "deepGo"));
+    assert!(graph.nodes.iter().any(|n| n.name == "deepLua"));
+    assert!(graph.nodes.iter().any(|n| n.name == "deepC"));
+}
+
+#[test]
+fn review_b1_b2_b3_b4_b5_go_pkg_mismatch_cpp_headers_bases_outofline_and_lua_refs() {
+    let dir = TempDir::new().expect("temp dir");
+
+    // B1: Go unaliased import whose declared package name differs from its directory name
+    // (`internal/go-auth` declares `package auth`), including embedded struct promotion.
+    fs::create_dir_all(dir.path().join("internal/go-auth")).expect("create go-auth");
+    fs::create_dir_all(dir.path().join("other")).expect("create other");
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/p\n\ngo 1.22\n",
+    )
+    .expect("write go.mod");
+    fs::write(
+        dir.path().join("internal/go-auth/a.go"),
+        r#"package auth
+
+type User struct{}
+func (u *User) Name() {}
+
+func New() {}
+func Run() {}
+"#,
+    )
+    .expect("write go-auth/a.go");
+    fs::write(
+        dir.path().join("other/o.go"),
+        "package other\ntype T struct{}\nfunc (T) Run() {}\n",
+    )
+    .expect("write other/o.go");
+    fs::write(
+        dir.path().join("main.go"),
+        r#"package main
+
+import "example.com/p/internal/go-auth"
+
+type Admin struct {
+	auth.User
+}
+
+func (a *Admin) Greet() {
+	a.Name()
+}
+
+func main() {
+	auth.New()
+	auth.Run()
+}
+"#,
+    )
+    .expect("write main.go");
+
+    // B2: C++ `.h` headers with `namespace` and export macros must NOT produce phantom functions.
+    fs::write(
+        dir.path().join("util.h"),
+        r#"
+#pragma once
+namespace util {
+inline int helper(int x) { return x + 1; }
+}
+"#,
+    )
+    .expect("write util.h");
+    fs::write(
+        dir.path().join("macro_cls.h"),
+        r#"
+#pragma once
+class MY_API Panel {
+public:
+    void show() { paint(); }
+    void paint() {}
+};
+"#,
+    )
+    .expect("write macro_cls.h");
+    fs::write(
+        dir.path().join("use_hdr.cpp"),
+        r#"
+#include "util.h"
+using namespace util;
+int call_via_using() { return helper(1); }
+namespace util {
+int call_in_ns() { return helper(2); }
+}
+"#,
+    )
+    .expect("write use_hdr.cpp");
+
+    // B3, B5, Should-fix #1 & #7: C++ bare calls to inherited base methods, out-of-line
+    // namespace functions (`void app::outer() {}`), value-style construction (`Child()`), and
+    // anonymous namespace translation-unit isolation.
+    fs::write(
+        dir.path().join("app.hpp"),
+        r#"
+#pragma once
+namespace app {
+void outer();
+class Base {
+public:
+    void log();
+};
+class Child : public Base {
+public:
+    Child();
+    void go();
+};
+}
+"#,
+    )
+    .expect("write app.hpp");
+    fs::write(
+        dir.path().join("app.cpp"),
+        r#"
+#include "app.hpp"
+namespace {
+void hidden_internal() {}
+}
+void app::outer() { hidden_internal(); }
+void app::Base::log() {}
+app::Child::Child() {}
+void app::Child::go() {
+    log();
+    this->log();
+}
+"#,
+    )
+    .expect("write app.cpp");
+    fs::write(
+        dir.path().join("caller.cpp"),
+        r#"
+#include "app.hpp"
+namespace app {
+void call_outer_in_ns() { outer(); }
+}
+void call_from_root() {
+    using namespace app;
+    outer();
+    app::Child();
+    hidden_internal();
+}
+"#,
+    )
+    .expect("write caller.cpp");
+
+    // B4 & Should-fix #6: Lua functions exported by reference (`return { a = a }`, `M.lf = lf`)
+    // and inline `require("...").fn()` (including external isolation).
+    fs::write(
+        dir.path().join("r.lua"),
+        r#"
+local function a() end
+return { a = a }
+"#,
+    )
+    .expect("write r.lua");
+    fs::write(
+        dir.path().join("m.lua"),
+        r#"
+local M = {}
+local function lf() end
+M.lf = lf
+function M.setup() end
+return M
+"#,
+    )
+    .expect("write m.lua");
+    fs::write(
+        dir.path().join("use_lua.lua"),
+        r#"
+local r, m = require("r"), require("m")
+r.a()
+m.lf()
+require("r").a()
+require("telescope").setup()
+"#,
+    )
+    .expect("write use_lua.lua");
+
+    let graph = scan_no_cache(&dir);
+
+    // Verify B1
+    let go_new = find_node(&graph, "internal/go-auth/a.go", "New");
+    let go_run = find_node(&graph, "internal/go-auth/a.go", "Run");
+    let go_user_name = find_node(&graph, "internal/go-auth/a.go", "User.Name");
+    let go_main = find_node(&graph, "main.go", "main");
+    let go_greet = find_node(&graph, "main.go", "Admin.Greet");
+    assert_eq!(
+        edges_from(&graph, &go_main.id),
+        vec![
+            (go_new.id.as_str(), Confidence::Exact),
+            (go_run.id.as_str(), Confidence::Exact),
+        ]
+    );
+    assert_eq!(
+        edges_from(&graph, &go_greet.id),
+        vec![(go_user_name.id.as_str(), Confidence::Exact)]
+    );
+
+    // Verify B2
+    let util_helper = find_node(&graph, "util.h", "util::helper");
+    assert!(!graph
+        .nodes
+        .iter()
+        .any(|n| n.file.as_deref() == Some("util.h") && n.name == "util"));
+    assert!(!graph
+        .nodes
+        .iter()
+        .any(|n| n.file.as_deref() == Some("macro_cls.h") && n.name == "Panel"));
+    let call_via_using = find_node(&graph, "use_hdr.cpp", "call_via_using");
+    let call_in_ns = find_node(&graph, "use_hdr.cpp", "util::call_in_ns");
+    assert_eq!(
+        edges_from(&graph, &call_via_using.id),
+        vec![(util_helper.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &call_in_ns.id),
+        vec![(util_helper.id.as_str(), Confidence::Exact)]
+    );
+
+    // Verify B3, B5, Should-fix #1 & #7
+    let app_outer = find_node(&graph, "app.cpp", "app::outer");
+    let base_log = find_node(&graph, "app.cpp", "app::Base::log");
+    let child_ctor = find_node(&graph, "app.cpp", "app::Child::Child");
+    let child_go = find_node(&graph, "app.cpp", "app::Child::go");
+    let call_outer_ns = find_node(&graph, "caller.cpp", "app::call_outer_in_ns");
+    let call_from_root = find_node(&graph, "caller.cpp", "call_from_root");
+    assert_eq!(
+        edges_from(&graph, &child_go.id),
+        vec![
+            (base_log.id.as_str(), Confidence::Exact),
+            (base_log.id.as_str(), Confidence::Exact),
+        ]
+    );
+    assert_eq!(
+        edges_from(&graph, &call_outer_ns.id),
+        vec![(app_outer.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &call_from_root.id),
+        vec![
+            (app_outer.id.as_str(), Confidence::Exact),
+            (child_ctor.id.as_str(), Confidence::Exact),
+            ("ext::hidden_internal", Confidence::External),
+        ]
+    );
+
+    // Verify B4 & Should-fix #6
+    let lua_a = find_node(&graph, "r.lua", "a");
+    let lua_lf = find_node(&graph, "m.lua", "lf");
+    let use_lua = find_node(&graph, "use_lua.lua", "use_lua.lua::<module>");
+    assert_eq!(
+        edges_from(&graph, &use_lua.id),
+        vec![
+            (lua_a.id.as_str(), Confidence::Exact),
+            (lua_lf.id.as_str(), Confidence::Exact),
+            (lua_a.id.as_str(), Confidence::Exact),
+            ("ext::require(\"telescope\").setup", Confidence::External),
+        ]
+    );
+}
+
+#[test]
+fn review2_n1_n5_cpp_macros_qt_namespaces_member_precedence_lua_multi_and_go_build_ignore() {
+    let dir = TempDir::new().expect("temp dir");
+
+    // N1 & N3: Macro-decorated classes (`class MYLIB_API Client`), Qt `Q_OBJECT`, and namespace/class
+    // name clash across unrelated files.
+    fs::write(
+        dir.path().join("client.h"),
+        r#"
+#pragma once
+namespace mylib {
+class MYLIB_API Client {
+    Q_OBJECT
+public:
+    void show() { paint(); }
+    void paint() {}
+    void Connect();
+    void DoHandshake();
+};
+}
+"#,
+    )
+    .expect("write client.h");
+    fs::write(
+        dir.path().join("client.cc"),
+        r#"
+#include "client.h"
+namespace mylib {
+void Client::Connect() { this->DoHandshake(); }
+void Client::DoHandshake() {}
+}
+"#,
+    )
+    .expect("write client.cc");
+
+    // N4 & N5: Enclosing/global namespace lookup in same file + class member & base precedence over free fn.
+    fs::write(
+        dir.path().join("scoping.cpp"),
+        r#"
+static void helper() {}
+void init() {}
+void base_fn() {}
+
+namespace app {
+namespace detail {
+void run() { helper(); }
+}
+}
+
+class Base {
+public:
+    void base_fn() {}
+};
+
+class App : public Base {
+public:
+    void init() {}
+    void start() {
+        init();
+        base_fn();
+    }
+};
+
+union Data {
+    int x;
+    void clear() {}
+    void reset() { clear(); }
+};
+"#,
+    )
+    .expect("write scoping.cpp");
+
+    // N2 & Should-fix #1/#2: Lua multi-variable `require` preserving sibling defs/calls, `pcall(require, ...)`,
+    // and table re-exports (`M.fn = require("a").go`, `M.alias = M.local_m`, `M.n = { r = require("a") }`).
+    fs::create_dir_all(dir.path().join("lua")).expect("create lua");
+    fs::write(
+        dir.path().join("lua/a.lua"),
+        r#"
+local M = {}
+function M.go() end
+return M
+"#,
+    )
+    .expect("write lua/a.lua");
+    fs::write(
+        dir.path().join("lua/b.lua"),
+        r#"
+local function helper() end
+local a, b = require("a"), function() helper() end
+local c, d = require("a"), helper()
+local ok, m = pcall(require, "a")
+local M = {}
+M.fn = require("a").go
+function M.orig() end
+M.alias = M.orig
+M.n = { r = require("a") }
+b()
+m.go()
+return M
+"#,
+    )
+    .expect("write lua/b.lua");
+    fs::write(
+        dir.path().join("lua/c.lua"),
+        r#"
+local b = require("b")
+b.fn()
+b.alias()
+b.n.r.go()
+"#,
+    )
+    .expect("write lua/c.lua");
+
+    // Should-fix #6: Go `package main` file in an imported package dir must not pollute aliased imports.
+    fs::create_dir_all(dir.path().join("pkg/go-store")).expect("create go-store");
+    fs::write(dir.path().join("go.mod"), "module example.com/g\n").expect("write go.mod");
+    fs::write(
+        dir.path().join("pkg/go-store/gen.go"),
+        "//go:build ignore\npackage main\nfunc Open() {}\nfunc main() { Open() }\n",
+    )
+    .expect("write gen.go");
+    fs::write(
+        dir.path().join("pkg/go-store/store.go"),
+        "package store\nfunc Open() {}\n",
+    )
+    .expect("write store.go");
+    fs::write(
+        dir.path().join("use_store.go"),
+        r#"package main
+import st "example.com/g/pkg/go-store"
+func main() { st.Open() }
+"#,
+    )
+    .expect("write use_store.go");
+
+    let graph = scan_no_cache(&dir);
+
+    // N1 & N3 assertions
+    let cli_show = find_node(&graph, "client.h", "mylib::Client::show");
+    let cli_paint = find_node(&graph, "client.h", "mylib::Client::paint");
+    let cli_connect = find_node(&graph, "client.cc", "mylib::Client::Connect");
+    let cli_hs = find_node(&graph, "client.cc", "mylib::Client::DoHandshake");
+    assert_eq!(
+        edges_from(&graph, &cli_show.id),
+        vec![(cli_paint.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &cli_connect.id),
+        vec![(cli_hs.id.as_str(), Confidence::Exact)]
+    );
+
+    // N4, N5, union assertions
+    let helper_fn = find_node(&graph, "scoping.cpp", "helper");
+    let detail_run = find_node(&graph, "scoping.cpp", "app::detail::run");
+    let app_init = find_node(&graph, "scoping.cpp", "App::init");
+    let base_fn_m = find_node(&graph, "scoping.cpp", "Base::base_fn");
+    let app_start = find_node(&graph, "scoping.cpp", "App::start");
+    let union_clear = find_node(&graph, "scoping.cpp", "Data::clear");
+    let union_reset = find_node(&graph, "scoping.cpp", "Data::reset");
+    assert_eq!(
+        edges_from(&graph, &detail_run.id),
+        vec![(helper_fn.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &app_start.id),
+        vec![
+            (app_init.id.as_str(), Confidence::Exact),
+            (base_fn_m.id.as_str(), Confidence::Exact),
+        ]
+    );
+    assert_eq!(
+        edges_from(&graph, &union_reset.id),
+        vec![(union_clear.id.as_str(), Confidence::Exact)]
+    );
+
+    // N2 & Lua exports assertions
+    let lua_a_go = find_node(&graph, "lua/a.lua", "M.go");
+    let lua_b_helper = find_node(&graph, "lua/b.lua", "helper");
+    let lua_b_fn = find_node(&graph, "lua/b.lua", "b");
+    let lua_b_orig = find_node(&graph, "lua/b.lua", "M.orig");
+    let lua_b_mod = find_node(&graph, "lua/b.lua", "lua/b.lua::<module>");
+    let lua_c_mod = find_node(&graph, "lua/c.lua", "lua/c.lua::<module>");
+    assert_eq!(
+        edges_from(&graph, &lua_b_fn.id),
+        vec![(lua_b_helper.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &lua_b_mod.id),
+        vec![
+            (lua_b_helper.id.as_str(), Confidence::Exact),
+            (lua_b_fn.id.as_str(), Confidence::Exact),
+            (lua_a_go.id.as_str(), Confidence::Exact),
+        ]
+    );
+    assert_eq!(
+        edges_from(&graph, &lua_c_mod.id),
+        vec![
+            (lua_a_go.id.as_str(), Confidence::Exact),
+            (lua_b_orig.id.as_str(), Confidence::Exact),
+            (lua_a_go.id.as_str(), Confidence::Exact),
+        ]
+    );
+
+    // Go `//go:build ignore` `package main` exclusion assertion
+    let store_open = find_node(&graph, "pkg/go-store/store.go", "Open");
+    let use_store_main = find_node(&graph, "use_store.go", "main");
+    assert_eq!(
+        edges_from(&graph, &use_store_main.id),
+        vec![(store_open.id.as_str(), Confidence::Exact)]
+    );
+}
+
+#[test]
+fn review3_p1_p2_utf8_cpp_global_scope_nsclash_enclosing_header_and_macro_variants() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::create_dir_all(dir.path().join("a")).expect("create a");
+    fs::create_dir_all(dir.path().join("b")).expect("create b");
+
+    // P1: Non-ASCII UTF-8 comments/strings in `.cpp` and `.h` must never panic.
+    fs::write(
+        dir.path().join("utf8.cpp"),
+        "/* Copyright © 2024 — café */\nint main() { return 0; } // café\n",
+    )
+    .expect("write utf8.cpp");
+    fs::write(
+        dir.path().join("utf8.h"),
+        "namespace u { // café\ninline int f() { return 1; }\n}\n",
+    )
+    .expect("write utf8.h");
+
+    // P2: Global-qualified `::reset()` and `::close(fd)` must skip class members and never self-loop.
+    fs::write(
+        dir.path().join("global_qual.cpp"),
+        r#"
+void reset() {}
+class Socket {
+public:
+    void reset() { ::reset(); }
+    void close() { ::close(0); }
+};
+"#,
+    )
+    .expect("write global_qual.cpp");
+
+    // Should-fix 1 (`nsclash`): `class Logger` in `a/logger.h` must keep `Logger::` methods even when
+    // an unrelated `b/other.cpp` declares `namespace Logger {}`.
+    fs::write(
+        dir.path().join("a/logger.h"),
+        "class Logger { public: void write(); void flush(); };\n",
+    )
+    .expect("write a/logger.h");
+    fs::write(
+        dir.path().join("a/logger.cpp"),
+        "#include \"logger.h\"\nvoid Logger::write() { this->flush(); }\nvoid Logger::flush() {}\n",
+    )
+    .expect("write a/logger.cpp");
+    fs::write(
+        dir.path().join("b/other.cpp"),
+        "namespace Logger { void zap() {} }\n",
+    )
+    .expect("write b/other.cpp");
+
+    // Should-fix 2 (`scope2`): Enclosing namespace in included header beats global fn in same file.
+    fs::write(
+        dir.path().join("g.hpp"),
+        "namespace ns { inline void g() {} }\n",
+    )
+    .expect("write g.hpp");
+    fs::write(
+        dir.path().join("use_g.cpp"),
+        "#include \"g.hpp\"\nvoid g() {}\nnamespace ns { void f() { g(); } }\n",
+    )
+    .expect("write use_g.cpp");
+
+    // Should-fix 3: Macro variants (`Q_OBJECT // comment`, two macros, `MY_API(1)`, `Spec<int>`).
+    fs::write(
+        dir.path().join("mac_variants.hpp"),
+        r#"
+class MY_API(1) Spec {
+    Q_OBJECT // qt macro with trailing comment
+public:
+    void show() { paint(); }
+    void paint() {}
+};
+class A_API B_API Dual { // trailing comment
+public:
+    void one() { two(); }
+    void two() {}
+};
+"#,
+    )
+    .expect("write mac_variants.hpp");
+
+    let graph = scan_no_cache(&dir);
+
+    assert!(graph
+        .nodes
+        .iter()
+        .any(|n| n.file.as_deref() == Some("utf8.cpp") && n.name == "main"));
+    assert!(graph
+        .nodes
+        .iter()
+        .any(|n| n.file.as_deref() == Some("utf8.h") && n.qualified_name == "u::f"));
+
+    let free_reset = find_node(&graph, "global_qual.cpp", "reset");
+    let sock_reset = find_node(&graph, "global_qual.cpp", "Socket::reset");
+    let sock_close = find_node(&graph, "global_qual.cpp", "Socket::close");
+    assert_eq!(
+        edges_from(&graph, &sock_reset.id),
+        vec![(free_reset.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &sock_close.id),
+        vec![("ext::::close", Confidence::External)]
+    );
+
+    let log_write = find_node(&graph, "a/logger.cpp", "Logger::write");
+    let log_flush = find_node(&graph, "a/logger.cpp", "Logger::flush");
+    assert_eq!(
+        edges_from(&graph, &log_write.id),
+        vec![(log_flush.id.as_str(), Confidence::Exact)]
+    );
+
+    let hdr_ns_g = find_node(&graph, "g.hpp", "ns::g");
+    let use_ns_f = find_node(&graph, "use_g.cpp", "ns::f");
+    assert_eq!(
+        edges_from(&graph, &use_ns_f.id),
+        vec![(hdr_ns_g.id.as_str(), Confidence::Exact)]
+    );
+
+    let spec_show = find_node(&graph, "mac_variants.hpp", "Spec::show");
+    let spec_paint = find_node(&graph, "mac_variants.hpp", "Spec::paint");
+    let dual_one = find_node(&graph, "mac_variants.hpp", "Dual::one");
+    let dual_two = find_node(&graph, "mac_variants.hpp", "Dual::two");
+    assert_eq!(
+        edges_from(&graph, &spec_show.id),
+        vec![(spec_paint.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &dual_one.id),
+        vec![(dual_two.id.as_str(), Confidence::Exact)]
+    );
+}
+
+#[test]
+fn review4_b1_b2_allcaps_classes_raw_fallback_and_cpp_should_fixes() {
+    let dir = TempDir::new().expect("temp dir");
+
+    // B1: Export macro before an all-caps class name (`URL`, `HTTP final`).
+    fs::write(
+        dir.path().join("caps.hpp"),
+        r#"
+#define MY_API
+class MY_API URL {
+public:
+    void parse() { reset(); }
+    void reset() {}
+};
+class Base {
+public:
+    void send() {}
+};
+class MY_API HTTP final : public Base {
+public:
+    void fetch() { send(); }
+};
+void reset() {}
+"#,
+    )
+    .expect("write caps.hpp");
+
+    // B2: Header where sanitizing a macro triggers error-recovery collapse (doctest.h shape);
+    // raw parse keeps all trailing definitions.
+    fs::write(
+        dir.path().join("doctest_like.h"),
+        r#"
+namespace doctest {
+struct DOCTEST_INTERFACE Result // NOLINT(*-member-init)
+{
+    DOCTEST_FORBIT_EXPRESSION(Result, &)
+};
+void after_one() {}
+void after_two() { after_one(); }
+void after_three() { after_two(); }
+}
+"#,
+    )
+    .expect("write doctest_like.h");
+
+    // Should-fix 1: `::engine_reset()` heuristic fallback across unpaired `.cpp`, `::W(1)` ctor,
+    // while `::SetWindowPos()` stays External.
+    fs::write(dir.path().join("engine.h"), "void engine_reset();\n").expect("write engine.h");
+    fs::write(
+        dir.path().join("engine_impl.cpp"),
+        "void engine_reset() {}\n",
+    )
+    .expect("write engine_impl.cpp");
+    fs::write(
+        dir.path().join("caller.cpp"),
+        r#"
+#include "engine.h"
+struct W { W(int) {} };
+class Runner {
+public:
+    void engine_reset() {}
+    void go() {
+        ::engine_reset();
+        ::W(1);
+        ::SetWindowPos();
+    }
+};
+"#,
+    )
+    .expect("write caller.cpp");
+
+    // Should-fix 2: Out-of-line method `void app::Widget::draw()` sees `app::helper`.
+    fs::write(
+        dir.path().join("ool_ns.cpp"),
+        r#"
+void helper() {}
+namespace app {
+void helper() {}
+class Widget {
+public:
+    void draw();
+};
+}
+void app::Widget::draw() { helper(); }
+"#,
+    )
+    .expect("write ool_ns.cpp");
+
+    // Should-fix 3: `gui::util` class must NOT block `app::util::run` namespace reclassification.
+    fs::write(
+        dir.path().join("gui.hpp"),
+        "namespace gui { class util { public: void x() {} }; }\n",
+    )
+    .expect("write gui.hpp");
+    fs::write(
+        dir.path().join("app_util.cpp"),
+        r#"
+#include "gui.hpp"
+namespace app { namespace util { void run(); } }
+void app::util::run() {}
+void call_app_util() { app::util::run(); }
+"#,
+    )
+    .expect("write app_util.cpp");
+
+    // Should-fix 4: Transitive include (`widget.cpp -> widget_p.h -> widget.h`) classifies
+    // `Box::draw` as a class method even when `namespace Box` exists elsewhere.
+    fs::write(
+        dir.path().join("widget.h"),
+        "class Box { public: void draw(); void paint(); };\n",
+    )
+    .expect("write widget.h");
+    fs::write(dir.path().join("widget_p.h"), "#include \"widget.h\"\n").expect("write widget_p.h");
+    fs::write(
+        dir.path().join("widget.cpp"),
+        "#include \"widget_p.h\"\nvoid Box::draw() { paint(); }\nvoid Box::paint() {}\n",
+    )
+    .expect("write widget.cpp");
+    fs::write(
+        dir.path().join("other_box.cpp"),
+        "namespace Box { void unrelated() {} }\n",
+    )
+    .expect("write other_box.cpp");
+
+    // Should-fix 5: Repeated unclosed `class AA(` stays linear time.
+    let pathological = "class AA(".repeat(5000);
+    fs::write(
+        dir.path().join("pathological.hpp"),
+        format!("{pathological}\nvoid ok_after_pathological() {{}}\n"),
+    )
+    .expect("write pathological.hpp");
+
+    let graph = scan_no_cache(&dir);
+
+    // B1 assertions
+    let url_parse = find_node(&graph, "caps.hpp", "URL::parse");
+    let url_reset = find_node(&graph, "caps.hpp", "URL::reset");
+    let base_send = find_node(&graph, "caps.hpp", "Base::send");
+    let http_fetch = find_node(&graph, "caps.hpp", "HTTP::fetch");
+    assert_eq!(
+        edges_from(&graph, &url_parse.id),
+        vec![(url_reset.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &http_fetch.id),
+        vec![(base_send.id.as_str(), Confidence::Exact)]
+    );
+
+    // B2 assertions
+    let dt_one = find_node(&graph, "doctest_like.h", "doctest::after_one");
+    let dt_two = find_node(&graph, "doctest_like.h", "doctest::after_two");
+    let dt_three = find_node(&graph, "doctest_like.h", "doctest::after_three");
+    assert_eq!(
+        edges_from(&graph, &dt_two.id),
+        vec![(dt_one.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &dt_three.id),
+        vec![(dt_two.id.as_str(), Confidence::Exact)]
+    );
+
+    // Should-fix 1 assertions
+    let eng_reset = find_node(&graph, "engine_impl.cpp", "engine_reset");
+    let w_ctor = find_node(&graph, "caller.cpp", "W::W");
+    let runner_go = find_node(&graph, "caller.cpp", "Runner::go");
+    assert_eq!(
+        edges_from(&graph, &runner_go.id),
+        vec![
+            (eng_reset.id.as_str(), Confidence::Heuristic),
+            (w_ctor.id.as_str(), Confidence::Exact),
+            ("ext::::SetWindowPos", Confidence::External),
+        ]
+    );
+
+    // Should-fix 2 assertions
+    let app_helper = find_node(&graph, "ool_ns.cpp", "app::helper");
+    let widget_draw = find_node(&graph, "ool_ns.cpp", "app::Widget::draw");
+    assert_eq!(
+        edges_from(&graph, &widget_draw.id),
+        vec![(app_helper.id.as_str(), Confidence::Exact)]
+    );
+
+    // Should-fix 3 assertions
+    let app_util_run = find_node(&graph, "app_util.cpp", "app::util::run");
+    assert_eq!(app_util_run.kind, SymbolKind::Function);
+    let call_app_util = find_node(&graph, "app_util.cpp", "call_app_util");
+    assert_eq!(
+        edges_from(&graph, &call_app_util.id),
+        vec![(app_util_run.id.as_str(), Confidence::Exact)]
+    );
+
+    // Should-fix 4 assertions
+    let box_draw = find_node(&graph, "widget.cpp", "Box::draw");
+    let box_paint = find_node(&graph, "widget.cpp", "Box::paint");
+    assert_eq!(box_draw.kind, SymbolKind::Method);
+    assert_eq!(
+        edges_from(&graph, &box_draw.id),
+        vec![(box_paint.id.as_str(), Confidence::Exact)]
+    );
+}
+
+#[test]
+fn review5_raw_fallback_preserves_class_methods_and_global_new_expr() {
+    let dir = TempDir::new().expect("temp dir");
+
+    // Repro `raw6`: raw parse has slightly more total defs due to Qt deprecation macros,
+    // but drops `class MY_API Ev` (losing class methods). Sanitized parse must win so
+    // `Ev::parse -> Ev::reset` stays Exact instead of wrongly linking to global `::reset`.
+    fs::write(
+        dir.path().join("ev.h"),
+        r#"#pragma once
+struct Pt { int x; };
+class MY_API Ev {
+public:
+  explicit Ev(int a);
+  void parse() { reset(); }
+  void reset();
+#if QT_DEPRECATED_SINCE(6, 0)
+#ifndef QT_NO_INTEGERPOS
+  QT_DEPRECATED_VERSION_X_6_0("Use globalPosition()")
+  Pt globalPos() const { return p; }
+#endif
+  QT_DEPRECATED_VERSION_X_6_0("Use position()")
+  Pt localPos() const { return p; }
+#endif
+  Pt p;
+};
+"#,
+    )
+    .expect("write ev.h");
+    fs::write(
+        dir.path().join("ev.cpp"),
+        "#include \"ev.h\"\nvoid reset() {}\nvoid Ev::reset() {}\n",
+    )
+    .expect("write ev.cpp");
+
+    // `new ::W(1)` inside `namespace n` (which has its own `n::W`) must resolve Exact to global `W::W`.
+    fs::write(
+        dir.path().join("new_global.cpp"),
+        r#"
+struct W { W(int) {} };
+namespace n {
+struct W { W(int) {} };
+void make() { new ::W(1); }
+}
+"#,
+    )
+    .expect("write new_global.cpp");
+
+    let graph = scan_no_cache(&dir);
+
+    let ev_parse = find_node(&graph, "ev.h", "Ev::parse");
+    let ev_reset = find_node(&graph, "ev.cpp", "Ev::reset");
+    assert_eq!(ev_parse.kind, SymbolKind::Method);
+    assert_eq!(
+        edges_from(&graph, &ev_parse.id),
+        vec![(ev_reset.id.as_str(), Confidence::Exact)]
+    );
+
+    let global_w = find_node(&graph, "new_global.cpp", "W::W");
+    let n_make = find_node(&graph, "new_global.cpp", "n::make");
+    assert_eq!(
+        edges_from(&graph, &n_make.id),
+        vec![(global_w.id.as_str(), Confidence::Exact)]
+    );
+}

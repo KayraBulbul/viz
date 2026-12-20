@@ -43,6 +43,7 @@ impl LanguageExtractor for RustExtractor {
             class_bases: HashMap::new(),
             defined_types: ctx.defined_types,
             declared_mods: ctx.declared_mods,
+            package_name: None,
             allow_module_entry: false,
             line_count: line_count(source),
         }

@@ -82,16 +82,43 @@ pub fn resolve_graph(
     let mut by_file_path: HashMap<String, usize> = HashMap::with_capacity(files.len());
     let mut by_class_name: HashMap<(LanguageFamily, String), Vec<usize>> = HashMap::new();
     let mut python_packages: HashSet<String> = HashSet::new();
+    let mut go_packages: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut go_dir_files: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut ccpp_by_stem: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut ccpp_by_basename_stem: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut ccpp_by_filename: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut ccpp_known_namespaces: HashSet<String> = HashSet::new();
     let mut rust_contexts: Vec<Option<RustCrateContext>> = Vec::with_capacity(files.len());
     let mut rust_aliased_names: HashSet<String> = HashSet::new();
     let mut used_ids: HashSet<String> = HashSet::new();
 
     for (file_idx, file) in files.iter().enumerate() {
         by_file_path.insert(file.path.clone(), file_idx);
-        if file.language.family() == LanguageFamily::Rust {
+        let family = file.language.family();
+        if family == LanguageFamily::Rust {
             for imp in &file.imports {
                 if imp.is_aliased {
                     rust_aliased_names.insert(imp.local_name.clone());
+                }
+            }
+        } else if family == LanguageFamily::CCpp {
+            let full_stem = strip_extension(&file.path).to_string();
+            ccpp_by_stem.entry(full_stem).or_default().push(file_idx);
+            if let Some(base_stem) = Path::new(&file.path).file_stem().and_then(|s| s.to_str()) {
+                ccpp_by_basename_stem
+                    .entry(base_stem.to_string())
+                    .or_default()
+                    .push(file_idx);
+            }
+            if let Some(fname) = Path::new(&file.path).file_name().and_then(|s| s.to_str()) {
+                ccpp_by_filename
+                    .entry(fname.to_string())
+                    .or_default()
+                    .push(file_idx);
+            }
+            if let Some(namespaces) = file.defined_types.get("__ns__") {
+                for ns in namespaces {
+                    ccpp_known_namespaces.insert(ns.clone());
                 }
             }
         }
@@ -109,6 +136,18 @@ pub fn resolve_graph(
                 .unwrap_or("")
                 .to_string();
             python_packages.insert(pkg_dir);
+        }
+
+        if family == LanguageFamily::Go {
+            let dir = parent_dir(&file.path).to_string();
+            let pkg = file.package_name.clone().unwrap_or_default();
+            go_packages
+                .entry((dir.clone(), pkg))
+                .or_default()
+                .push(file_idx);
+            if !file.path.ends_with("_test.go") && file.package_name.as_deref() != Some("main") {
+                go_dir_files.entry(dir).or_default().push(file_idx);
+            }
         }
 
         let rust_ctx = if family == LanguageFamily::Rust {
@@ -135,13 +174,66 @@ pub fn resolve_graph(
 
         let stem = module_stem(&file.path, family);
         for def in &file.defs {
+            // Reclassify C++ out-of-line namespace functions (`void app::outer() {}`) ONLY when
+            // the full qualified prefix is a known declared `namespace` (and not a class declared
+            // in the same file). Otherwise keep `Method` so macro-decorated classes keep their container.
+            let mut def_kind = def.kind;
+            let mut def_container = def.container.clone();
+            let mut def_mod_scope = def.module_scope.clone();
+            if family == LanguageFamily::CCpp && def_kind == SymbolKind::Method {
+                if let Some(ref cont) = def_container {
+                    let qual_prefix = def
+                        .qualified_name
+                        .rsplit_once("::")
+                        .map(|(p, _)| p)
+                        .unwrap_or("");
+                    let expected_class_scope = qual_prefix
+                        .rsplit_once("::")
+                        .map(|(ns, _)| ns)
+                        .unwrap_or("");
+                    let is_local_or_included_class = ccpp_file_or_headers_declare_class(
+                        file_idx,
+                        expected_class_scope,
+                        cont,
+                        files,
+                        &by_file_path,
+                        &ccpp_by_stem,
+                        &ccpp_by_basename_stem,
+                        &ccpp_by_filename,
+                    );
+                    if !qual_prefix.is_empty()
+                        && ccpp_known_namespaces.contains(qual_prefix)
+                        && !is_local_or_included_class
+                        && def.name != *cont
+                        && def.name != format!("~{cont}")
+                    {
+                        def_kind = SymbolKind::Function;
+                        def_container = None;
+                        def_mod_scope = qual_prefix.to_string();
+                    } else if let Some(ns_cand) = qual_prefix.strip_suffix(&format!("::{cont}")) {
+                        // Out-of-line method `void app::Widget::draw()` inherits its enclosing
+                        // namespace (`app`) for unqualified lookups inside the method body.
+                        let mut cur = ns_cand;
+                        while !cur.is_empty() {
+                            if ccpp_known_namespaces.contains(cur) {
+                                if cur.len() > def_mod_scope.len() {
+                                    def_mod_scope = cur.to_string();
+                                }
+                                break;
+                            }
+                            cur = cur.rsplit_once("::").map(|(p, _)| p).unwrap_or("");
+                        }
+                    }
+                }
+            }
+
             let id = make_unique_id(&file.path, def, &mut used_ids);
             let idx = indexed.len();
             nodes.push(Node {
                 id: id.clone(),
                 name: def.name.clone(),
                 qualified_name: def.qualified_name.clone(),
-                kind: def.kind,
+                kind: def_kind,
                 file: Some(file.path.clone()),
                 line: def.line,
                 end_line: def.end_line,
@@ -156,10 +248,10 @@ pub fn resolve_graph(
                 file_stem: stem.clone(),
                 name: def.name.clone(),
                 qualified_name: def.qualified_name.clone(),
-                container: def.container.clone(),
-                module_scope: def.module_scope.clone(),
+                container: def_container.clone(),
+                module_scope: def_mod_scope,
                 lexical_parent_range: def.lexical_parent_range,
-                kind: def.kind,
+                kind: def_kind,
                 line: def.line,
                 col: def.col,
                 is_exported: def.is_exported,
@@ -181,8 +273,8 @@ pub fn resolve_graph(
                     .or_default()
                     .push(idx);
             }
-            if let Some(ref container) = def.container {
-                if def.kind == SymbolKind::Method {
+            if let Some(ref container) = def_container {
+                if def_kind == SymbolKind::Method {
                     classes_in_file.insert(container.clone());
                     by_container_and_name
                         .entry((family, container.clone(), def.name.clone()))
@@ -453,6 +545,12 @@ pub fn resolve_graph(
         by_file_path: &by_file_path,
         by_class_name: &by_class_name,
         python_packages: &python_packages,
+        go_packages: &go_packages,
+        go_dir_files: &go_dir_files,
+        go_modules: &rust_ws.go_modules,
+        ccpp_by_stem: &ccpp_by_stem,
+        ccpp_by_basename_stem: &ccpp_by_basename_stem,
+        ccpp_by_filename: &ccpp_by_filename,
         rust_contexts: &rust_contexts,
         rust_aliased_names: &rust_aliased_names,
         rust_crates: &rust_ws.crate_srcs,
@@ -460,6 +558,7 @@ pub fn resolve_graph(
         rust_path_attr_names: &rust_path_attr_names,
         reexported_mod_cache: RefCell::new(HashMap::new()),
         external_import_cache: RefCell::new(HashMap::new()),
+        ccpp_includes_cache: RefCell::new(HashMap::new()),
     };
 
     let mut external_nodes: BTreeMap<String, Node> = BTreeMap::new();
@@ -604,6 +703,12 @@ struct ResolverCtx<'a> {
     by_file_path: &'a HashMap<String, usize>,
     by_class_name: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
     python_packages: &'a HashSet<String>,
+    go_packages: &'a HashMap<(String, String), Vec<usize>>,
+    go_dir_files: &'a HashMap<String, Vec<usize>>,
+    go_modules: &'a [(String, String)],
+    ccpp_by_stem: &'a HashMap<String, Vec<usize>>,
+    ccpp_by_basename_stem: &'a HashMap<String, Vec<usize>>,
+    ccpp_by_filename: &'a HashMap<String, Vec<usize>>,
     rust_contexts: &'a [Option<RustCrateContext>],
     rust_aliased_names: &'a HashSet<String>,
     rust_crates: &'a HashMap<String, String>,
@@ -617,6 +722,8 @@ struct ResolverCtx<'a> {
     reexported_mod_cache: RefCell<HashMap<VisitKey, Vec<ReexportedModTarget>>>,
     /// Memoizes `(file_idx, scope, sym) -> bool` for `scope_has_external_named_import` at depth 0.
     external_import_cache: RefCell<HashMap<VisitKey, bool>>,
+    /// Memoizes reachable header/impl files per C/C++ file to avoid repeated include-graph BFS.
+    ccpp_includes_cache: RefCell<HashMap<usize, Vec<usize>>>,
 }
 
 impl<'a> ResolverCtx<'a> {
@@ -662,7 +769,97 @@ impl<'a> ResolverCtx<'a> {
             );
         }
 
-        // 2. Rust explicit module paths (`std::` -> external; `self::`/`super::`/`crate::` -> exact).
+        // 2. Explicit stdlib/module paths (Rust `std::`/`self::`/`super::`/`crate::`, C++ `std::`/`::f()`).
+        if family == LanguageFamily::CCpp && !call.is_method_call {
+            if let Some(qual) = call.qualifier.as_deref() {
+                if qual == "::" {
+                    // Explicit global-scope call (`::reset()`, `::close(fd)`, `::W(1)`): skip
+                    // class members and enclosing namespaces; search ONLY global free functions
+                    // and global constructors in same file and included headers, then fall back
+                    // heuristically to project-wide global free functions / constructors.
+                    let reachable = self.ccpp_included_files(file_idx);
+                    if !call.is_constructor_call {
+                        let same_global = self.same_file_in_exact_scope(file_idx, call, "");
+                        if !same_global.is_empty() {
+                            return (tag_matches(same_global, Confidence::Exact), false);
+                        }
+                        let mut hdr_global = Vec::new();
+                        for &other_fidx in &reachable {
+                            for &i in &self.file_nodes[other_fidx] {
+                                let info = &self.indexed[i];
+                                if info.name == call.callee_name
+                                    && info.is_exported
+                                    && info.kind != SymbolKind::Method
+                                    && info.lexical_parent_range.is_none()
+                                    && info.module_scope.is_empty()
+                                {
+                                    hdr_global.push(i);
+                                }
+                            }
+                        }
+                        if !hdr_global.is_empty() {
+                            return (tag_matches(hdr_global, Confidence::Exact), false);
+                        }
+                    }
+                    // Global-scope constructor (`::W(1)` or `new ::W(1)`) in same file / headers.
+                    let mut ctor_hits = Vec::new();
+                    for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
+                        for &i in &self.file_nodes[fidx] {
+                            let info = &self.indexed[i];
+                            if info.name == call.callee_name
+                                && info.kind == SymbolKind::Method
+                                && info.container.as_deref() == Some(call.callee_name.as_str())
+                                && info.module_scope.is_empty()
+                                && (info.is_exported || fidx == file_idx)
+                            {
+                                ctor_hits.push(i);
+                            }
+                        }
+                    }
+                    if !ctor_hits.is_empty() {
+                        return (tag_matches(ctor_hits, Confidence::Exact), false);
+                    }
+                    // Heuristic fallback for global-scope project definitions declared in a header
+                    // whose `.cpp` implementation isn't directly paired (`::engine_reset()`).
+                    if !is_c_stdlib_fn(&call.callee_name) {
+                        if let Some(cands) = self
+                            .by_name
+                            .get(&(LanguageFamily::CCpp, call.callee_name.clone()))
+                        {
+                            let global_cands: Vec<usize> = cands
+                                .iter()
+                                .copied()
+                                .filter(|&i| {
+                                    let info = &self.indexed[i];
+                                    if !info.is_exported
+                                        || info.lexical_parent_range.is_some()
+                                        || !info.module_scope.is_empty()
+                                    {
+                                        return false;
+                                    }
+                                    let is_ctor = info.kind == SymbolKind::Method
+                                        && info.container.as_deref()
+                                            == Some(call.callee_name.as_str());
+                                    if call.is_constructor_call {
+                                        is_ctor
+                                    } else {
+                                        info.kind != SymbolKind::Method || is_ctor
+                                    }
+                                })
+                                .collect();
+                            if !global_cands.is_empty() && global_cands.len() <= 8 {
+                                return (tag_matches(global_cands, Confidence::Heuristic), false);
+                            }
+                        }
+                    }
+                    return (Vec::new(), true);
+                }
+                let clean_q = qual.strip_prefix("::").unwrap_or(qual);
+                if clean_q == "std" || clean_q.starts_with("std::") {
+                    return (Vec::new(), true);
+                }
+            }
+        }
         if family == LanguageFamily::Rust && !call.is_method_call {
             if let Some(qual) = call.qualifier.as_deref() {
                 if is_rust_stdlib_path(qual) {
@@ -695,9 +892,58 @@ impl<'a> ResolverCtx<'a> {
                     return (Vec::new(), false);
                 }
             }
-            let same_file = self.same_file_in_scope(file_idx, call, caller_mod_scope);
-            if !same_file.is_empty() {
-                return (tag_matches(same_file, Confidence::Exact), false);
+            if family == LanguageFamily::CCpp && call.is_constructor_call {
+                let ctor = self.same_file_ccpp_constructor(file_idx, &call.callee_name);
+                if !ctor.is_empty() {
+                    return (tag_matches(ctor, Confidence::Exact), false);
+                }
+            }
+            // In C++, unqualified calls inside a class method check class members and base classes
+            // BEFORE enclosing/global free functions, then search each enclosing namespace across
+            // both the same file and included headers before moving outward to parent/global scope.
+            if family == LanguageFamily::CCpp && !call.is_constructor_call {
+                if let Some(container) = caller_container {
+                    let member_hits =
+                        self.resolve_ccpp_member_call(file_idx, &call.callee_name, container);
+                    if !member_hits.is_empty() {
+                        return (tag_matches(member_hits, Confidence::Exact), false);
+                    }
+                    let base_hits = self.resolve_in_bases(
+                        file_idx,
+                        LanguageFamily::CCpp,
+                        container,
+                        &call.callee_name,
+                    );
+                    if !base_hits.is_empty() {
+                        return (tag_matches(base_hits, Confidence::Exact), false);
+                    }
+                }
+                match self.resolve_ccpp_unqualified_in_scopes(
+                    file_idx,
+                    file,
+                    call,
+                    caller_mod_scope,
+                ) {
+                    ImportLookup::Matched(hits) => return (hits, false),
+                    ImportLookup::ExternalImport => return (Vec::new(), true),
+                    ImportLookup::NotImported => {}
+                }
+                let ctor = self.same_file_ccpp_constructor(file_idx, &call.callee_name);
+                if !ctor.is_empty() {
+                    return (tag_matches(ctor, Confidence::Exact), false);
+                }
+            } else {
+                let same_file = self.same_file_in_scope(file_idx, family, call, caller_mod_scope);
+                if !same_file.is_empty() {
+                    return (tag_matches(same_file, Confidence::Exact), false);
+                }
+            }
+            // In Go, all `.go` files in the same directory and `package` share one namespace.
+            if family == LanguageFamily::Go {
+                let pkg_hits = self.same_go_package_fn(file_idx, file, &call.callee_name);
+                if !pkg_hits.is_empty() {
+                    return (tag_matches(pkg_hits, Confidence::Exact), false);
+                }
             }
             if family == LanguageFamily::JsTs
                 && !call.is_constructor_call
@@ -744,8 +990,7 @@ impl<'a> ResolverCtx<'a> {
             ImportLookup::NotImported => {}
         }
 
-        // 4b. JS/TS built-in globals (`console.log`, `JSON.parse`, `Object.keys`, `[].map`,
-        // `"x".split`, `new Error()`, `setTimeout()`) stay External unless locally defined or imported.
+        // 4b. Built-in globals and standard library functions stay External unless locally defined or imported.
         if family == LanguageFamily::JsTs {
             if let Some(qual) = call.qualifier.as_deref() {
                 if is_jsts_builtin_global(qual) {
@@ -754,6 +999,28 @@ impl<'a> ResolverCtx<'a> {
             } else if !call.is_method_call && is_jsts_builtin_fn(&call.callee_name) {
                 return (Vec::new(), true);
             }
+        } else if family == LanguageFamily::Go {
+            if call.qualifier.is_none()
+                && !call.is_method_call
+                && is_go_builtin_fn(&call.callee_name)
+            {
+                return (Vec::new(), true);
+            }
+        } else if family == LanguageFamily::Lua {
+            if let Some(qual) = call.qualifier.as_deref() {
+                if is_lua_builtin_global(qual) {
+                    return (Vec::new(), true);
+                }
+            } else if !call.is_method_call && is_lua_builtin_fn(&call.callee_name) {
+                return (Vec::new(), true);
+            }
+        } else if family == LanguageFamily::CCpp
+            && call.qualifier.is_none()
+            && !call.is_method_call
+            && !call.is_constructor_call
+            && is_c_stdlib_fn(&call.callee_name)
+        {
+            return (Vec::new(), true);
         }
 
         // 5. Rust local child module / inline module / workspace crate qualified calls (no `use`).
@@ -780,6 +1047,18 @@ impl<'a> ResolverCtx<'a> {
                 LanguageFamily::JsTs,
                 call.callee_name.clone(),
                 "constructor".to_string(),
+            )) {
+                if !list.is_empty() && list.len() <= MAX_HEURISTIC_TARGETS {
+                    return (tag_matches(list.clone(), Confidence::Heuristic), false);
+                }
+            }
+            return (Vec::new(), false);
+        }
+        if family == LanguageFamily::CCpp && call.is_constructor_call {
+            if let Some(list) = self.by_container_and_name.get(&(
+                LanguageFamily::CCpp,
+                call.callee_name.clone(),
+                call.callee_name.clone(),
             )) {
                 if !list.is_empty() && list.len() <= MAX_HEURISTIC_TARGETS {
                     return (tag_matches(list.clone(), Confidence::Heuristic), false);
@@ -825,9 +1104,18 @@ impl<'a> ResolverCtx<'a> {
             }
 
             if !qual_matches.is_empty() {
-                let vec: Vec<usize> = qual_matches.into_iter().collect();
-                // Name-only unimported qualified lookup across the project is always Heuristic.
-                return (tag_matches(vec, Confidence::Heuristic), false);
+                let vec: Vec<usize> = qual_matches
+                    .into_iter()
+                    .filter(|&i| {
+                        family != LanguageFamily::CCpp
+                            || self.indexed[i].is_exported
+                            || self.indexed[i].file_path == file.path
+                    })
+                    .collect();
+                if !vec.is_empty() {
+                    // Name-only unimported qualified lookup across the project is always Heuristic.
+                    return (tag_matches(vec, Confidence::Heuristic), false);
+                }
             }
         }
 
@@ -845,9 +1133,13 @@ impl<'a> ResolverCtx<'a> {
                     .iter()
                     .copied()
                     .filter(|&i| {
-                        self.indexed[i].kind != SymbolKind::Method
-                            && self.indexed[i].lexical_parent_range.is_none()
-                            && !self.indexed[i].is_export_only
+                        let info = &self.indexed[i];
+                        info.kind != SymbolKind::Method
+                            && info.lexical_parent_range.is_none()
+                            && !info.is_export_only
+                            && (family != LanguageFamily::CCpp
+                                || info.is_exported
+                                || info.file_path == file.path)
                     })
                     .collect();
                 if !filtered.is_empty() && filtered.len() <= MAX_HEURISTIC_TARGETS {
@@ -1021,7 +1313,49 @@ impl<'a> ResolverCtx<'a> {
                 }
             }
 
-            if matches!(family, LanguageFamily::Python | LanguageFamily::JsTs) {
+            if family == LanguageFamily::Go {
+                let file = &self.files[file_idx];
+                let pkg_key = (
+                    parent_dir(&file.path).to_string(),
+                    file.package_name.clone().unwrap_or_default(),
+                );
+                if let Some(pkg_files) = self.go_packages.get(&pkg_key) {
+                    let mut same_pkg: Vec<usize> = Vec::new();
+                    for &other_fidx in pkg_files {
+                        if other_fidx == file_idx {
+                            continue;
+                        }
+                        for &i in &self.file_nodes[other_fidx] {
+                            let info = &self.indexed[i];
+                            if info.name == call.callee_name
+                                && info.kind == SymbolKind::Method
+                                && info.container.as_deref() == Some(container)
+                            {
+                                same_pkg.push(i);
+                            }
+                        }
+                    }
+                    if !same_pkg.is_empty() {
+                        return tag_matches(same_pkg, Confidence::Exact);
+                    }
+                }
+            }
+
+            if family == LanguageFamily::CCpp {
+                let ccpp_hits =
+                    self.resolve_ccpp_member_call(file_idx, &call.callee_name, container);
+                if !ccpp_hits.is_empty() {
+                    return tag_matches(ccpp_hits, Confidence::Exact);
+                }
+            }
+
+            if matches!(
+                family,
+                LanguageFamily::Python
+                    | LanguageFamily::JsTs
+                    | LanguageFamily::Go
+                    | LanguageFamily::CCpp
+            ) {
                 let base_matches =
                     self.resolve_in_bases(file_idx, family, container, &call.callee_name);
                 if !base_matches.is_empty() {
@@ -1131,24 +1465,159 @@ impl<'a> ResolverCtx<'a> {
         queue: &mut Vec<(usize, String)>,
     ) {
         let file = &self.files[file_idx];
-        let Some(base_exprs) = file.class_bases.get(class_name) else {
-            return;
-        };
+        // For C++ out-of-line methods (`widget.cpp`) and Go split-file structs (`handlers.go`),
+        // the class/struct definition (and its bases) may live in a paired header or sibling file.
+        let mut base_sources: Vec<(usize, &Vec<String>)> = Vec::new();
+        if let Some(bases) = file.class_bases.get(class_name) {
+            base_sources.push((file_idx, bases));
+        } else if family == LanguageFamily::CCpp {
+            for other_fidx in self.ccpp_included_files(file_idx) {
+                if let Some(bases) = self.files[other_fidx].class_bases.get(class_name) {
+                    base_sources.push((other_fidx, bases));
+                }
+            }
+        } else if family == LanguageFamily::Go {
+            let pkg_key = (
+                parent_dir(&file.path).to_string(),
+                file.package_name.clone().unwrap_or_default(),
+            );
+            if let Some(pkg_files) = self.go_packages.get(&pkg_key) {
+                for &other_fidx in pkg_files {
+                    if let Some(bases) = self.files[other_fidx].class_bases.get(class_name) {
+                        base_sources.push((other_fidx, bases));
+                    }
+                }
+            }
+        }
 
-        for expr in base_exprs {
-            if family == LanguageFamily::JsTs {
+        for (src_fidx, base_exprs) in base_sources {
+            let src_file = &self.files[src_fidx];
+            for expr in base_exprs {
+                if family == LanguageFamily::Go {
+                    if let Some((pkg_alias, base_cls)) = expr.rsplit_once('.') {
+                        for imp in &src_file.imports {
+                            if imp.kind != ImportKind::Module {
+                                continue;
+                            }
+                            if let Some(target_files) = self.go_import_matches_alias(imp, pkg_alias)
+                            {
+                                for target_fidx in target_files {
+                                    if self.file_has_class(target_fidx, base_cls) {
+                                        queue.push((target_fidx, base_cls.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let pkg_key = (
+                            parent_dir(&src_file.path).to_string(),
+                            src_file.package_name.clone().unwrap_or_default(),
+                        );
+                        if let Some(pkg_files) = self.go_packages.get(&pkg_key) {
+                            for &other_fidx in pkg_files {
+                                if self.file_has_class(other_fidx, expr) {
+                                    queue.push((other_fidx, expr.clone()));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if family == LanguageFamily::CCpp {
+                    if self.file_has_class(src_fidx, expr) {
+                        queue.push((src_fidx, expr.clone()));
+                    }
+                    for other_fidx in self.ccpp_included_files(src_fidx) {
+                        if other_fidx != src_fidx && self.file_has_class(other_fidx, expr) {
+                            queue.push((other_fidx, expr.clone()));
+                        }
+                    }
+                    continue;
+                }
+
+                if family == LanguageFamily::JsTs {
+                    if let Some((mod_prefix, base_cls)) = expr.rsplit_once('.') {
+                        let root_mod = mod_prefix.split('.').next().unwrap_or(mod_prefix);
+                        for imp in &src_file.imports {
+                            if imp.is_reexport || imp.local_name != root_mod {
+                                continue;
+                            }
+                            let mut visited = HashSet::new();
+                            for target_fidx in
+                                self.files_matching_jsts_import(src_fidx, src_file, imp)
+                            {
+                                for found in self.resolve_jsts_class_in_file(
+                                    target_fidx,
+                                    base_cls,
+                                    false,
+                                    0,
+                                    &mut visited,
+                                ) {
+                                    queue.push(found);
+                                }
+                            }
+                        }
+                    } else {
+                        if self.file_has_class(src_fidx, expr) {
+                            queue.push((src_fidx, expr.clone()));
+                            continue;
+                        }
+                        let mut found_import = false;
+                        for imp in &src_file.imports {
+                            if !imp.is_reexport && imp.local_name == *expr {
+                                found_import = true;
+                                let target_names: Vec<&str> = if imp.kind == ImportKind::Module {
+                                    vec!["default", expr.as_str()]
+                                } else {
+                                    vec![imp.imported_name.as_deref().unwrap_or(expr.as_str())]
+                                };
+                                let mut visited = HashSet::new();
+                                for target_fidx in
+                                    self.files_matching_jsts_import(src_fidx, src_file, imp)
+                                {
+                                    for target_cls in &target_names {
+                                        let hits = self.resolve_jsts_class_in_file(
+                                            target_fidx,
+                                            target_cls,
+                                            false,
+                                            0,
+                                            &mut visited,
+                                        );
+                                        if !hits.is_empty() {
+                                            queue.extend(hits);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !found_import {
+                            if let Some(fidxs) = self.by_class_name.get(&(family, expr.clone())) {
+                                for &fidx in fidxs {
+                                    if !(fidx == src_fidx && expr == class_name) {
+                                        queue.push((fidx, expr.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 if let Some((mod_prefix, base_cls)) = expr.rsplit_once('.') {
                     let root_mod = mod_prefix.split('.').next().unwrap_or(mod_prefix);
-                    for imp in &file.imports {
-                        if imp.is_reexport || imp.local_name != root_mod {
+                    for imp in &src_file.imports {
+                        if imp.local_name != root_mod {
                             continue;
                         }
                         let mut visited = HashSet::new();
-                        for target_fidx in self.files_matching_jsts_import(file_idx, file, imp) {
-                            for found in self.resolve_jsts_class_in_file(
+                        for target_fidx in self.files_matching_import_module(
+                            src_fidx, src_file, imp, mod_prefix, family,
+                        ) {
+                            for found in self.resolve_python_class_in_file(
                                 target_fidx,
                                 base_cls,
-                                false,
                                 0,
                                 &mut visited,
                             ) {
@@ -1157,100 +1626,37 @@ impl<'a> ResolverCtx<'a> {
                         }
                     }
                 } else {
-                    if self.file_has_class(file_idx, expr) {
-                        queue.push((file_idx, expr.clone()));
+                    if self.file_has_class(src_fidx, expr) {
+                        queue.push((src_fidx, expr.clone()));
                         continue;
                     }
                     let mut found_import = false;
-                    for imp in &file.imports {
-                        if !imp.is_reexport && imp.local_name == *expr {
+                    for imp in &src_file.imports {
+                        if imp.local_name == *expr {
                             found_import = true;
-                            let target_names: Vec<&str> = if imp.kind == ImportKind::Module {
-                                vec!["default", expr.as_str()]
-                            } else {
-                                vec![imp.imported_name.as_deref().unwrap_or(expr.as_str())]
-                            };
+                            let target_cls = imp.imported_name.as_deref().unwrap_or(expr);
                             let mut visited = HashSet::new();
-                            for target_fidx in self.files_matching_jsts_import(file_idx, file, imp)
+                            for target_fidx in
+                                self.files_matching_import(src_fidx, src_file, imp, family)
                             {
-                                for target_cls in &target_names {
-                                    let hits = self.resolve_jsts_class_in_file(
-                                        target_fidx,
-                                        target_cls,
-                                        false,
-                                        0,
-                                        &mut visited,
-                                    );
-                                    if !hits.is_empty() {
-                                        queue.extend(hits);
-                                        break;
-                                    }
+                                for found in self.resolve_python_class_in_file(
+                                    target_fidx,
+                                    target_cls,
+                                    0,
+                                    &mut visited,
+                                ) {
+                                    queue.push(found);
                                 }
                             }
                         }
                     }
                     if !found_import {
+                        // O(1) lookup via `by_class_name`: avoids scanning all files for `Exception`, `ABC`, etc.
                         if let Some(fidxs) = self.by_class_name.get(&(family, expr.clone())) {
                             for &fidx in fidxs {
-                                if !(fidx == file_idx && expr == class_name) {
+                                if !(fidx == src_fidx && expr == class_name) {
                                     queue.push((fidx, expr.clone()));
                                 }
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if let Some((mod_prefix, base_cls)) = expr.rsplit_once('.') {
-                let root_mod = mod_prefix.split('.').next().unwrap_or(mod_prefix);
-                for imp in &file.imports {
-                    if imp.local_name != root_mod {
-                        continue;
-                    }
-                    let mut visited = HashSet::new();
-                    for target_fidx in
-                        self.files_matching_import_module(file_idx, file, imp, mod_prefix, family)
-                    {
-                        for found in self.resolve_python_class_in_file(
-                            target_fidx,
-                            base_cls,
-                            0,
-                            &mut visited,
-                        ) {
-                            queue.push(found);
-                        }
-                    }
-                }
-            } else {
-                if self.file_has_class(file_idx, expr) {
-                    queue.push((file_idx, expr.clone()));
-                    continue;
-                }
-                let mut found_import = false;
-                for imp in &file.imports {
-                    if imp.local_name == *expr {
-                        found_import = true;
-                        let target_cls = imp.imported_name.as_deref().unwrap_or(expr);
-                        let mut visited = HashSet::new();
-                        for target_fidx in self.files_matching_import(file_idx, file, imp, family) {
-                            for found in self.resolve_python_class_in_file(
-                                target_fidx,
-                                target_cls,
-                                0,
-                                &mut visited,
-                            ) {
-                                queue.push(found);
-                            }
-                        }
-                    }
-                }
-                if !found_import {
-                    // O(1) lookup via `by_class_name`: avoids scanning all files for `Exception`, `ABC`, etc.
-                    if let Some(fidxs) = self.by_class_name.get(&(family, expr.clone())) {
-                        for &fidx in fidxs {
-                            if !(fidx == file_idx && expr == class_name) {
-                                queue.push((fidx, expr.clone()));
                             }
                         }
                     }
@@ -3085,8 +3491,27 @@ impl<'a> ResolverCtx<'a> {
     fn same_file_in_scope(
         &self,
         file_idx: usize,
+        family: LanguageFamily,
         call: &RawCall,
         caller_mod_scope: &str,
+    ) -> Vec<usize> {
+        if family == LanguageFamily::CCpp && !caller_mod_scope.is_empty() {
+            for scope in ccpp_enclosing_scopes(caller_mod_scope) {
+                let hits = self.same_file_in_exact_scope(file_idx, call, &scope);
+                if !hits.is_empty() {
+                    return hits;
+                }
+            }
+            return Vec::new();
+        }
+        self.same_file_in_exact_scope(file_idx, call, caller_mod_scope)
+    }
+
+    fn same_file_in_exact_scope(
+        &self,
+        file_idx: usize,
+        call: &RawCall,
+        target_mod_scope: &str,
     ) -> Vec<usize> {
         let mut self_expr_matches: Vec<(usize, usize)> = Vec::new();
         let mut nested_matches: Vec<(usize, usize)> = Vec::new();
@@ -3094,7 +3519,7 @@ impl<'a> ResolverCtx<'a> {
 
         for &i in &self.file_nodes[file_idx] {
             let info = &self.indexed[i];
-            if info.module_scope != caller_mod_scope {
+            if info.module_scope != target_mod_scope {
                 continue;
             }
             if info.inner_self_name.as_deref() == Some(call.callee_name.as_str())
@@ -3202,6 +3627,28 @@ impl<'a> ResolverCtx<'a> {
             .collect();
         if !direct.is_empty() {
             return direct;
+        }
+        if family == LanguageFamily::Lua {
+            let alias_key = format!("{qual}.{callee_name}");
+            let mut aliased = Vec::new();
+            for imp in &self.files[file_idx].imports {
+                if imp.is_reexport && imp.source_hint.is_empty() && imp.local_name == alias_key {
+                    if let Some(ref target_ident) = imp.imported_name {
+                        for &i in &self.file_nodes[file_idx] {
+                            let info = &self.indexed[i];
+                            if info.name == *target_ident
+                                && info.kind != SymbolKind::Method
+                                && info.lexical_parent_range.is_none()
+                            {
+                                aliased.push(i);
+                            }
+                        }
+                    }
+                }
+            }
+            if !aliased.is_empty() {
+                return aliased;
+            }
         }
         if matches!(family, LanguageFamily::Python | LanguageFamily::JsTs)
             && self.file_has_class(file_idx, qual)
@@ -3713,6 +4160,15 @@ impl<'a> ResolverCtx<'a> {
         }
         if family == LanguageFamily::JsTs {
             return self.resolve_jsts_imports(file_idx, file, call);
+        }
+        if family == LanguageFamily::Go {
+            return self.resolve_go_imports(file_idx, file, call);
+        }
+        if family == LanguageFamily::Lua {
+            return self.resolve_lua_imports(file_idx, file, call);
+        }
+        if family == LanguageFamily::CCpp {
+            return self.resolve_ccpp_imports(file_idx, file, call, caller_mod_scope);
         }
 
         let mut matched_external_import = false;
@@ -4866,6 +5322,1122 @@ impl<'a> ResolverCtx<'a> {
         Vec::new()
     }
 
+    // ---- Go resolution ----
+
+    fn same_go_package_fn(
+        &self,
+        file_idx: usize,
+        file: &ExtractedFile,
+        callee_name: &str,
+    ) -> Vec<usize> {
+        let pkg_key = (
+            parent_dir(&file.path).to_string(),
+            file.package_name.clone().unwrap_or_default(),
+        );
+        let Some(pkg_files) = self.go_packages.get(&pkg_key) else {
+            return Vec::new();
+        };
+        let mut hits = Vec::new();
+        for &other_fidx in pkg_files {
+            if other_fidx == file_idx {
+                continue;
+            }
+            for &i in &self.file_nodes[other_fidx] {
+                let info = &self.indexed[i];
+                if info.name == callee_name
+                    && info.kind != SymbolKind::Method
+                    && info.lexical_parent_range.is_none()
+                {
+                    hits.push(i);
+                }
+            }
+        }
+        hits
+    }
+
+    fn go_files_for_import(&self, import_path: &str) -> Vec<usize> {
+        if !self.go_modules.is_empty() {
+            for (mod_path, mod_dir) in self.go_modules {
+                if import_path == mod_path {
+                    return self.go_dir_files.get(mod_dir).cloned().unwrap_or_default();
+                }
+                if let Some(sub) = import_path.strip_prefix(&format!("{mod_path}/")) {
+                    let target_dir = join_slash(mod_dir, sub);
+                    return self
+                        .go_dir_files
+                        .get(&target_dir)
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            return Vec::new();
+        }
+
+        if is_go_stdlib_import(import_path) {
+            return Vec::new();
+        }
+        if let Some(files) = self.go_dir_files.get(import_path) {
+            return files.clone();
+        }
+        // Without `go.mod`, match a multi-segment import path suffix against project package dirs.
+        if import_path.contains('/') {
+            let mut best: Option<(usize, &Vec<usize>)> = None;
+            for (dir, files) in self.go_dir_files {
+                if dir.is_empty() {
+                    continue;
+                }
+                if import_path == dir || import_path.ends_with(&format!("/{dir}")) {
+                    let score = dir.len();
+                    if best.is_none_or(|(best_len, _)| score > best_len) {
+                        best = Some((score, files));
+                    }
+                }
+            }
+            if let Some((_, files)) = best {
+                return files.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Returns `Some(target_files)` if `imp` binds the given package qualifier `alias`.
+    /// For unaliased imports (`import "example.com/p/internal/go-auth"` where files declare
+    /// `package auth`), matches against the imported package's declared `package_name`.
+    fn go_import_matches_alias(&self, imp: &RawImport, alias: &str) -> Option<Vec<usize>> {
+        if imp.is_aliased {
+            if imp.local_name == alias {
+                return Some(self.go_files_for_import(&imp.source_hint));
+            }
+            return None;
+        }
+        let target_files = self.go_files_for_import(&imp.source_hint);
+        if target_files.is_empty() {
+            return (imp.local_name == alias).then_some(Vec::new());
+        }
+        let any_pkg_declared = target_files
+            .iter()
+            .any(|&fidx| self.files[fidx].package_name.is_some());
+        if any_pkg_declared {
+            let matching: Vec<usize> = target_files
+                .into_iter()
+                .filter(|&fidx| self.files[fidx].package_name.as_deref() == Some(alias))
+                .collect();
+            if !matching.is_empty() {
+                return Some(matching);
+            }
+            None
+        } else if imp.local_name == alias {
+            Some(target_files)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_go_imports(
+        &self,
+        _file_idx: usize,
+        file: &ExtractedFile,
+        call: &RawCall,
+    ) -> ImportLookup {
+        let mut matched_external_import = false;
+        let mut matched_project_import = false;
+        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
+
+        for imp in &file.imports {
+            if call.qualifier.is_none() && !call.is_method_call {
+                if imp.kind != ImportKind::Glob {
+                    continue;
+                }
+                let target_files = self.go_files_for_import(&imp.source_hint);
+                if target_files.is_empty() {
+                    continue;
+                }
+                for target_fidx in target_files {
+                    for &i in &self.file_nodes[target_fidx] {
+                        let info = &self.indexed[i];
+                        if info.name == call.callee_name
+                            && info.is_exported
+                            && info.kind != SymbolKind::Method
+                            && info.lexical_parent_range.is_none()
+                        {
+                            matched_project_import = true;
+                            exact_matches.insert(i);
+                        }
+                    }
+                }
+            } else if let Some(qual) = call.qualifier.as_deref() {
+                if imp.kind != ImportKind::Module {
+                    continue;
+                }
+                let Some(root_qual) = qual.split('.').next() else {
+                    continue;
+                };
+                let Some(target_files) = self.go_import_matches_alias(imp, root_qual) else {
+                    continue;
+                };
+                if target_files.is_empty() {
+                    matched_external_import = true;
+                    continue;
+                }
+                matched_project_import = true;
+                if qual == root_qual {
+                    for target_fidx in target_files {
+                        for &i in &self.file_nodes[target_fidx] {
+                            let info = &self.indexed[i];
+                            if info.name == call.callee_name
+                                && info.is_exported
+                                && info.kind != SymbolKind::Method
+                                && info.lexical_parent_range.is_none()
+                            {
+                                exact_matches.insert(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !exact_matches.is_empty() {
+            ImportLookup::Matched(tag_matches(
+                exact_matches.into_iter().collect(),
+                Confidence::Exact,
+            ))
+        } else if matched_external_import && !matched_project_import {
+            ImportLookup::ExternalImport
+        } else {
+            ImportLookup::NotImported
+        }
+    }
+
+    // ---- Lua resolution ----
+
+    fn files_matching_lua_import(
+        &self,
+        importing_fidx: usize,
+        file: &ExtractedFile,
+        spec: &str,
+    ) -> Vec<usize> {
+        let mut mod_path = spec.trim().replace('.', "/");
+        if let Some(stripped) = mod_path.strip_suffix("/init") {
+            mod_path = stripped.to_string();
+        }
+        if mod_path.is_empty() {
+            return Vec::new();
+        }
+
+        let mut dir_parts: Vec<&str> = file.path.split('/').filter(|s| !s.is_empty()).collect();
+        dir_parts.pop();
+
+        let mut candidates = Vec::new();
+        // Pass 1: `<ancestor>/lua/<mod_path>` nearest-first (Neovim plugin layout).
+        let mut parts = dir_parts.clone();
+        loop {
+            let dir_str = parts.join("/");
+            let via_lua = join_slash(&join_slash(&dir_str, "lua"), &mod_path);
+            if !candidates.contains(&via_lua) {
+                candidates.push(via_lua);
+            }
+            if parts.is_empty() {
+                break;
+            }
+            parts.pop();
+        }
+        // Pass 2: `<ancestor>/<mod_path>` nearest-first (standard Lua project layout).
+        let mut parts = dir_parts;
+        loop {
+            let dir_str = parts.join("/");
+            let direct = join_slash(&dir_str, &mod_path);
+            if !candidates.contains(&direct) {
+                candidates.push(direct);
+            }
+            if parts.is_empty() {
+                break;
+            }
+            parts.pop();
+        }
+
+        for cand in candidates {
+            if let Some(files) = self.by_module_path.get(&(LanguageFamily::Lua, cand)) {
+                let filtered: Vec<usize> = files
+                    .iter()
+                    .copied()
+                    .filter(|&f| f != importing_fidx)
+                    .collect();
+                if !filtered.is_empty() {
+                    return filtered;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn resolve_lua_module_member(
+        &self,
+        target_fidx: usize,
+        member_name: &str,
+        sub_path: Option<&str>,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> Vec<usize> {
+        let key_name = match sub_path {
+            Some(sub) => format!("{sub}.{member_name}"),
+            None => member_name.to_string(),
+        };
+        if !visited.insert((target_fidx, "lua".to_string(), key_name))
+            || depth >= MAX_REEXPORT_DEPTH
+        {
+            return Vec::new();
+        }
+
+        let target_file = &self.files[target_fidx];
+        let mut returned_tables: Vec<String> = Vec::new();
+        let mut forward_files: Vec<usize> = Vec::new();
+        for imp in &target_file.imports {
+            if imp.is_reexport && imp.local_name == "default" {
+                if imp.source_hint.is_empty() {
+                    if let Some(ref tbl) = imp.imported_name {
+                        returned_tables.push(tbl.clone());
+                    }
+                } else {
+                    forward_files.extend(self.files_matching_lua_import(
+                        target_fidx,
+                        target_file,
+                        &imp.source_hint,
+                    ));
+                }
+            }
+        }
+        if target_file
+            .defined_types
+            .get("")
+            .is_some_and(|s| s.contains("default"))
+        {
+            returned_tables.push("default".to_string());
+        }
+
+        let mut hits = Vec::new();
+        for tbl in &returned_tables {
+            let expected_container = match sub_path {
+                Some(sub) => format!("{tbl}.{sub}"),
+                None => tbl.clone(),
+            };
+            for &i in &self.file_nodes[target_fidx] {
+                let info = &self.indexed[i];
+                if info.name == member_name
+                    && info.kind == SymbolKind::Method
+                    && info.container.as_deref() == Some(expected_container.as_str())
+                {
+                    hits.push(i);
+                }
+            }
+            // Also check functions exported by reference (`return { a = a }`, `M.lf = lf`,
+            // `M.fn = require("x").go`, `M.alias = M.f`, `M.f = impl.f`, `M.n = { r = require("x") }`).
+            if hits.is_empty() {
+                let alias_key = format!("{expected_container}.{member_name}");
+                for imp in &target_file.imports {
+                    if !imp.is_reexport {
+                        continue;
+                    }
+                    if imp.local_name == alias_key && imp.kind == ImportKind::Symbol {
+                        if let Some(ref target_ident) = imp.imported_name {
+                            if !imp.source_hint.is_empty() {
+                                // `M.fn = require("x").go`
+                                for req_fidx in self.files_matching_lua_import(
+                                    target_fidx,
+                                    target_file,
+                                    &imp.source_hint,
+                                ) {
+                                    hits.extend(self.resolve_lua_module_member(
+                                        req_fidx,
+                                        target_ident,
+                                        None,
+                                        depth + 1,
+                                        visited,
+                                    ));
+                                }
+                                continue;
+                            }
+                            if let Some((rhs_prefix, rhs_leaf)) = target_ident.rsplit_once('.') {
+                                // 1. Same-file table method alias (`M.alias = M.f`).
+                                for &i in &self.file_nodes[target_fidx] {
+                                    let info = &self.indexed[i];
+                                    if info.name == rhs_leaf
+                                        && info.kind == SymbolKind::Method
+                                        && info.container.as_deref() == Some(rhs_prefix)
+                                    {
+                                        hits.push(i);
+                                    }
+                                }
+                                // 2. Imported module member (`local impl = require("impl"); M.f = impl.f`).
+                                if hits.is_empty() {
+                                    let (rhs_root, rhs_sub) = match rhs_prefix.split_once('.') {
+                                        Some((r, s)) => (r, Some(s)),
+                                        None => (rhs_prefix, None),
+                                    };
+                                    for local_imp in &target_file.imports {
+                                        if local_imp.is_reexport
+                                            || local_imp.kind != ImportKind::Module
+                                            || local_imp.local_name != rhs_root
+                                        {
+                                            continue;
+                                        }
+                                        for req_fidx in self.files_matching_lua_import(
+                                            target_fidx,
+                                            target_file,
+                                            &local_imp.source_hint,
+                                        ) {
+                                            hits.extend(self.resolve_lua_module_member(
+                                                req_fidx,
+                                                rhs_leaf,
+                                                rhs_sub,
+                                                depth + 1,
+                                                visited,
+                                            ));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            // 1. Local or global function in `target_fidx`.
+                            for &i in &self.file_nodes[target_fidx] {
+                                let info = &self.indexed[i];
+                                if info.name == *target_ident
+                                    && info.kind != SymbolKind::Method
+                                    && info.lexical_parent_range.is_none()
+                                {
+                                    hits.push(i);
+                                }
+                            }
+                            // 2. Imported function re-exported by reference (`local fn = require("o").fn; M.fn = fn`).
+                            if hits.is_empty() {
+                                for local_imp in &target_file.imports {
+                                    if local_imp.is_reexport
+                                        || local_imp.local_name != *target_ident
+                                    {
+                                        continue;
+                                    }
+                                    let req_member = if local_imp.kind == ImportKind::Module {
+                                        "default"
+                                    } else {
+                                        local_imp
+                                            .imported_name
+                                            .as_deref()
+                                            .unwrap_or(target_ident.as_str())
+                                    };
+                                    for req_fidx in self.files_matching_lua_import(
+                                        target_fidx,
+                                        target_file,
+                                        &local_imp.source_hint,
+                                    ) {
+                                        hits.extend(self.resolve_lua_module_member(
+                                            req_fidx,
+                                            req_member,
+                                            None,
+                                            depth + 1,
+                                            visited,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(sub) = sub_path {
+                        // `M.sub = require("sub")` or `M.n = { r = require("x") }` followed by `m.n.r.fn()`.
+                        let sub_segs: Vec<&str> = sub.split('.').collect();
+                        for split_idx in 1..=sub_segs.len() {
+                            let sub_head = sub_segs[..split_idx].join(".");
+                            let sub_tail = if split_idx < sub_segs.len() {
+                                Some(sub_segs[split_idx..].join("."))
+                            } else {
+                                None
+                            };
+                            let sub_key = format!("{tbl}.{sub_head}");
+                            if imp.local_name == sub_key && imp.kind == ImportKind::Module {
+                                for req_fidx in self.files_matching_lua_import(
+                                    target_fidx,
+                                    target_file,
+                                    &imp.source_hint,
+                                ) {
+                                    hits.extend(self.resolve_lua_module_member(
+                                        req_fidx,
+                                        member_name,
+                                        sub_tail.as_deref(),
+                                        depth + 1,
+                                        visited,
+                                    ));
+                                }
+                            } else if imp.local_name == sub_key
+                                && imp.kind == ImportKind::Symbol
+                                && imp.source_hint.is_empty()
+                            {
+                                if let Some(ref target_ident) = imp.imported_name {
+                                    for local_imp in &target_file.imports {
+                                        if !local_imp.is_reexport
+                                            && local_imp.kind == ImportKind::Module
+                                            && local_imp.local_name == *target_ident
+                                        {
+                                            for req_fidx in self.files_matching_lua_import(
+                                                target_fidx,
+                                                target_file,
+                                                &local_imp.source_hint,
+                                            ) {
+                                                hits.extend(self.resolve_lua_module_member(
+                                                    req_fidx,
+                                                    member_name,
+                                                    sub_tail.as_deref(),
+                                                    depth + 1,
+                                                    visited,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !hits.is_empty() {
+            return hits;
+        }
+
+        // If the module returns a function directly (`local fn = require("a"); fn()`).
+        if sub_path.is_none() && member_name == "default" {
+            for tbl in &returned_tables {
+                for &i in &self.file_nodes[target_fidx] {
+                    let info = &self.indexed[i];
+                    if info.name == *tbl
+                        && info.kind != SymbolKind::Method
+                        && info.lexical_parent_range.is_none()
+                    {
+                        hits.push(i);
+                    }
+                }
+            }
+            if !hits.is_empty() {
+                return hits;
+            }
+        }
+
+        // Follow `return require("other")` forwarding.
+        for fwd_fidx in forward_files {
+            hits.extend(self.resolve_lua_module_member(
+                fwd_fidx,
+                member_name,
+                sub_path,
+                depth + 1,
+                visited,
+            ));
+        }
+        if !hits.is_empty() {
+            return hits;
+        }
+
+        // Fallback: exported top-level global functions in the required file.
+        if sub_path.is_none() {
+            for &i in &self.file_nodes[target_fidx] {
+                let info = &self.indexed[i];
+                if info.name == member_name
+                    && info.is_exported
+                    && info.kind != SymbolKind::Method
+                    && info.lexical_parent_range.is_none()
+                {
+                    hits.push(i);
+                }
+            }
+        }
+        hits
+    }
+
+    fn resolve_lua_imports(
+        &self,
+        file_idx: usize,
+        file: &ExtractedFile,
+        call: &RawCall,
+    ) -> ImportLookup {
+        let mut matched_external_import = false;
+        let mut matched_project_import = false;
+        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
+
+        for imp in &file.imports {
+            if imp.is_reexport {
+                continue;
+            }
+            if call.qualifier.is_none() && !call.is_method_call {
+                if imp.local_name != call.callee_name {
+                    continue;
+                }
+                let target_files = self.files_matching_lua_import(file_idx, file, &imp.source_hint);
+                if target_files.is_empty() {
+                    matched_external_import = true;
+                    continue;
+                }
+                matched_project_import = true;
+                let member = if imp.kind == ImportKind::Module {
+                    "default"
+                } else {
+                    imp.imported_name.as_deref().unwrap_or(&call.callee_name)
+                };
+                let mut visited = HashSet::new();
+                for target_fidx in target_files {
+                    exact_matches.extend(self.resolve_lua_module_member(
+                        target_fidx,
+                        member,
+                        None,
+                        0,
+                        &mut visited,
+                    ));
+                }
+            } else if let Some(qual) = call.qualifier.as_deref() {
+                let root_qual = qual.split('.').next();
+                if root_qual != Some(imp.local_name.as_str()) {
+                    continue;
+                }
+                let target_files = self.files_matching_lua_import(file_idx, file, &imp.source_hint);
+                if target_files.is_empty() {
+                    matched_external_import = true;
+                    continue;
+                }
+                matched_project_import = true;
+                let rest: Vec<&str> = qual.split('.').skip(1).collect();
+                let sub_path = if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.join("."))
+                };
+                let mut visited = HashSet::new();
+                for target_fidx in target_files {
+                    exact_matches.extend(self.resolve_lua_module_member(
+                        target_fidx,
+                        &call.callee_name,
+                        sub_path.as_deref(),
+                        0,
+                        &mut visited,
+                    ));
+                }
+            }
+        }
+
+        if !exact_matches.is_empty() {
+            ImportLookup::Matched(tag_matches(
+                exact_matches.into_iter().collect(),
+                Confidence::Exact,
+            ))
+        } else if matched_external_import && !matched_project_import {
+            ImportLookup::ExternalImport
+        } else {
+            ImportLookup::NotImported
+        }
+    }
+
+    // ---- C / C++ resolution ----
+
+    fn same_file_ccpp_constructor(&self, file_idx: usize, class_name: &str) -> Vec<usize> {
+        self.file_nodes[file_idx]
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let info = &self.indexed[i];
+                info.name == class_name
+                    && info.kind == SymbolKind::Method
+                    && info.container.as_deref() == Some(class_name)
+            })
+            .collect()
+    }
+
+    fn resolve_ccpp_member_call(
+        &self,
+        file_idx: usize,
+        callee_name: &str,
+        container: &str,
+    ) -> Vec<usize> {
+        let mut hits = Vec::new();
+        for &i in &self.file_nodes[file_idx] {
+            let info = &self.indexed[i];
+            if info.name == callee_name
+                && info.kind == SymbolKind::Method
+                && info.container.as_deref() == Some(container)
+            {
+                hits.push(i);
+            }
+        }
+        if !hits.is_empty() {
+            return hits;
+        }
+        for other_fidx in self.ccpp_included_files(file_idx) {
+            if other_fidx == file_idx {
+                continue;
+            }
+            for &i in &self.file_nodes[other_fidx] {
+                let info = &self.indexed[i];
+                if info.name == callee_name
+                    && info.kind == SymbolKind::Method
+                    && info.container.as_deref() == Some(container)
+                {
+                    hits.push(i);
+                }
+            }
+        }
+        hits
+    }
+
+    /// Returns all project C/C++ header and paired implementation files reachable from `file_idx`
+    /// via `#include "..."` (up to depth 4) plus same-stem header/source pairs (`foo.cpp` <-> `foo.hpp`).
+    fn ccpp_included_files(&self, start_fidx: usize) -> Vec<usize> {
+        if let Some(cached) = self.ccpp_includes_cache.borrow().get(&start_fidx) {
+            return cached.clone();
+        }
+        let mut reachable: Vec<usize> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut queue: Vec<(usize, usize)> = vec![(start_fidx, 0)];
+        seen.insert(start_fidx);
+
+        // Always include paired header/source with the exact same stem (`foo.c` <-> `foo.h`),
+        // or split `include/foo.h` <-> `src/foo.c` when `start_fidx` itself is a header/source.
+        let start_stem = strip_extension(&self.files[start_fidx].path).to_string();
+        let mut added_start_pair = false;
+        if let Some(paired) = self.ccpp_by_stem.get(&start_stem) {
+            for &pf in paired {
+                if pf != start_fidx {
+                    added_start_pair = true;
+                    if seen.insert(pf) {
+                        reachable.push(pf);
+                        queue.push((pf, 1));
+                    }
+                }
+            }
+        }
+        if !added_start_pair {
+            if let Some(base_stem) = Path::new(&self.files[start_fidx].path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+            {
+                if let Some(cands) = self.ccpp_by_basename_stem.get(base_stem) {
+                    if cands.len() <= 4 {
+                        for &pf in cands {
+                            if seen.insert(pf) {
+                                reachable.push(pf);
+                                queue.push((pf, 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut head = 0usize;
+        while head < queue.len() {
+            let (curr_fidx, depth) = queue[head];
+            head += 1;
+            if depth >= MAX_REEXPORT_DEPTH {
+                continue;
+            }
+            let curr_file = &self.files[curr_fidx];
+            for imp in &curr_file.imports {
+                if imp.kind != ImportKind::Glob || imp.relative_dots == 0 {
+                    continue;
+                }
+                for header_fidx in self.resolve_ccpp_header(&curr_file.path, &imp.source_hint) {
+                    if seen.insert(header_fidx) {
+                        reachable.push(header_fidx);
+                        queue.push((header_fidx, depth + 1));
+                    }
+                    // Include matching implementation files (`.c`/`.cc`/`.cpp`) for this header.
+                    let header_stem = strip_extension(&self.files[header_fidx].path).to_string();
+                    let mut added_impl = false;
+                    if let Some(same_dir_impls) = self.ccpp_by_stem.get(&header_stem) {
+                        for &impl_fidx in same_dir_impls {
+                            if impl_fidx != header_fidx {
+                                added_impl = true;
+                                if seen.insert(impl_fidx) {
+                                    reachable.push(impl_fidx);
+                                }
+                            }
+                        }
+                    }
+                    // Handle split `include/util.h` + `src/util.c` layouts by basename stem.
+                    if !added_impl {
+                        if let Some(base_stem) = Path::new(&self.files[header_fidx].path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                        {
+                            if let Some(cands) = self.ccpp_by_basename_stem.get(base_stem) {
+                                if cands.len() <= 4 {
+                                    for &impl_fidx in cands {
+                                        if seen.insert(impl_fidx) {
+                                            reachable.push(impl_fidx);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.ccpp_includes_cache
+            .borrow_mut()
+            .insert(start_fidx, reachable.clone());
+        reachable
+    }
+
+    fn resolve_ccpp_header(&self, including_file: &str, header: &str) -> Vec<usize> {
+        let clean_hdr = header.replace('\\', "/");
+        let mut segs: Vec<&str> = including_file
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        segs.pop(); // drop filename
+
+        // 1. Relative to the including file's directory.
+        let mut rel_segs = segs.clone();
+        let mut valid_rel = true;
+        for part in clean_hdr.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if rel_segs.is_empty() {
+                        valid_rel = false;
+                        break;
+                    }
+                    rel_segs.pop();
+                }
+                other => rel_segs.push(other),
+            }
+        }
+        if valid_rel {
+            let rel_path = rel_segs.join("/");
+            if let Some(&fidx) = self.by_file_path.get(&rel_path) {
+                return vec![fidx];
+            }
+        }
+
+        // 2. Project root, `include/<header>`, `src/<header>`, or ancestor `include/<header>`.
+        let trimmed = clean_hdr.trim_start_matches("./");
+        for cand in [
+            trimmed.to_string(),
+            format!("include/{trimmed}"),
+            format!("src/{trimmed}"),
+        ] {
+            if let Some(&fidx) = self.by_file_path.get(&cand) {
+                return vec![fidx];
+            }
+        }
+
+        // 3. O(1)-indexed filename suffix match for nested subprojects (e.g. `foo/include/bar/baz.h`).
+        let suffix = format!("/{trimmed}");
+        let mut matches = Vec::new();
+        if let Some(fname) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) {
+            if let Some(cands) = self.ccpp_by_filename.get(fname) {
+                for &fidx in cands {
+                    if self.files[fidx].path.ends_with(&suffix) {
+                        matches.push(fidx);
+                    }
+                }
+            }
+        }
+        matches
+    }
+
+    fn resolve_ccpp_unqualified_in_scopes(
+        &self,
+        file_idx: usize,
+        file: &ExtractedFile,
+        call: &RawCall,
+        caller_mod_scope: &str,
+    ) -> ImportLookup {
+        let reachable = self.ccpp_included_files(file_idx);
+
+        // 1. Check explicit `using ns::sym;` in `file`.
+        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
+        let mut using_namespaces: Vec<&str> = Vec::new();
+        let mut matched_external = false;
+        for imp in &file.imports {
+            if imp.relative_dots > 0 {
+                continue;
+            }
+            if imp.kind == ImportKind::Glob {
+                using_namespaces.push(imp.source_hint.as_str());
+            } else if imp.kind == ImportKind::Symbol && imp.local_name == call.callee_name {
+                if imp.source_hint == "std" || imp.source_hint.starts_with("std::") {
+                    matched_external = true;
+                    continue;
+                }
+                let expected_qual = format!("{}::{}", imp.source_hint, call.callee_name);
+                let expected_ctor = format!("{expected_qual}::{}", call.callee_name);
+                for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
+                    for &i in &self.file_nodes[fidx] {
+                        let info = &self.indexed[i];
+                        if (info.is_exported || fidx == file_idx)
+                            && (info.qualified_name == expected_qual
+                                || info.qualified_name == expected_ctor)
+                        {
+                            exact_matches.insert(i);
+                        }
+                    }
+                }
+            }
+        }
+        if !exact_matches.is_empty() {
+            return ImportLookup::Matched(tag_matches(
+                exact_matches.into_iter().collect(),
+                Confidence::Exact,
+            ));
+        }
+
+        // 2. Walk enclosing namespaces innermost -> global; at EACH scope check same-file first
+        // and then included headers BEFORE moving outward to the parent/global scope.
+        let scopes = ccpp_enclosing_scopes(caller_mod_scope);
+        for scope in &scopes {
+            let same = self.same_file_in_exact_scope(file_idx, call, scope);
+            if !same.is_empty() {
+                return ImportLookup::Matched(tag_matches(same, Confidence::Exact));
+            }
+            let mut hdr_hits: BTreeSet<usize> = BTreeSet::new();
+            for &fidx in &reachable {
+                for &i in &self.file_nodes[fidx] {
+                    let info = &self.indexed[i];
+                    if info.name == call.callee_name
+                        && info.is_exported
+                        && info.kind != SymbolKind::Method
+                        && info.lexical_parent_range.is_none()
+                        && info.module_scope == *scope
+                    {
+                        hdr_hits.insert(i);
+                    }
+                }
+            }
+            if !hdr_hits.is_empty() {
+                return ImportLookup::Matched(tag_matches(
+                    hdr_hits.into_iter().collect(),
+                    Confidence::Exact,
+                ));
+            }
+        }
+
+        // 3. `using namespace ...;` across same file and included headers.
+        if !using_namespaces.is_empty() {
+            for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
+                for &i in &self.file_nodes[fidx] {
+                    let info = &self.indexed[i];
+                    if info.name == call.callee_name
+                        && (info.is_exported || fidx == file_idx)
+                        && info.kind != SymbolKind::Method
+                        && info.lexical_parent_range.is_none()
+                        && using_namespaces.contains(&info.module_scope.as_str())
+                    {
+                        exact_matches.insert(i);
+                    }
+                }
+            }
+            if !exact_matches.is_empty() {
+                return ImportLookup::Matched(tag_matches(
+                    exact_matches.into_iter().collect(),
+                    Confidence::Exact,
+                ));
+            }
+        }
+
+        if matched_external {
+            ImportLookup::ExternalImport
+        } else {
+            ImportLookup::NotImported
+        }
+    }
+
+    fn resolve_ccpp_imports(
+        &self,
+        file_idx: usize,
+        file: &ExtractedFile,
+        call: &RawCall,
+        caller_mod_scope: &str,
+    ) -> ImportLookup {
+        let reachable = self.ccpp_included_files(file_idx);
+        let mut using_namespaces: Vec<&str> = Vec::new();
+        let mut matched_external_import = false;
+        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
+
+        for imp in &file.imports {
+            if imp.relative_dots > 0 {
+                continue;
+            }
+            if imp.kind == ImportKind::Glob {
+                using_namespaces.push(imp.source_hint.as_str());
+            } else if imp.kind == ImportKind::Symbol
+                && call.qualifier.is_none()
+                && !call.is_method_call
+                && imp.local_name == call.callee_name
+            {
+                if imp.source_hint == "std" || imp.source_hint.starts_with("std::") {
+                    matched_external_import = true;
+                    continue;
+                }
+                let expected_qual = format!("{}::{}", imp.source_hint, call.callee_name);
+                let expected_ctor = format!("{expected_qual}::{}", call.callee_name);
+                for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
+                    for &i in &self.file_nodes[fidx] {
+                        let info = &self.indexed[i];
+                        if (info.is_exported || fidx == file_idx)
+                            && (info.qualified_name == expected_qual
+                                || info.qualified_name == expected_ctor)
+                        {
+                            exact_matches.insert(i);
+                        }
+                    }
+                }
+            }
+        }
+
+        if call.is_constructor_call {
+            for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
+                for &i in &self.file_nodes[fidx] {
+                    let info = &self.indexed[i];
+                    if info.name == call.callee_name
+                        && info.kind == SymbolKind::Method
+                        && info.container.as_deref() == Some(call.callee_name.as_str())
+                    {
+                        if let Some(raw_qual) = call.qualifier.as_deref() {
+                            let qual = raw_qual.strip_prefix("::").unwrap_or(raw_qual);
+                            if info.module_scope == qual
+                                || info.qualified_name.starts_with(&format!("{qual}::"))
+                            {
+                                exact_matches.insert(i);
+                            }
+                        } else {
+                            exact_matches.insert(i);
+                        }
+                    }
+                }
+            }
+        } else if call.qualifier.is_none() && !call.is_method_call {
+            // Walk outward through enclosing namespaces (`mN::detail` -> `mN` -> `""`), then `using namespace`.
+            let scopes = ccpp_enclosing_scopes(caller_mod_scope);
+            for scope in &scopes {
+                for &fidx in &reachable {
+                    for &i in &self.file_nodes[fidx] {
+                        let info = &self.indexed[i];
+                        if info.name == call.callee_name
+                            && info.is_exported
+                            && info.kind != SymbolKind::Method
+                            && info.lexical_parent_range.is_none()
+                            && info.module_scope == *scope
+                        {
+                            exact_matches.insert(i);
+                        }
+                    }
+                }
+                if !exact_matches.is_empty() {
+                    break;
+                }
+            }
+            if exact_matches.is_empty() && !using_namespaces.is_empty() {
+                for &fidx in &reachable {
+                    for &i in &self.file_nodes[fidx] {
+                        let info = &self.indexed[i];
+                        if info.name == call.callee_name
+                            && info.is_exported
+                            && info.kind != SymbolKind::Method
+                            && info.lexical_parent_range.is_none()
+                            && using_namespaces.contains(&info.module_scope.as_str())
+                        {
+                            exact_matches.insert(i);
+                        }
+                    }
+                }
+            }
+            // Value-style C++ construction without `new` (`Foo(1)`).
+            if exact_matches.is_empty() {
+                for &fidx in &reachable {
+                    for &i in &self.file_nodes[fidx] {
+                        let info = &self.indexed[i];
+                        if info.name == call.callee_name
+                            && info.kind == SymbolKind::Method
+                            && info.container.as_deref() == Some(call.callee_name.as_str())
+                        {
+                            let ns_matches = scopes.iter().any(|s| s == &info.module_scope)
+                                || using_namespaces.contains(&info.module_scope.as_str());
+                            if ns_matches {
+                                exact_matches.insert(i);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(raw_qual) = call.qualifier.as_deref() {
+            if !call.is_method_call {
+                let is_abs_global = raw_qual.starts_with("::");
+                let qual = raw_qual.strip_prefix("::").unwrap_or(raw_qual);
+                // Relative qualifiers (`b::g()` inside `namespace a::c`) walk enclosing scopes
+                // (`a::c::b::g`, `a::b::g`, `b::g`) from innermost to outermost; global-rooted
+                // `::b::g()` searches only `b::g`.
+                let qual_candidates: Vec<String> = if is_abs_global {
+                    vec![format!("{qual}::{}", call.callee_name)]
+                } else {
+                    ccpp_enclosing_scopes(caller_mod_scope)
+                        .into_iter()
+                        .map(|scope| {
+                            if scope.is_empty() {
+                                format!("{qual}::{}", call.callee_name)
+                            } else {
+                                format!("{scope}::{qual}::{}", call.callee_name)
+                            }
+                        })
+                        .collect()
+                };
+                let qual_leaf = qual.rsplit("::").next().unwrap_or(qual);
+                for expected_q in &qual_candidates {
+                    for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
+                        for &i in &self.file_nodes[fidx] {
+                            let info = &self.indexed[i];
+                            if info.name == call.callee_name
+                                && (info.is_exported || fidx == file_idx)
+                                && info.qualified_name == *expected_q
+                            {
+                                exact_matches.insert(i);
+                            }
+                        }
+                    }
+                    if !exact_matches.is_empty() {
+                        break;
+                    }
+                }
+                if exact_matches.is_empty() {
+                    for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
+                        for &i in &self.file_nodes[fidx] {
+                            let info = &self.indexed[i];
+                            if info.name != call.callee_name
+                                || (!info.is_exported && fidx != file_idx)
+                            {
+                                continue;
+                            }
+                            if (info.kind == SymbolKind::Method
+                                && info.container.as_deref() == Some(qual_leaf))
+                                || (info.kind != SymbolKind::Method && info.module_scope == qual)
+                                || (info.kind == SymbolKind::Method
+                                    && info.container.as_deref() == Some(call.callee_name.as_str())
+                                    && (info.module_scope == qual
+                                        || info.qualified_name.starts_with(&format!("{qual}::"))))
+                            {
+                                exact_matches.insert(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !exact_matches.is_empty() {
+            ImportLookup::Matched(tag_matches(
+                exact_matches.into_iter().collect(),
+                Confidence::Exact,
+            ))
+        } else if matched_external_import {
+            ImportLookup::ExternalImport
+        } else {
+            ImportLookup::NotImported
+        }
+    }
+
     fn files_matching_import(
         &self,
         importing_fidx: usize,
@@ -5430,6 +7002,373 @@ fn is_jsts_builtin_fn(name: &str) -> bool {
             | "FormData"
             | "Blob"
             | "Uint8Array"
+    )
+}
+
+fn parent_dir(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+/// Returns C++ enclosing namespace scopes from innermost to outermost, ending with `""` (global).
+fn ccpp_enclosing_scopes(scope: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut curr = scope;
+    while !curr.is_empty() {
+        out.push(curr.to_string());
+        curr = match curr.rsplit_once("::") {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+    }
+    out.push(String::new());
+    out
+}
+
+/// Checks whether `class_name` is declared as a class/struct/union in `expected_class_scope`
+/// inside `file_idx`, its paired same-stem header, or its transitively `#include "..."`d headers
+/// (so an unrelated `namespace Foo` elsewhere never reclassifies `Foo::method` into a free
+/// function, and an unrelated `gui::util` class never blocks `app::util::run`).
+#[allow(clippy::too_many_arguments)]
+fn ccpp_file_or_headers_declare_class(
+    file_idx: usize,
+    expected_class_scope: &str,
+    class_name: &str,
+    files: &[ExtractedFile],
+    by_file_path: &HashMap<String, usize>,
+    ccpp_by_stem: &HashMap<String, Vec<usize>>,
+    ccpp_by_basename_stem: &HashMap<String, Vec<usize>>,
+    ccpp_by_filename: &HashMap<String, Vec<usize>>,
+) -> bool {
+    let declares_class = |fidx: usize| -> bool {
+        files[fidx]
+            .defined_types
+            .get(expected_class_scope)
+            .is_some_and(|types| types.contains(class_name))
+    };
+    if declares_class(file_idx) {
+        return true;
+    }
+
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut queue: Vec<(usize, usize)> = vec![(file_idx, 0)];
+    seen.insert(file_idx);
+
+    let file = &files[file_idx];
+    let stem = strip_extension(&file.path);
+    let mut added_pair = false;
+    if let Some(paired) = ccpp_by_stem.get(stem) {
+        for &pf in paired {
+            if pf != file_idx {
+                added_pair = true;
+                if declares_class(pf) {
+                    return true;
+                }
+                if seen.insert(pf) {
+                    queue.push((pf, 1));
+                }
+            }
+        }
+    }
+    if !added_pair {
+        if let Some(base_stem) = Path::new(&file.path).file_stem().and_then(|s| s.to_str()) {
+            if let Some(cands) = ccpp_by_basename_stem.get(base_stem) {
+                if cands.len() <= 4 {
+                    for &pf in cands {
+                        if pf != file_idx {
+                            if declares_class(pf) {
+                                return true;
+                            }
+                            if seen.insert(pf) {
+                                queue.push((pf, 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut head = 0usize;
+    while head < queue.len() {
+        let (curr_fidx, depth) = queue[head];
+        head += 1;
+        if depth >= MAX_REEXPORT_DEPTH {
+            continue;
+        }
+        let curr = &files[curr_fidx];
+        let dir_segs: Vec<&str> = curr.path.split('/').filter(|s| !s.is_empty()).collect();
+        let base_dir = if dir_segs.len() > 1 {
+            &dir_segs[..dir_segs.len() - 1]
+        } else {
+            &[][..]
+        };
+        for imp in &curr.imports {
+            if imp.kind != ImportKind::Glob || imp.relative_dots == 0 {
+                continue;
+            }
+            let clean_hdr = imp.source_hint.replace('\\', "/");
+            let mut rel: Vec<&str> = base_dir.to_vec();
+            let mut valid_rel = true;
+            for part in clean_hdr.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        if rel.is_empty() {
+                            valid_rel = false;
+                            break;
+                        }
+                        rel.pop();
+                    }
+                    other => rel.push(other),
+                }
+            }
+            let mut matched = Vec::new();
+            if valid_rel {
+                if let Some(&hfidx) = by_file_path.get(&rel.join("/")) {
+                    matched.push(hfidx);
+                }
+            }
+            if matched.is_empty() {
+                let trimmed = clean_hdr.trim_start_matches("./");
+                for cand in [
+                    trimmed.to_string(),
+                    format!("include/{trimmed}"),
+                    format!("src/{trimmed}"),
+                ] {
+                    if let Some(&hfidx) = by_file_path.get(&cand) {
+                        matched.push(hfidx);
+                    }
+                }
+                if matched.is_empty() {
+                    let suffix = format!("/{trimmed}");
+                    if let Some(fname) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) {
+                        if let Some(cands) = ccpp_by_filename.get(fname) {
+                            for &hfidx in cands {
+                                if files[hfidx].path.ends_with(&suffix) {
+                                    matched.push(hfidx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for hfidx in matched {
+                if declares_class(hfidx) {
+                    return true;
+                }
+                if seen.insert(hfidx) {
+                    queue.push((hfidx, depth + 1));
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_go_stdlib_import(path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or(path);
+    // In Go, standard library top-level packages have no dot in the first path element.
+    matches!(
+        first,
+        "archive"
+            | "bufio"
+            | "bytes"
+            | "cmp"
+            | "compress"
+            | "container"
+            | "context"
+            | "crypto"
+            | "database"
+            | "debug"
+            | "embed"
+            | "encoding"
+            | "errors"
+            | "expvar"
+            | "flag"
+            | "fmt"
+            | "go"
+            | "hash"
+            | "html"
+            | "image"
+            | "index"
+            | "io"
+            | "iter"
+            | "log"
+            | "maps"
+            | "math"
+            | "mime"
+            | "net"
+            | "os"
+            | "path"
+            | "plugin"
+            | "reflect"
+            | "regexp"
+            | "runtime"
+            | "slices"
+            | "sort"
+            | "strconv"
+            | "strings"
+            | "structs"
+            | "sync"
+            | "syscall"
+            | "testing"
+            | "text"
+            | "time"
+            | "unicode"
+            | "unique"
+            | "unsafe"
+            | "weak"
+            | "C"
+    )
+}
+
+fn is_go_builtin_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "append"
+            | "cap"
+            | "clear"
+            | "close"
+            | "complex"
+            | "copy"
+            | "delete"
+            | "imag"
+            | "len"
+            | "make"
+            | "max"
+            | "min"
+            | "new"
+            | "panic"
+            | "print"
+            | "println"
+            | "real"
+            | "recover"
+    )
+}
+
+fn is_lua_builtin_global(qual: &str) -> bool {
+    let root = qual.split('.').next().unwrap_or(qual);
+    matches!(
+        root,
+        "string"
+            | "table"
+            | "math"
+            | "io"
+            | "os"
+            | "debug"
+            | "coroutine"
+            | "package"
+            | "utf8"
+            | "bit"
+            | "bit32"
+            | "jit"
+            | "ffi"
+            | "vim"
+            | "_G"
+    )
+}
+
+fn is_lua_builtin_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "assert"
+            | "collectgarbage"
+            | "dofile"
+            | "error"
+            | "getfenv"
+            | "getmetatable"
+            | "ipairs"
+            | "load"
+            | "loadfile"
+            | "loadstring"
+            | "next"
+            | "pairs"
+            | "pcall"
+            | "print"
+            | "rawequal"
+            | "rawget"
+            | "rawlen"
+            | "rawset"
+            | "require"
+            | "select"
+            | "setfenv"
+            | "setmetatable"
+            | "tonumber"
+            | "tostring"
+            | "type"
+            | "unpack"
+            | "xpcall"
+    )
+}
+
+fn is_c_stdlib_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "printf"
+            | "fprintf"
+            | "sprintf"
+            | "snprintf"
+            | "vprintf"
+            | "vfprintf"
+            | "vsprintf"
+            | "vsnprintf"
+            | "scanf"
+            | "sscanf"
+            | "fscanf"
+            | "puts"
+            | "fputs"
+            | "putchar"
+            | "getchar"
+            | "fgets"
+            | "fopen"
+            | "fclose"
+            | "fread"
+            | "fwrite"
+            | "fseek"
+            | "ftell"
+            | "fflush"
+            | "perror"
+            | "malloc"
+            | "calloc"
+            | "realloc"
+            | "free"
+            | "memcpy"
+            | "memmove"
+            | "memset"
+            | "memcmp"
+            | "memchr"
+            | "strlen"
+            | "strnlen"
+            | "strcmp"
+            | "strncmp"
+            | "strcpy"
+            | "strncpy"
+            | "strcat"
+            | "strncat"
+            | "strchr"
+            | "strrchr"
+            | "strstr"
+            | "strdup"
+            | "strtok"
+            | "atoi"
+            | "atol"
+            | "atof"
+            | "strtol"
+            | "strtoul"
+            | "strtod"
+            | "qsort"
+            | "bsearch"
+            | "exit"
+            | "abort"
+            | "atexit"
+            | "getenv"
+            | "system"
+            | "assert"
+            | "sizeof"
+            | "offsetof"
     )
 }
 

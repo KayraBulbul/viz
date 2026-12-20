@@ -71,6 +71,7 @@ fn extract_jsts(path: &str, source: &str, tree: &Tree, language: Language) -> Ex
         class_bases: ctx.class_bases,
         defined_types: ctx.defined_types,
         declared_mods: Vec::new(),
+        package_name: None,
         allow_module_entry: true,
         line_count: line_count(source),
     }

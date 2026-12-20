@@ -34,6 +34,7 @@ impl LanguageExtractor for PythonExtractor {
             class_bases: ctx.class_bases,
             defined_types: HashMap::new(),
             declared_mods: Vec::new(),
+            package_name: None,
             allow_module_entry: true,
             line_count: line_count(source),
         }
