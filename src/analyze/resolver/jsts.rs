@@ -605,36 +605,31 @@ impl<'a> ResolverCtx<'a> {
     }
 }
 
-pub(super) fn resolve_jsts_specifier(importing_file: &str, specifier: &str) -> Vec<String> {
-    let trimmed = specifier.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let normalized_spec = strip_jsts_specifier_ext(trimmed);
+const JSTS_EXTENSIONS: [&str; 8] = [".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs"];
 
-    if normalized_spec == "."
-        || normalized_spec == ".."
-        || normalized_spec.starts_with("./")
-        || normalized_spec.starts_with("../")
-    {
-        let mut segs: Vec<&str> = importing_file
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        segs.pop(); // drop importing filename
-        for part in normalized_spec.split('/') {
+/// Candidate module paths (see `module_files`) for the import `specifier` written in
+/// `importing_file`, best first. Bare package specifiers are external and give none.
+fn resolve_jsts_specifier(importing_file: &str, specifier: &str) -> Vec<String> {
+    let spec = specifier.trim();
+    let spec = JSTS_EXTENSIONS
+        .iter()
+        .find_map(|ext| spec.strip_suffix(ext))
+        .unwrap_or(spec);
+
+    if matches!(spec, "." | "..") || spec.starts_with("./") || spec.starts_with("../") {
+        let mut segs = dir_segments(importing_file);
+        for part in spec.split('/') {
             match part {
                 "" | "." => {}
                 ".." => {
-                    if segs.is_empty() {
+                    if segs.pop().is_none() {
                         return Vec::new();
                     }
-                    segs.pop();
                 }
                 other => segs.push(other),
             }
         }
-        if segs.last().copied() == Some("index") {
+        if segs.last() == Some(&"index") {
             segs.pop();
         }
         return vec![segs.join("/")];
@@ -643,202 +638,72 @@ pub(super) fn resolve_jsts_specifier(importing_file: &str, specifier: &str) -> V
     // Common project path aliases (`@/utils`, `~/lib/foo`) — NOT npm scoped packages (`@scope/pkg`).
     // Walk ancestors of `importing_file` nearest-first so monorepo apps (`apps/web/src/utils.ts`)
     // resolve before root `src/utils.ts`.
-    if let Some(rest) = normalized_spec
-        .strip_prefix("@/")
-        .or_else(|| normalized_spec.strip_prefix("~/"))
-    {
-        let mut segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-        if segs.last().copied() == Some("index") {
-            segs.pop();
-        }
-        let cleaned = segs.join("/");
-        let mut dir_parts: Vec<&str> = importing_file
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        dir_parts.pop(); // drop importing filename
-
-        let mut out = Vec::new();
-        // Pass 1: `<ancestor>/src/<cleaned>` nearest-first.
-        let mut parts = dir_parts.clone();
-        loop {
-            let dir_str = parts.join("/");
-            let via_src = join_slash(&join_slash(&dir_str, "src"), &cleaned);
-            if !out.contains(&via_src) {
-                out.push(via_src);
-            }
-            if parts.is_empty() {
-                break;
-            }
-            parts.pop();
-        }
-        // Pass 2: `<ancestor>/<cleaned>` nearest-first.
-        let mut parts = dir_parts;
-        loop {
-            let dir_str = parts.join("/");
-            let direct = join_slash(&dir_str, &cleaned);
-            if !out.contains(&direct) {
-                out.push(direct);
-            }
-            if parts.is_empty() {
-                break;
-            }
-            parts.pop();
-        }
-        return out;
+    let Some(rest) = spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/")) else {
+        return Vec::new();
+    };
+    let mut wanted: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    if wanted.last() == Some(&"index") {
+        wanted.pop();
     }
-
-    // Bare package specifiers (`react`, `node:fs`, `lodash/fp`, `@scope/pkg`) are external.
-    Vec::new()
+    let wanted = wanted.join("/");
+    let dir = dir_segments(importing_file);
+    let mut out = Vec::new();
+    for under_src in [true, false] {
+        for depth in (0..=dir.len()).rev() {
+            let ancestor = dir[..depth].join("/");
+            let base = if under_src {
+                join_slash(&ancestor, "src")
+            } else {
+                ancestor
+            };
+            let candidate = join_slash(&base, &wanted);
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
 }
 
+/// The directory segments of `file`, without its file name.
+fn dir_segments(file: &str) -> Vec<&str> {
+    let mut segs: Vec<&str> = file.split('/').filter(|s| !s.is_empty()).collect();
+    segs.pop();
+    segs
+}
+
+/// Whether `qual` (`console.log`, `Math.max`) is rooted at a builtin or platform global.
 pub(super) fn is_jsts_builtin_global(qual: &str) -> bool {
     let root = qual.split('.').next().unwrap_or(qual);
-    matches!(
-        root,
-        "console"
-            | "JSON"
-            | "Object"
-            | "Array"
-            | "String"
-            | "Number"
-            | "Boolean"
-            | "Math"
-            | "Date"
-            | "RegExp"
-            | "Promise"
-            | "Reflect"
-            | "Proxy"
-            | "Symbol"
-            | "BigInt"
-            | "Intl"
-            | "Atomics"
-            | "Map"
-            | "Set"
-            | "WeakMap"
-            | "WeakSet"
-            | "Error"
-            | "TypeError"
-            | "RangeError"
-            | "SyntaxError"
-            | "ReferenceError"
-            | "ArrayBuffer"
-            | "SharedArrayBuffer"
-            | "DataView"
-            | "Uint8Array"
-            | "Int8Array"
-            | "Uint16Array"
-            | "Int16Array"
-            | "Uint32Array"
-            | "Int32Array"
-            | "Float32Array"
-            | "Float64Array"
-            | "BigInt64Array"
-            | "BigUint64Array"
-            | "URL"
-            | "URLSearchParams"
-            | "TextEncoder"
-            | "TextDecoder"
-            | "AbortController"
-            | "AbortSignal"
-            | "Headers"
-            | "Request"
-            | "Response"
-            | "FormData"
-            | "Blob"
-            | "File"
-            | "ReadableStream"
-            | "WritableStream"
-            | "TransformStream"
-            | "WebSocket"
-            | "Event"
-            | "CustomEvent"
-            | "EventTarget"
-            | "process"
-            | "Buffer"
-            | "global"
-            | "globalThis"
-            | "window"
-            | "document"
-            | "navigator"
-            | "location"
-            | "history"
-            | "localStorage"
-            | "sessionStorage"
-            | "performance"
-            | "crypto"
-            | "screen"
-            | "self"
-    )
+    BUILTIN_GLOBALS.contains(&root)
 }
 
 pub(super) fn is_jsts_builtin_fn(name: &str) -> bool {
-    matches!(
-        name,
-        "setTimeout"
-            | "clearTimeout"
-            | "setInterval"
-            | "clearInterval"
-            | "setImmediate"
-            | "clearImmediate"
-            | "queueMicrotask"
-            | "requestAnimationFrame"
-            | "cancelAnimationFrame"
-            | "parseInt"
-            | "parseFloat"
-            | "isNaN"
-            | "isFinite"
-            | "encodeURI"
-            | "decodeURI"
-            | "encodeURIComponent"
-            | "decodeURIComponent"
-            | "atob"
-            | "btoa"
-            | "structuredClone"
-            | "fetch"
-            | "require"
-            | "eval"
-            | "alert"
-            | "confirm"
-            | "prompt"
-            | "Number"
-            | "String"
-            | "Boolean"
-            | "Symbol"
-            | "BigInt"
-            | "Object"
-            | "Array"
-            | "Error"
-            | "TypeError"
-            | "RangeError"
-            | "SyntaxError"
-            | "ReferenceError"
-            | "Date"
-            | "RegExp"
-            | "Map"
-            | "Set"
-            | "WeakMap"
-            | "WeakSet"
-            | "Promise"
-            | "URL"
-            | "URLSearchParams"
-            | "AbortController"
-            | "TextEncoder"
-            | "TextDecoder"
-            | "Headers"
-            | "Request"
-            | "Response"
-            | "FormData"
-            | "Blob"
-            | "Uint8Array"
-    )
+    BUILTIN_FNS.contains(&name)
 }
 
-pub(super) fn strip_jsts_specifier_ext(spec: &str) -> &str {
-    for ext in [".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs"] {
-        if let Some(stripped) = spec.strip_suffix(ext) {
-            return stripped;
-        }
-    }
-    spec
-}
+#[rustfmt::skip]
+const BUILTIN_GLOBALS: &[&str] = &[
+    "console", "JSON", "Object", "Array", "String", "Number", "Boolean", "Math", "Date", "RegExp",
+    "Promise", "Reflect", "Proxy", "Symbol", "BigInt", "Intl", "Atomics", "Map", "Set", "WeakMap",
+    "WeakSet", "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "ArrayBuffer",
+    "SharedArrayBuffer", "DataView", "Uint8Array", "Int8Array", "Uint16Array", "Int16Array",
+    "Uint32Array", "Int32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
+    "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal",
+    "Headers", "Request", "Response", "FormData", "Blob", "File", "ReadableStream",
+    "WritableStream", "TransformStream", "WebSocket", "Event", "CustomEvent", "EventTarget",
+    "process", "Buffer", "global", "globalThis", "window", "document", "navigator", "location",
+    "history", "localStorage", "sessionStorage", "performance", "crypto", "screen", "self",
+];
+
+#[rustfmt::skip]
+const BUILTIN_FNS: &[&str] = &[
+    "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate",
+    "queueMicrotask", "requestAnimationFrame", "cancelAnimationFrame", "parseInt", "parseFloat",
+    "isNaN", "isFinite", "encodeURI", "decodeURI", "encodeURIComponent", "decodeURIComponent",
+    "atob", "btoa", "structuredClone", "fetch", "require", "eval", "alert", "confirm", "prompt",
+    "Number", "String", "Boolean", "Symbol", "BigInt", "Object", "Array", "Error", "TypeError",
+    "RangeError", "SyntaxError", "ReferenceError", "Date", "RegExp", "Map", "Set", "WeakMap",
+    "WeakSet", "Promise", "URL", "URLSearchParams", "AbortController", "TextEncoder",
+    "TextDecoder", "Headers", "Request", "Response", "FormData", "Blob", "Uint8Array",
+];
