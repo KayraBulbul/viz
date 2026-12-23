@@ -11,7 +11,7 @@ pub struct RustExtractor;
 /// Enclosing scopes kept in a qualified name, so deep nesting does not make output quadratic.
 const MAX_QUALIFIED_SCOPES: usize = 12;
 
-/// Call targets longer than this are labeled by the callee name anyway, so long method chains
+/// Call targets longer than this are labeled by the callee name (see `format_external_label`), so long method chains
 /// do not copy their whole receiver into every call.
 const MAX_TARGET_LEN: usize = 256;
 

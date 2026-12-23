@@ -241,7 +241,7 @@ impl<'a> ExtractCtx<'a> {
             return;
         }
 
-        // Over-long targets are labeled by the callee name anyway (see `format_external_label`).
+        // Over-long targets get the callee-name label (see `format_external_label`).
         let raw_target = if raw_target.len() > MAX_TARGET_LEN {
             callee_name
         } else {
