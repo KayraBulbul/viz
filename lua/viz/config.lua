@@ -51,6 +51,17 @@ local function positive_or(val, fallback)
   return type(val) == "number" and val > 0 and val or fallback
 end
 
+--- Keep the non-empty string markers; fall back to the defaults when none remain.
+function M.clean_markers(markers)
+  local clean = {}
+  for _, m in ipairs(type(markers) == "table" and markers or {}) do
+    if type(m) == "string" and m ~= "" then
+      clean[#clean + 1] = m
+    end
+  end
+  return #clean > 0 and clean or vim.deepcopy(M.defaults.root_markers)
+end
+
 local function sanitize(cfg)
   local d = M.defaults
   for _, key in ipairs({ "cache", "show_external", "lsp" }) do
@@ -61,13 +72,7 @@ local function sanitize(cfg)
   cfg.lsp_timeout_ms = clamp(cfg.lsp_timeout_ms, 50, 30000, d.lsp_timeout_ms)
   cfg.scan_timeout_ms = clamp(cfg.scan_timeout_ms, 500, 300000, d.scan_timeout_ms)
 
-  local markers = {}
-  for _, m in ipairs(type(cfg.root_markers) == "table" and cfg.root_markers or {}) do
-    if type(m) == "string" and m ~= "" then
-      markers[#markers + 1] = m
-    end
-  end
-  cfg.root_markers = #markers > 0 and markers or vim.deepcopy(d.root_markers)
+  cfg.root_markers = M.clean_markers(cfg.root_markers)
 
   if type(cfg.window) ~= "table" then
     cfg.window = vim.deepcopy(d.window)
