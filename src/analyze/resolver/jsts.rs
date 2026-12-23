@@ -167,7 +167,12 @@ impl<'a> ResolverCtx<'a> {
             // CommonJS default class static method or `export default { get() {} }`:
             // `const Base = require('./base'); Base.make();`
             if exact.is_empty() && !call.is_constructor_call {
-                self.class_methods_in(targets, "default", false, &call.callee_name, exact);
+                let mut visited = HashSet::new();
+                for &file in targets {
+                    let classes =
+                        self.resolve_jsts_class_in_file(file, "default", false, 0, &mut visited);
+                    self.add_class_methods(classes, "", &call.callee_name, exact);
+                }
             }
             return saw_external;
         }
@@ -236,28 +241,6 @@ impl<'a> ResolverCtx<'a> {
             }
         }
         saw_external
-    }
-
-    /// Adds `method` of every class `class_name` found in `files` (shared visited set).
-    fn class_methods_in(
-        &self,
-        files: &[usize],
-        class_name: &str,
-        allow_local_imports: bool,
-        method: &str,
-        exact: &mut BTreeSet<usize>,
-    ) {
-        let mut visited = HashSet::new();
-        for &file in files {
-            let classes = self.resolve_jsts_class_in_file(
-                file,
-                class_name,
-                allow_local_imports,
-                0,
-                &mut visited,
-            );
-            self.add_class_methods(classes, "", method, exact);
-        }
     }
 
     /// Adds `method` of each class in `classes`, or of its object `<class>.<nested>` when
