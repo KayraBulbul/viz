@@ -33,15 +33,11 @@ local function make_path_key(parent_path, node_id)
   return parent_path and parent_path .. "\0" .. node_id or node_id
 end
 
-local function new_lsp()
-  return { outgoing = {}, incoming = {} }
-end
-
 --- Auto-expand the only root so a single entry point starts open.
 local function expand_sole_root(state)
   local roots = M.get_root_ids(state)
   if #roots == 1 then
-    state.expanded[make_path_key(nil, roots[1])] = true
+    state.expanded[roots[1]] = true -- a root's path key is its node id
   end
 end
 
@@ -64,7 +60,7 @@ function M.new(index, opts)
     root_node_ids = #root_node_ids > 0 and root_node_ids or nil,
     expanded = {},
     -- lsp[mode][node_id] = { edges = ..., queried = bool, pending = bool }
-    lsp = new_lsp(),
+    lsp = { outgoing = {}, incoming = {} },
   }
   expand_sole_root(state)
   return state
@@ -283,51 +279,47 @@ function M.get_root_ids(state)
 end
 
 local function format_row(node, edge, call_count, depth, expandable, expanded, is_cycle)
-  local glyph, glyph_hl
-  if is_cycle then
-    glyph, glyph_hl = "↺ ", "VizCycle"
-  elseif expanded then
-    glyph, glyph_hl = "▾ ", "VizGlyph"
-  elseif expandable then
-    glyph, glyph_hl = "▸ ", "VizGlyph"
-  else
-    glyph, glyph_hl = "• ", "VizLocation"
-  end
-
-  -- Each segment is { text, highlight_group }.
-  local segments = {
-    { string.rep("  ", depth) },
-    { glyph, glyph_hl },
-    { node.qualified_name ~= "" and node.qualified_name or node.name, node.external and "VizExternal" or "VizNodeName" },
-  }
-  if call_count > 1 then
-    segments[#segments + 1] = { " ×" .. call_count, "VizCount" }
-  end
-  if is_cycle then
-    segments[#segments + 1] = { " [cycle]", "VizCycle" }
-  end
-  if edge and edge.source == "lsp" then
-    segments[#segments + 1] = { " [LSP]", "VizLspTag" }
-  elseif edge and edge.confidence == "heuristic" then
-    segments[#segments + 1] = { " ~", "VizHeuristic" }
-  end
-  if node.external then
-    segments[#segments + 1] = { " [ext]", "VizExternal" }
-  elseif node.file and node.file ~= "" then
-    segments[#segments + 1] = { "  " .. (node.line > 0 and node.file .. ":" .. node.line or node.file), "VizLocation" }
-  end
-
   local parts, highlights, col = {}, {}, 0
-  for _, segment in ipairs(segments) do
-    local text = sanitize_line(segment[1])
+
+  local function push(text, hl)
+    text = sanitize_line(text)
     if text ~= "" then
       parts[#parts + 1] = text
-      if segment[2] then
-        highlights[#highlights + 1] = { segment[2], col, col + #text }
+      if hl then
+        highlights[#highlights + 1] = { hl, col, col + #text }
       end
       col = col + #text
     end
   end
+
+  push(string.rep("  ", depth))
+  if is_cycle then
+    push("↺ ", "VizCycle")
+  elseif expanded then
+    push("▾ ", "VizGlyph")
+  elseif expandable then
+    push("▸ ", "VizGlyph")
+  else
+    push("• ", "VizLocation")
+  end
+  push(node.qualified_name ~= "" and node.qualified_name or node.name, node.external and "VizExternal" or "VizNodeName")
+  if call_count > 1 then
+    push(" ×" .. call_count, "VizCount")
+  end
+  if is_cycle then
+    push(" [cycle]", "VizCycle")
+  end
+  if edge and edge.source == "lsp" then
+    push(" [LSP]", "VizLspTag")
+  elseif edge and edge.confidence == "heuristic" then
+    push(" ~", "VizHeuristic")
+  end
+  if node.external then
+    push(" [ext]", "VizExternal")
+  elseif node.file and node.file ~= "" then
+    push("  " .. (node.line > 0 and node.file .. ":" .. node.line or node.file), "VizLocation")
+  end
+
   return table.concat(parts), highlights
 end
 
@@ -568,7 +560,7 @@ function M.update_index(state, new_index, prev_path_key)
   local remap_cache = {}
 
   state.index = new_index
-  state.lsp = new_lsp()
+  state.lsp = { outgoing = {}, incoming = {} }
 
   local lost_cursor_root = false
   if state.root_node_ids then

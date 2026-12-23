@@ -4,13 +4,11 @@ local M = {}
 
 local uv = vim.uv or vim.loop
 
-local NORM_OPTS = { expand_env = false }
-
 function M.realpath_or_norm(path)
   if type(path) ~= "string" or path == "" then
     return nil
   end
-  local abs = vim.fs.normalize(vim.fn.fnamemodify(path, ":p"), NORM_OPTS)
+  local abs = vim.fs.normalize(vim.fn.fnamemodify(path, ":p"), { expand_env = false })
   return uv.fs_realpath(abs) or abs
 end
 
