@@ -108,7 +108,7 @@ local function append(map, key, item)
   end
 end
 
--- Large graphs are indexed in slices of this many items so the async path never blocks the editor.
+-- Large graphs are indexed in slices of this many items so indexing never blocks the editor (JSON decoding still does).
 local SLICE = 20000
 
 --- Visit `list` in order, yielding the builder coroutine after every `SLICE` items.

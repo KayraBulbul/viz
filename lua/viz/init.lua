@@ -30,12 +30,12 @@ end
 local function saved_line(bufnr, line)
   local ok, disk = pcall(vim.fn.readfile, vim.api.nvim_buf_get_name(bufnr))
   if not ok then
-    return line, false
+    return line, true -- never saved: there is no file to translate to
   end
   local function text(lines)
     return table.concat(lines, "\n") .. "\n"
   end
-  local hunks = vim.diff(text(disk), text(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)), { result_type = "indices" })
+  local hunks = vim.diff(text(disk), text(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)), { result_type = "indices", ignore_cr_at_eol = true })
   local delta = 0
   for _, h in ipairs(hunks) do
     local sa, ca, sb, cb = unpack(h) -- `ca` saved lines from `sa` became `cb` buffer lines from `sb`
