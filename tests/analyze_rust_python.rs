@@ -4803,3 +4803,47 @@ pub mod caller;
     assert!(edges3.contains(&(net_open.id.as_str(), Confidence::Heuristic)));
     assert!(edges3.contains(&(inline_open.id.as_str(), Confidence::Heuristic)));
 }
+
+fn extract(language: viz::schema::Language, source: &str) -> viz::analyze::ExtractedFile {
+    let extractor = viz::analyze::extractor_for(language).expect("extractor");
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&extractor.ts_language())
+        .expect("set language");
+    let tree = parser.parse(source, None).expect("parse");
+    extractor.extract("a", source, &tree)
+}
+
+fn call_text_len(file: &viz::analyze::ExtractedFile) -> usize {
+    let qualifier = |c: &viz::analyze::RawCall| c.qualifier.as_ref().map_or(0, String::len);
+    file.calls
+        .iter()
+        .map(|c| c.raw_target.len() + qualifier(c))
+        .sum()
+}
+
+#[test]
+fn long_method_chains_do_not_copy_the_receiver_into_every_call() {
+    use viz::schema::Language;
+    let links = 2000;
+    let py = format!(
+        "(q{})\nos.path.join(x).strip()\na.b.c()\n",
+        (0..links).fold(String::new(), |s, i| s + &format!("\n  .add('k{i}', {i})"))
+    );
+    let py = extract(Language::Python, &py);
+    assert!(call_text_len(&py) < 100_000, "{}", call_text_len(&py));
+    let find = |name: &str| py.calls.iter().find(|c| c.callee_name == name).unwrap();
+    assert_eq!(find("strip").qualifier.as_deref(), Some("os.path.join(x)"));
+    assert_eq!(find("c").qualifier.as_deref(), Some("a.b"));
+    assert_eq!(find("c").raw_target, "a.b.c");
+
+    let rs = format!(
+        "fn f() {{ q{}; self.x.y(); foo().bar(); }}",
+        (0..links).fold(String::new(), |s, i| s + &format!(".add(\"k{i}\", {i})"))
+    );
+    let rs = extract(Language::Rust, &rs);
+    assert!(call_text_len(&rs) < 100_000, "{}", call_text_len(&rs));
+    let find = |name: &str| rs.calls.iter().find(|c| c.callee_name == name).unwrap();
+    assert_eq!(find("y").raw_target, "self.x.y");
+    assert_eq!(find("bar").raw_target, "foo().bar");
+}

@@ -6,6 +6,9 @@ use crate::schema::{Language, SymbolKind};
 use std::collections::HashMap;
 use tree_sitter::{Node, Tree};
 
+/// Receiver/target text longer than this is not copied into a call, so long method chains stay linear.
+const MAX_TARGET_LEN: usize = 256;
+
 pub struct PythonExtractor;
 
 impl LanguageExtractor for PythonExtractor {
@@ -223,6 +226,7 @@ impl<'a> ExtractCtx<'a> {
                         text(obj, source)
                     }
                 });
+                let qualifier = qualifier.filter(|q| q.len() <= MAX_TARGET_LEN);
                 (qualifier, attribute, true)
             }
             _ => return,
@@ -232,6 +236,12 @@ impl<'a> ExtractCtx<'a> {
             return;
         }
 
+        // Over-long targets are labeled by the callee name anyway (see `format_external_label`).
+        let raw_target = if raw_target.len() > MAX_TARGET_LEN {
+            callee_name
+        } else {
+            raw_target
+        };
         let pos = name_node.start_position();
         self.calls.push(RawCall {
             callee_name: callee_name.to_string(),

@@ -8,6 +8,10 @@ use tree_sitter::{Node, Tree};
 
 pub struct RustExtractor;
 
+/// Call targets longer than this are labeled by the callee name anyway, so long method chains
+/// do not copy their whole receiver into every call.
+const MAX_TARGET_LEN: usize = 256;
+
 const RUST_KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
     "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
@@ -353,11 +357,17 @@ impl<'a> ExtractCtx<'a> {
         if callee_name.is_empty() {
             return;
         }
+        let raw_target = text(target, source);
+        let raw_target = if raw_target.len() > MAX_TARGET_LEN {
+            callee_name
+        } else {
+            raw_target
+        };
         self.calls.push(new_call(
             name_node,
             node.start_byte(),
             callee_name.to_string(),
-            text(target, source).to_string(),
+            raw_target.to_string(),
             qualifier,
             is_method_call,
         ));
