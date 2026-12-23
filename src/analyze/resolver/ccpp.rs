@@ -14,20 +14,24 @@ impl<'a> ResolverCtx<'a> {
         methods.filter(move |&i| is_method_of(&indexed[i], class))
     }
 
-    /// Definitions called `name` in `files` that `file_idx` can see: all of its own, and the
-    /// exported ones of every other file.
+    /// Definitions called `name` that `file_idx` can see: the exported ones of every `reachable`
+    /// file, plus all of its own when `with_own`.
     fn ccpp_visible<'s>(
         &'s self,
         file_idx: usize,
-        files: impl Iterator<Item = usize> + 's,
+        reachable: &'s [usize],
+        with_own: bool,
         name: &'s str,
     ) -> impl Iterator<Item = (usize, &'a IndexedNode)> + 's {
-        files.flat_map(move |fidx| {
-            self.named_in(fidx, name)
-                .iter()
-                .map(|&i| (i, &self.indexed[i]))
-                .filter(move |(_, info)| fidx == file_idx || info.is_exported)
-        })
+        let files = with_own.then_some(file_idx).into_iter();
+        files
+            .chain(reachable.iter().copied())
+            .flat_map(move |fidx| {
+                self.named_in(fidx, name)
+                    .iter()
+                    .map(|&i| (i, &self.indexed[i]))
+                    .filter(move |(_, info)| fidx == file_idx || info.is_exported)
+            })
     }
 
     pub(super) fn same_file_ccpp_constructor(
@@ -51,8 +55,7 @@ impl<'a> ResolverCtx<'a> {
         if !own.is_empty() {
             return own;
         }
-        let included = self.ccpp_included_files(file_idx);
-        included
+        self.ccpp_included_files(file_idx)
             .into_iter()
             .flat_map(|fidx| self.ccpp_methods_in(fidx, callee_name, container))
             .collect()
@@ -106,8 +109,7 @@ impl<'a> ResolverCtx<'a> {
                 }
                 let qualified = format!("{}::{name}", imp.source_hint);
                 let ctor = format!("{qualified}::{name}");
-                let files = once(file_idx).chain(reachable.iter().copied());
-                for (i, info) in self.ccpp_visible(file_idx, files, name) {
+                for (i, info) in self.ccpp_visible(file_idx, reachable, true, name) {
                     if info.qualified_name == qualified || info.qualified_name == ctor {
                         usings.symbols.push(i);
                     }
@@ -127,9 +129,8 @@ impl<'a> ResolverCtx<'a> {
         let reachable = self.ccpp_included_files(file_idx);
         let name = call.callee_name.as_str();
         let usings = self.ccpp_usings(file_idx, file, &reachable, name, true);
-        let exact = |hits: Vec<usize>| ImportLookup::Matched(tag_matches(hits, Confidence::Exact));
         if !usings.symbols.is_empty() {
-            return exact(usings.symbols);
+            return lookup_result(usings.symbols, false);
         }
 
         // Walk enclosing namespaces innermost -> global; at EACH scope check same-file first
@@ -137,26 +138,20 @@ impl<'a> ResolverCtx<'a> {
         for scope in ccpp_scope_chain(caller_mod_scope) {
             let same = self.same_file_in_exact_scope(file_idx, call, scope);
             if !same.is_empty() {
-                return exact(same);
+                return lookup_result(same, false);
             }
             let in_headers =
-                self.ccpp_free_fns(file_idx, reachable.iter().copied(), name, |ns| ns == scope);
+                self.ccpp_free_fns(file_idx, &reachable, false, name, |ns| ns == scope);
             if !in_headers.is_empty() {
-                return exact(in_headers);
+                return lookup_result(in_headers, false);
             }
         }
 
         // `using namespace ...;` across same file and included headers.
-        let files = once(file_idx).chain(reachable.iter().copied());
-        let in_namespaces =
-            self.ccpp_free_fns(file_idx, files, name, |ns| usings.namespaces.contains(&ns));
-        if !in_namespaces.is_empty() {
-            exact(in_namespaces)
-        } else if usings.std_symbol {
-            ImportLookup::ExternalImport
-        } else {
-            ImportLookup::NotImported
-        }
+        let in_namespaces = self.ccpp_free_fns(file_idx, &reachable, true, name, |ns| {
+            usings.namespaces.contains(&ns)
+        });
+        lookup_result(in_namespaces, usings.std_symbol)
     }
 
     /// Non-method, non-nested functions called `name` in namespaces accepted by `in_namespace`,
@@ -164,11 +159,12 @@ impl<'a> ResolverCtx<'a> {
     fn ccpp_free_fns(
         &self,
         file_idx: usize,
-        files: impl Iterator<Item = usize>,
+        reachable: &[usize],
+        with_own: bool,
         name: &str,
         in_namespace: impl Fn(&str) -> bool,
     ) -> Vec<usize> {
-        self.ccpp_visible(file_idx, files, name)
+        self.ccpp_visible(file_idx, reachable, with_own, name)
             .filter(|(_, info)| {
                 info.kind != SymbolKind::Method
                     && info.lexical_parent_range.is_none()
@@ -190,14 +186,13 @@ impl<'a> ResolverCtx<'a> {
         let plain_call = call.qualifier.is_none() && !call.is_method_call;
         let usings = self.ccpp_usings(file_idx, file, &reachable, name, plain_call);
         let mut exact = usings.symbols;
-        let with_own = || once(file_idx).chain(reachable.iter().copied());
 
         if call.is_constructor_call {
             let qualifier = call
                 .qualifier
                 .as_deref()
                 .map(|q| q.strip_prefix("::").unwrap_or(q));
-            for fidx in with_own() {
+            for fidx in once(file_idx).chain(reachable.iter().copied()) {
                 for i in self.ccpp_methods_in(fidx, name, name) {
                     if qualifier.is_none_or(|qual| in_qualifier(&self.indexed[i], qual)) {
                         exact.push(i);
@@ -209,16 +204,14 @@ impl<'a> ResolverCtx<'a> {
             let scopes: Vec<&str> = ccpp_scope_chain(caller_mod_scope).collect();
             for scope in &scopes {
                 exact.extend(
-                    self.ccpp_free_fns(file_idx, reachable.iter().copied(), name, |ns| {
-                        ns == *scope
-                    }),
+                    self.ccpp_free_fns(file_idx, &reachable, false, name, |ns| ns == *scope),
                 );
                 if !exact.is_empty() {
                     break;
                 }
             }
             if exact.is_empty() {
-                exact = self.ccpp_free_fns(file_idx, reachable.iter().copied(), name, |ns| {
+                exact = self.ccpp_free_fns(file_idx, &reachable, false, name, |ns| {
                     usings.namespaces.contains(&ns)
                 });
             }
@@ -250,7 +243,7 @@ impl<'a> ResolverCtx<'a> {
                 } else {
                     format!("{prefix}::{qual}::{name}")
                 };
-                for (i, info) in self.ccpp_visible(file_idx, with_own(), name) {
+                for (i, info) in self.ccpp_visible(file_idx, &reachable, true, name) {
                     if info.qualified_name == expected {
                         exact.push(i);
                     }
@@ -261,7 +254,7 @@ impl<'a> ResolverCtx<'a> {
             }
             if exact.is_empty() {
                 let qual_leaf = qual.rsplit("::").next().unwrap_or(qual);
-                for (i, info) in self.ccpp_visible(file_idx, with_own(), name) {
+                for (i, info) in self.ccpp_visible(file_idx, &reachable, true, name) {
                     let is_method = info.kind == SymbolKind::Method;
                     if (is_method && info.container.as_deref() == Some(qual_leaf))
                         || (!is_method && info.module_scope == qual)
@@ -273,13 +266,18 @@ impl<'a> ResolverCtx<'a> {
             }
         }
 
-        if !exact.is_empty() {
-            ImportLookup::Matched(tag_matches(exact, Confidence::Exact))
-        } else if usings.std_symbol {
-            ImportLookup::ExternalImport
-        } else {
-            ImportLookup::NotImported
-        }
+        lookup_result(exact, usings.std_symbol)
+    }
+}
+
+/// `Matched` when `hits` is non-empty, else `ExternalImport` for a `using std::name;`, else `NotImported`.
+fn lookup_result(hits: Vec<usize>, std_symbol: bool) -> ImportLookup {
+    if !hits.is_empty() {
+        ImportLookup::Matched(tag_matches(hits, Confidence::Exact))
+    } else if std_symbol {
+        ImportLookup::ExternalImport
+    } else {
+        ImportLookup::NotImported
     }
 }
 
