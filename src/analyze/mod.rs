@@ -331,13 +331,9 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
         return None;
     }
 
-    let source = match fs::read_to_string(root.join(&file.path)) {
-        Ok(src) => src,
-        Err(err) => {
-            warn(format!("cannot read '{}': {err}", file.path));
-            return None;
-        }
-    };
+    let source = fs::read_to_string(root.join(&file.path))
+        .map_err(|err| warn(format!("cannot read '{}': {err}", file.path)))
+        .ok()?;
 
     let mut parser = Parser::new();
     let is_cpp = file.language == Language::Cpp;
@@ -352,14 +348,16 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
         }
     }
 
-    if let Err(err) = parser.set_language(&extractor.ts_language()) {
-        warn(format!(
-            "cannot load {} grammar for '{}': {err}",
-            file.language.as_str(),
-            file.path
-        ));
-        return None;
-    }
+    parser
+        .set_language(&extractor.ts_language())
+        .map_err(|err| {
+            let language = file.language.as_str();
+            warn(format!(
+                "cannot load {language} grammar for '{}': {err}",
+                file.path
+            ))
+        })
+        .ok()?;
     let Some(tree) = parser.parse(&source, None) else {
         warn(format!("tree-sitter failed to parse '{}'", file.path));
         return None;
@@ -476,25 +474,20 @@ fn export_macro_ranges(line: &[u8]) -> Vec<Range<usize>> {
             i += 1;
             continue;
         }
-        match export_macros_before_name(line, after_keyword) {
-            Some((macros, name_end)) => {
-                ranges.extend(macros);
-                i = name_end;
-            }
-            None => i = after_keyword,
-        }
+        i = export_macros_before_name(line, after_keyword, &mut ranges).unwrap_or(after_keyword);
     }
     ranges
 }
 
 /// Reads up to three tokens after a class keyword (`[MACRO1] [MACRO2] ClassName`), so an
 /// all-caps class name like `class MY_API URL {` is the class name rather than a second macro.
-/// Returns the macro token ranges to blank and the end of the class name when the name is
-/// followed by something that can continue a class head.
+/// When the name is followed by something that can continue a class head, pushes the macro
+/// token ranges to blank onto `blank` and returns the end of the class name.
 fn export_macros_before_name(
     line: &[u8],
     after_keyword: usize,
-) -> Option<(Vec<Range<usize>>, usize)> {
+    blank: &mut Vec<Range<usize>>,
+) -> Option<usize> {
     let mut tokens: Vec<Range<usize>> = Vec::new();
     let mut last_has_parens = false;
     let mut end = after_keyword;
@@ -528,7 +521,10 @@ fn export_macros_before_name(
     let continues = line
         .get(after_name)
         .is_none_or(|b| matches!(b, b'{' | b':' | b';' | b'<' | b'/'));
-    (continues || final_keyword).then_some((tokens, name.end))
+    (continues || final_keyword).then(|| {
+        blank.extend(tokens);
+        name.end
+    })
 }
 
 /// End of the balanced `(...)` starting at `open`. The scan is bounded so repeated unclosed
