@@ -294,6 +294,36 @@ run_test("init commands :Viz, :VizCursor, :VizRefresh, get_last_index, and cance
   cleanup_dir(tmp)
 end)
 
+run_test("config setup warns once per unknown or invalid option and uses the default", function()
+  local warnings, notify = {}, vim.notify
+  vim.notify = function(msg) warnings[#warnings + 1] = msg end
+  local cfg = config.setup({
+    cache = "no",
+    keymaps = { close = 5, jump = { "<CR>", "o" }, jumpp = "x" },
+    lsp_timout_ms = 3,
+    window = { width = -5, border = "bold", tree_ratio = 0.5 },
+    root_markers = { 1, ".git" },
+  })
+  vim.notify = notify
+  assert_eq(cfg.cache, true, "invalid boolean falls back")
+  assert_eq(cfg.keymaps.close, config.defaults.keymaps.close, "invalid keymap falls back")
+  assert_eq(cfg.keymaps.jump, { "<CR>", "o" }, "valid key list is kept")
+  assert_eq(cfg.window.tree_ratio, 0.5, "valid nested option is kept")
+  assert_eq(cfg.window.border, "bold", "border is left to the UI")
+  assert_eq(cfg.root_markers, { ".git" }, "bad markers dropped")
+  assert_eq(#warnings, 6, "one warning per bad option: " .. vim.inspect(warnings))
+  for _, name in ipairs({ "'cache'", "'keymaps.close'", "'keymaps.jumpp'", "'lsp_timout_ms'", "'window.width'", "'root_markers'" }) do
+    assert(vim.iter(warnings):any(function(w) return w:find(name, 1, true) end), "no warning naming " .. name)
+  end
+
+  warnings = {}
+  vim.notify = function(msg) warnings[#warnings + 1] = msg end
+  config.setup({ lsp = false, window = { width = 0.5 }, keymaps = { close = "q" }, bin = "viz" })
+  vim.notify = notify
+  assert_eq(warnings, {}, "valid options do not warn")
+  config.setup({})
+end)
+
 run_test("get_last_index follows the modal's index after an in-place refresh", function()
   local tmp = make_temp_dir("last_index")
   vim.fn.mkdir(tmp .. "/.git", "p")

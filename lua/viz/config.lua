@@ -47,8 +47,54 @@ local function clamp(val, lo, hi, fallback)
   return math.min(math.max(val, lo), hi)
 end
 
-local function positive_or(val, fallback)
-  return type(val) == "number" and val > 0 and val or fallback
+local function is(kind)
+  return function(v)
+    return type(v) == kind
+  end
+end
+
+local function positive(v)
+  return type(v) == "number" and v > 0
+end
+
+--- A key string or a non-empty list of key strings.
+local function keys(v)
+  v = type(v) == "table" and v or { v }
+  return #v > 0 and vim.islist(v) and vim.iter(v):all(function(k) return type(k) == "string" and k ~= "" end)
+end
+
+-- Every accepted option and its validator; nested tables mirror `defaults`. Unknown or invalid
+-- options are reported by `setup` and dropped, so the default applies. `border` is the UI's to check.
+local schema = {
+  bin = is("string"),
+  cache = is("boolean"),
+  show_external = is("boolean"),
+  lsp = is("boolean"),
+  lsp_timeout_ms = is("number"),
+  scan_timeout_ms = is("number"),
+  root_markers = is("table"),
+  window = { width = positive, height = positive, tree_ratio = is("number"), border = function() return true end },
+  keymaps = vim.tbl_map(function() return keys end, M.defaults.keymaps),
+}
+
+local function warn(msg)
+  vim.notify("viz: " .. msg, vim.log.levels.WARN)
+end
+
+--- Drop (and warn about) every entry of `opts` that `spec` does not accept.
+local function validate(opts, spec, prefix)
+  for key, val in pairs(opts) do
+    local check = spec[key]
+    if check == nil then
+      warn("unknown option '" .. prefix .. key .. "'")
+      opts[key] = nil
+    elseif type(check) == "table" and type(val) == "table" then
+      validate(val, check, prefix .. key .. ".")
+    elseif type(check) == "table" or not check(val) then
+      warn("invalid option '" .. prefix .. key .. "'; using the default")
+      opts[key] = nil
+    end
+  end
 end
 
 --- Keep the non-empty string markers; fall back to the defaults when none remain.
@@ -64,32 +110,21 @@ end
 
 local function sanitize(cfg)
   local d = M.defaults
-  for _, key in ipairs({ "cache", "show_external", "lsp" }) do
-    if type(cfg[key]) ~= "boolean" then
-      cfg[key] = d[key]
-    end
-  end
   cfg.lsp_timeout_ms = clamp(cfg.lsp_timeout_ms, 50, 30000, d.lsp_timeout_ms)
   cfg.scan_timeout_ms = clamp(cfg.scan_timeout_ms, 500, 300000, d.scan_timeout_ms)
-
-  cfg.root_markers = M.clean_markers(cfg.root_markers)
-
-  if type(cfg.window) ~= "table" then
-    cfg.window = vim.deepcopy(d.window)
-  end
-  cfg.window.width = positive_or(cfg.window.width, d.window.width)
-  cfg.window.height = positive_or(cfg.window.height, d.window.height)
   cfg.window.tree_ratio = clamp(cfg.window.tree_ratio, 0.15, 0.85, d.window.tree_ratio)
-
-  if type(cfg.keymaps) ~= "table" then
-    cfg.keymaps = vim.deepcopy(d.keymaps)
-  end
   return cfg
 end
 
 function M.setup(opts)
-  local user_opts = type(opts) == "table" and opts or {}
+  local user_opts = vim.deepcopy(type(opts) == "table" and opts or {})
+  validate(user_opts, schema, "")
+  local markers = user_opts.root_markers
+  if markers and not vim.deep_equal(M.clean_markers(markers), markers) then
+    warn("ignoring entries of 'root_markers' that are not non-empty strings")
+  end
   active = sanitize(vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), user_opts))
+  active.root_markers = M.clean_markers(active.root_markers)
   return active
 end
 
