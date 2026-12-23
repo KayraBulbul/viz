@@ -86,7 +86,7 @@ impl Project {
             return graph;
         }
 
-        let (nodes, edges, entry_points) =
+        let (nodes, edges, entry_points, complete) =
             analyze::analyze_files(&self.root, &self.files, &self.rust_crates);
         let graph = Graph {
             version: SCHEMA_VERSION,
@@ -100,7 +100,8 @@ impl Project {
             entry_points,
         };
 
-        if let Some(cache_file) = &self.cache_file {
+        // A file that could not be read or parsed may succeed next time, so do not freeze the gap.
+        if let Some(cache_file) = self.cache_file.as_ref().filter(|_| complete) {
             if let Err(err) = cache::save(cache_file, &graph, &self.manifest_fp) {
                 walker::warn(format_args!(
                     "failed to write cache '{}': {err}",
@@ -200,6 +201,30 @@ mod tests {
         let invalidated = scan_project(project.path(), &opts).expect("invalidated scan");
         assert_eq!(invalidated.files.len(), 2);
         assert!(!invalidated.nodes.iter().any(|n| n.id == "sentinel::hit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_with_unreadable_file_is_not_cached() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = TempDir::new().expect("project dir");
+        let cache_dir = TempDir::new().expect("cache dir");
+        fs::write(project.path().join("a.py"), "def a(): pass\n").expect("write a.py");
+        let b = project.path().join("b.py");
+        fs::write(&b, "def b(): pass\n").expect("write b.py");
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o000)).expect("chmod");
+        if fs::read(&b).is_ok() {
+            return; // permissions are not enforced (e.g. running as root)
+        }
+        let opts = ScanOptions {
+            use_cache: true,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+        };
+
+        assert_eq!(scan_project(project.path(), &opts).unwrap().nodes.len(), 1);
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o644)).expect("chmod back");
+        assert_eq!(scan_project(project.path(), &opts).unwrap().nodes.len(), 2);
     }
 
     #[test]

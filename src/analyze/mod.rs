@@ -132,12 +132,17 @@ pub fn analyze_files(
     root: &Path,
     files: &[FileInfo],
     rust_ws: &RustWorkspaceInfo,
-) -> (Vec<Node>, Vec<Edge>, Vec<String>) {
+) -> (Vec<Node>, Vec<Edge>, Vec<String>, bool) {
     // Parallel collection keeps file order, so warnings print sorted by path.
     let results: Vec<_> = files
         .par_iter()
         .map(|file| parse_single_file(root, file))
         .collect();
+    // Oversized files are skipped for good, but a read or parse failure may be transient.
+    let complete = files
+        .iter()
+        .zip(&results)
+        .all(|(file, result)| result.is_ok() || file.size > MAX_FILE_BYTES);
     let mut extracted = Vec::with_capacity(results.len());
     for result in results {
         match result {
@@ -147,7 +152,8 @@ pub fn analyze_files(
     }
 
     extracted.sort_by(|a, b| a.path.cmp(&b.path));
-    resolver::resolve_graph(&extracted, rust_ws)
+    let (nodes, edges, entry_points) = resolver::resolve_graph(&extracted, rust_ws);
+    (nodes, edges, entry_points, complete)
 }
 
 /// Discovers Cargo package/`[lib]` names, manifest directories, and a deterministic cache fingerprint.
