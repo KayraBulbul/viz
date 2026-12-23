@@ -8,6 +8,9 @@ use tree_sitter::{Node, Tree};
 
 pub struct RustExtractor;
 
+/// Enclosing scopes kept in a qualified name, so deep nesting does not make output quadratic.
+const MAX_QUALIFIED_SCOPES: usize = 12;
+
 /// Call targets longer than this are labeled by the callee name anyway, so long method chains
 /// do not copy their whole receiver into every call.
 const MAX_TARGET_LEN: usize = 256;
@@ -197,7 +200,8 @@ impl<'a> ExtractCtx<'a> {
         let qualified_name = if self.scopes.is_empty() {
             name.to_string()
         } else {
-            format!("{}::{name}", self.scopes.join("::"))
+            let start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
+            format!("{}::{name}", self.scopes[start..].join("::"))
         };
         let body_start = node
             .child_by_field_name("body")

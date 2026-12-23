@@ -4847,3 +4847,30 @@ fn long_method_chains_do_not_copy_the_receiver_into_every_call() {
     assert_eq!(find("y").raw_target, "self.x.y");
     assert_eq!(find("bar").raw_target, "foo().bar");
 }
+
+#[test]
+fn deeply_nested_functions_cap_the_qualified_name() {
+    let depth = 300;
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.rs"),
+        format!("{}g(){}", "fn f(){".repeat(depth), "}".repeat(depth)),
+    )
+    .expect("write a.rs");
+    let py: String = (0..depth)
+        .map(|i| format!("{}def f():\n", " ".repeat(i)))
+        .collect();
+    fs::write(
+        dir.path().join("a.py"),
+        format!("{py}{}pass\n", " ".repeat(depth)),
+    )
+    .expect("write a.py");
+
+    let graph = scan_no_cache(&dir);
+    let local: Vec<_> = graph.nodes.iter().filter(|n| !n.external).collect();
+    assert_eq!(local.len(), 2 * depth);
+    let longest = local.iter().map(|n| n.qualified_name.len()).max().unwrap();
+    assert!(longest < 100, "qualified name of {longest} bytes");
+    let ids: std::collections::HashSet<_> = graph.nodes.iter().map(|n| &n.id).collect();
+    assert_eq!(ids.len(), graph.nodes.len(), "node ids must stay unique");
+}

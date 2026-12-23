@@ -6,6 +6,9 @@ use crate::schema::{Language, SymbolKind};
 use std::collections::HashMap;
 use tree_sitter::{Node, Tree};
 
+/// Enclosing scopes kept in a qualified name, so deep nesting does not make output quadratic.
+const MAX_QUALIFIED_SCOPES: usize = 12;
+
 /// Receiver/target text longer than this is not copied into a call, so long method chains stay linear.
 const MAX_TARGET_LEN: usize = 256;
 
@@ -116,7 +119,8 @@ impl<'a> ExtractCtx<'a> {
         let qualified_name = if self.scopes.is_empty() {
             name.to_string()
         } else {
-            format!("{}.{name}", self.scopes.join("."))
+            let start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
+            format!("{}.{name}", self.scopes[start..].join("."))
         };
         let body_start = node
             .child_by_field_name("body")
