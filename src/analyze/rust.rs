@@ -408,7 +408,9 @@ impl<'a> ExtractCtx<'a> {
                 if curr.kind() != "identifier" {
                     continue;
                 }
-                let is_macro = children.get(i + 1).is_some_and(|n| text(*n, source) == "!")
+                let is_macro = children
+                    .get(i + 1)
+                    .is_some_and(|n| node_text(*n, source) == "!")
                     && children
                         .get(i + 2)
                         .is_some_and(|n| n.kind() == "token_tree");
@@ -420,7 +422,8 @@ impl<'a> ExtractCtx<'a> {
                     continue;
                 }
 
-                let is_method_call = !is_macro && i >= 1 && text(children[i - 1], source) == ".";
+                let is_method_call =
+                    !is_macro && i >= 1 && node_text(children[i - 1], source) == ".";
                 let (qualifier, raw_target) = if is_method_call {
                     let receiver = i.checked_sub(2).map(|j| children[j]).and_then(|prev| {
                         let prev_text = text(prev, source);
@@ -486,8 +489,9 @@ fn new_call(
 }
 
 /// True if the identifier at `ident_idx` is followed by `(..)`, optionally after a turbofish.
+/// Punctuation is compared untrimmed: odd Unicode whitespace becomes part of an ERROR node.
 fn followed_by_call_parens(children: &[Node<'_>], ident_idx: usize, source: &str) -> bool {
-    let token = |j: usize| children.get(j).map_or("", |n| text(*n, source));
+    let token = |j: usize| children.get(j).map_or("", |n| node_text(*n, source));
     let is_paren_group = |j: usize| {
         children
             .get(j)
@@ -518,7 +522,7 @@ fn followed_by_call_parens(children: &[Node<'_>], ident_idx: usize, source: &str
 fn preceding_path(children: &[Node<'_>], ident_idx: usize, source: &str) -> Option<String> {
     let mut segments: Vec<&str> = Vec::new();
     let mut cursor = ident_idx;
-    while cursor >= 2 && text(children[cursor - 1], source) == "::" {
+    while cursor >= 2 && node_text(children[cursor - 1], source) == "::" {
         let segment = children[cursor - 2];
         let segment_text = text(segment, source);
         let is_path_segment = matches!(
