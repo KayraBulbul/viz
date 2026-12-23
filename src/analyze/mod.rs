@@ -133,10 +133,18 @@ pub fn analyze_files(
     files: &[FileInfo],
     rust_ws: &RustWorkspaceInfo,
 ) -> (Vec<Node>, Vec<Edge>, Vec<String>) {
-    let mut extracted: Vec<ExtractedFile> = files
+    // Parallel collection keeps file order, so warnings print sorted by path.
+    let results: Vec<_> = files
         .par_iter()
-        .filter_map(|file| parse_single_file(root, file))
+        .map(|file| parse_single_file(root, file))
         .collect();
+    let mut extracted = Vec::with_capacity(results.len());
+    for result in results {
+        match result {
+            Ok(file) => extracted.push(file),
+            Err(msg) => warn(msg),
+        }
+    }
 
     extracted.sort_by(|a, b| a.path.cmp(&b.path));
     resolver::resolve_graph(&extracted, rust_ws)
@@ -321,30 +329,28 @@ fn parse_cargo_crate_names(content: &str) -> Vec<String> {
     names
 }
 
-fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
-    let extractor = extractor_for(file.language)?;
+fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, String> {
+    let extractor =
+        extractor_for(file.language).ok_or_else(|| format!("no extractor for {}", file.path))?;
     if file.size > MAX_FILE_BYTES {
-        warn(format!(
+        return Err(format!(
             "skipping '{}' ({} bytes exceeds {} byte limit)",
             file.path, file.size, MAX_FILE_BYTES
         ));
-        return None;
     }
 
     let source = fs::read_to_string(root.join(&file.path))
-        .map_err(|err| warn(format!("cannot read '{}': {err}", file.path)))
-        .ok()?;
+        .map_err(|err| format!("cannot read '{}': {err}", file.path))?;
 
     let mut parser = Parser::new();
     let is_cpp = file.language == Language::Cpp;
     let is_dot_h = file.language == Language::C && file.path.to_ascii_lowercase().ends_with(".h");
     if is_cpp || (is_dot_h && looks_like_cpp_header(&source)) {
         if let Some((_, ext)) = extract_cpp_best(&file.path, &source, file.language, &mut parser) {
-            return Some(ext);
+            return Ok(ext);
         }
         if is_cpp {
-            warn(format!("tree-sitter failed to parse '{}'", file.path));
-            return None;
+            return Err(format!("tree-sitter failed to parse '{}'", file.path));
         }
     }
 
@@ -352,16 +358,11 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
         .set_language(&extractor.ts_language())
         .map_err(|err| {
             let language = file.language.as_str();
-            warn(format!(
-                "cannot load {language} grammar for '{}': {err}",
-                file.path
-            ))
-        })
-        .ok()?;
-    let Some(tree) = parser.parse(&source, None) else {
-        warn(format!("tree-sitter failed to parse '{}'", file.path));
-        return None;
-    };
+            format!("cannot load {language} grammar for '{}': {err}", file.path)
+        })?;
+    let tree = parser
+        .parse(&source, None)
+        .ok_or_else(|| format!("tree-sitter failed to parse '{}'", file.path))?;
 
     // `.h` headers that didn't trip the C++ heuristic may still fail C parsing (e.g. macros,
     // templates, or C++ syntax); fall back to C++ when C++ parses with fewer errors.
@@ -373,12 +374,12 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
             if !cpp_root.has_error()
                 || count_tree_errors(cpp_root) < count_tree_errors(tree.root_node())
             {
-                return Some(cpp_ext);
+                return Ok(cpp_ext);
             }
         }
     }
 
-    Some(extractor.extract(&file.path, &source, &tree))
+    Ok(extractor.extract(&file.path, &source, &tree))
 }
 
 /// Parses C++ source with `sanitize_cpp_macros`, and when sanitization modifies the file,
