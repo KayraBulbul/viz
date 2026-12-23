@@ -4,7 +4,7 @@ pub mod schema;
 pub mod walker;
 
 use crate::schema::{Graph, SCHEMA_VERSION};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,63 +36,51 @@ pub fn scan_project(path: &Path, options: &ScanOptions) -> io::Result<Graph> {
             format!("path is not a directory: {}", root.display()),
         ));
     }
-
-    let root_str = root
-        .to_str()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("root path is not valid UTF-8: {}", root.display()),
-            )
-        })?
-        .to_string();
+    let Some(root_str) = root.to_str().map(str::to_owned) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("root path is not valid UTF-8: {}", root.display()),
+        ));
+    };
 
     let files = walker::collect_files(&root)?;
     let (rust_crates, manifest_fp) = analyze::discover_rust_crates(&root, &files);
 
-    let cache_path = if options.use_cache {
-        options
-            .cache_dir
-            .clone()
-            .or_else(cache::default_cache_dir)
-            .map(|dir| cache::cache_path_for(&root, &dir))
-    } else {
-        None
-    };
+    let cache_file = options
+        .cache_dir
+        .clone()
+        .or_else(cache::default_cache_dir)
+        .filter(|_| options.use_cache)
+        .map(|dir| cache::cache_path_for(&root, &dir));
 
-    if let Some(ref cache_file) = cache_path {
-        if let Some(cached) = cache::load_if_fresh(cache_file, &root_str, &files, &manifest_fp) {
-            return Ok(cached);
-        }
+    if let Some(cached) = cache_file
+        .as_deref()
+        .and_then(|file| cache::load_if_fresh(file, &root_str, &files, &manifest_fp))
+    {
+        return Ok(cached);
     }
 
     let (nodes, edges, entry_points) = analyze::analyze_files(&root, &files, &rust_crates);
-
-    let generated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
     let graph = Graph {
         version: SCHEMA_VERSION,
         root: root_str,
-        generated_at,
+        generated_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
         files,
         nodes,
         edges,
         entry_points,
     };
 
-    if let Some(ref cache_file) = cache_path {
+    if let Some(cache_file) = &cache_file {
         if let Err(err) = cache::save(cache_file, &graph, &manifest_fp) {
-            let _ = writeln!(
-                io::stderr(),
-                "viz: warning: failed to write cache '{}': {err}",
+            walker::warn(format_args!(
+                "failed to write cache '{}': {err}",
                 cache_file.display()
-            );
+            ));
         }
     }
-
     Ok(graph)
 }
 
