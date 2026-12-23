@@ -108,59 +108,118 @@ local function append(map, key, item)
   end
 end
 
---- Build fast adjacency and file-line lookup indexes from a decoded `viz` JSON graph.
-function M.index_graph(graph, warnings)
-  if type(graph) ~= "table" then
-    error("invalid graph: expected table")
-  end
+-- Large graphs are indexed in slices of this many items so the async path never blocks the editor.
+local SLICE = 20000
 
+--- Visit `list` in order, yielding the builder coroutine after every `SLICE` items.
+local function each_sliced(list, fn)
+  for i, item in ipairs(list) do
+    fn(item)
+    if i % SLICE == 0 then
+      coroutine.yield()
+    end
+  end
+end
+
+--- Return a table that sorts and caches `raw[key]` the first time `key` is read, so only the
+--- edge lists a user actually opens get sorted.
+local function lazily_sorted(raw, less)
+  return setmetatable({}, {
+    __index = function(t, key)
+      local list = raw[key]
+      if list then
+        table.sort(list, less)
+        t[key] = list
+      end
+      return list
+    end,
+  })
+end
+
+local function node_less(a, b)
+  if a.line ~= b.line then
+    return a.line < b.line
+  end
+  if a.col ~= b.col then
+    return a.col < b.col
+  end
+  if a.end_line ~= b.end_line then
+    return a.end_line < b.end_line
+  end
+  return a.id < b.id
+end
+
+--- Coroutine body of `index_graph`: yields between slices of work, returns the index.
+--- Node and edge tables are normalized in place, so no per-item copies are made.
+local function build_index(graph, warnings)
   local nodes_by_id = {}
   local nodes_by_file = {}
-  local all_project_nodes = {}
-  local outgoing = {}
-  local incoming = {}
+  local raw_out, raw_in = {}, {}
 
-  for _, raw in ipairs(as_table(graph.nodes)) do
-    if type(raw) == "table" and type(raw.id) == "string" then
-      local node = {
-        id = raw.id,
-        name = raw.name or raw.id,
-        qualified_name = raw.qualified_name or raw.name or raw.id,
-        kind = raw.kind or "function",
-        file = raw.file,
-        line = tonumber(raw.line) or 0,
-        end_line = tonumber(raw.end_line) or tonumber(raw.line) or 0,
-        col = tonumber(raw.col) or 0,
-        signature = raw.signature or "",
-        is_entry_point = raw.is_entry_point == true,
-        external = raw.external == true,
-      }
+  each_sliced(as_table(graph.nodes), function(node)
+    if type(node) == "table" and type(node.id) == "string" then
+      node.name = node.name or node.id
+      node.qualified_name = node.qualified_name or node.name
+      node.kind = node.kind or "function"
+      node.line = tonumber(node.line) or 0
+      node.end_line = tonumber(node.end_line) or node.line
+      node.col = tonumber(node.col) or 0
+      node.signature = node.signature or ""
+      node.is_entry_point = node.is_entry_point == true
+      node.external = node.external == true
       nodes_by_id[node.id] = node
       if not node.external and type(node.file) == "string" and node.file ~= "" then
         append(nodes_by_file, node.file, node)
-        all_project_nodes[#all_project_nodes + 1] = node
       end
+    end
+  end)
+
+  -- `all_project_nodes` is the per-file lists in file order (`lsp.lua` appends to it later).
+  local files, all_project_nodes = {}, {}
+  for file in pairs(nodes_by_file) do
+    files[#files + 1] = file
+  end
+  table.sort(files)
+  local yielded_at = 0
+  for _, file in ipairs(files) do
+    local list = nodes_by_file[file]
+    table.sort(list, node_less)
+    vim.list_extend(all_project_nodes, list)
+    if #all_project_nodes - yielded_at >= SLICE then
+      yielded_at = #all_project_nodes
+      coroutine.yield()
     end
   end
 
-  for _, list in pairs(nodes_by_file) do
-    table.sort(list, function(a, b)
-      if a.line ~= b.line then
-        return a.line < b.line
-      end
-      if a.col ~= b.col then
-        return a.col < b.col
-      end
-      if a.end_line ~= b.end_line then
-        return a.end_line < b.end_line
-      end
-      return a.id < b.id
-    end)
-  end
+  each_sliced(as_table(graph.edges), function(edge)
+    if type(edge) == "table" and nodes_by_id[edge.caller_id] and nodes_by_id[edge.callee_id] then
+      edge.file = edge.file or ""
+      edge.line = tonumber(edge.line) or 0
+      edge.col = tonumber(edge.col) or 0
+      edge.confidence = edge.confidence or "heuristic"
+      edge.source = "treesitter"
+      append(raw_out, edge.caller_id, edge)
+      append(raw_in, edge.callee_id, edge)
+    end
+  end)
 
-  table.sort(all_project_nodes, function(a, b)
-    if a.file ~= b.file then
-      return a.file < b.file
+  local outgoing = lazily_sorted(raw_out, function(a, b)
+    if a.line ~= b.line then
+      return a.line < b.line
+    end
+    if a.col ~= b.col then
+      return a.col < b.col
+    end
+    local qa, qb = nodes_by_id[a.callee_id].qualified_name, nodes_by_id[b.callee_id].qualified_name
+    if qa ~= qb then
+      return qa < qb
+    end
+    return a.callee_id < b.callee_id
+  end)
+  local incoming = lazily_sorted(raw_in, function(a, b)
+    local fa, fb = nodes_by_id[a.caller_id].file or "", nodes_by_id[b.caller_id].file or ""
+    if fa ~= fb then
+      return fa < fb
     end
     if a.line ~= b.line then
       return a.line < b.line
@@ -168,64 +227,17 @@ function M.index_graph(graph, warnings)
     if a.col ~= b.col then
       return a.col < b.col
     end
-    return a.id < b.id
+    return a.caller_id < b.caller_id
   end)
-
-  for _, raw in ipairs(as_table(graph.edges)) do
-    if type(raw) == "table" and nodes_by_id[raw.caller_id] and nodes_by_id[raw.callee_id] then
-      local edge = {
-        caller_id = raw.caller_id,
-        callee_id = raw.callee_id,
-        file = raw.file or "",
-        line = tonumber(raw.line) or 0,
-        col = tonumber(raw.col) or 0,
-        confidence = raw.confidence or "heuristic",
-        source = "treesitter",
-      }
-      append(outgoing, edge.caller_id, edge)
-      append(incoming, edge.callee_id, edge)
-    end
-  end
-
-  for _, list in pairs(outgoing) do
-    table.sort(list, function(a, b)
-      if a.line ~= b.line then
-        return a.line < b.line
-      end
-      if a.col ~= b.col then
-        return a.col < b.col
-      end
-      local qa, qb = nodes_by_id[a.callee_id].qualified_name, nodes_by_id[b.callee_id].qualified_name
-      if qa ~= qb then
-        return qa < qb
-      end
-      return a.callee_id < b.callee_id
-    end)
-  end
-  for _, list in pairs(incoming) do
-    table.sort(list, function(a, b)
-      local fa, fb = nodes_by_id[a.caller_id].file or "", nodes_by_id[b.caller_id].file or ""
-      if fa ~= fb then
-        return fa < fb
-      end
-      if a.line ~= b.line then
-        return a.line < b.line
-      end
-      if a.col ~= b.col then
-        return a.col < b.col
-      end
-      return a.caller_id < b.caller_id
-    end)
-  end
 
   local entry_points = {}
   local seen_ep = {}
-  for _, ep_id in ipairs(as_table(graph.entry_points)) do
+  each_sliced(as_table(graph.entry_points), function(ep_id)
     if nodes_by_id[ep_id] and not seen_ep[ep_id] then
       seen_ep[ep_id] = true
       entry_points[#entry_points + 1] = ep_id
     end
-  end
+  end)
 
   return {
     graph = graph,
@@ -241,6 +253,19 @@ function M.index_graph(graph, warnings)
     entry_points = entry_points,
     warnings = warnings or {},
   }
+end
+
+--- Build fast adjacency and file-line lookup indexes from a decoded `viz` JSON graph.
+function M.index_graph(graph, warnings)
+  if type(graph) ~= "table" then
+    error("invalid graph: expected table")
+  end
+  local step = coroutine.wrap(build_index)
+  local index = step(graph, warnings)
+  while not index do
+    index = step()
+  end
+  return index
 end
 
 --- Lexicographic comparison of two equally long rank arrays.
@@ -319,7 +344,7 @@ local function parse_stderr_warnings(stderr)
   return warnings
 end
 
---- Turn a finished `viz scan` process into `err, index`.
+--- Turn a finished `viz scan` process into `err, decoded_graph`.
 local function parse_result(res, timeout_ms)
   if res.code == 124 then
     return "viz scan timed out after " .. timeout_ms .. "ms"
@@ -353,11 +378,28 @@ local function parse_result(res, timeout_ms)
     end
   end
 
-  local ok_idx, index = pcall(M.index_graph, decoded, parse_stderr_warnings(res.stderr))
-  if not ok_idx then
-    return "failed to index viz graph: " .. truncate_msg(tostring(index))
+  return nil, decoded
+end
+
+--- Asynchronous `index_graph`: `done(err, index)` runs after the slices, one per event-loop tick.
+local function index_graph_async(handle, graph, warnings, done)
+  local step = coroutine.wrap(build_index)
+  local args = { graph, warnings }
+  local function tick()
+    if handle.cancelled then
+      return
+    end
+    local ok, index = pcall(step, unpack(args))
+    args = {}
+    if not ok then
+      done("failed to index viz graph: " .. truncate_msg(tostring(index)))
+    elseif index then
+      done(nil, index)
+    else
+      vim.schedule(tick)
+    end
   end
-  return nil, index
+  tick()
 end
 
 local function fail(callback, msg)
@@ -413,8 +455,12 @@ function M.scan(opts, callback)
   local ok, proc_or_err = pcall(vim.system, cmd, { text = true, timeout = timeout_ms }, function(res)
     vim.schedule(function()
       if not handle.cancelled then
-        local err, index = parse_result(res, timeout_ms)
-        callback(err, index)
+        local err, graph = parse_result(res, timeout_ms)
+        if err then
+          callback(err)
+        else
+          index_graph_async(handle, graph, parse_stderr_warnings(res.stderr), callback)
+        end
       end
     end)
   end)

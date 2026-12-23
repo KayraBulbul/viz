@@ -294,6 +294,35 @@ run_test("init commands :Viz, :VizCursor, :VizRefresh, get_last_index, and cance
   cleanup_dir(tmp)
 end)
 
+run_test("cli index_graph sorts per-file nodes eagerly and edge lists lazily on first read", function()
+  local function node(file, name, line, col)
+    return { id = file .. "::" .. name, name = name, file = file, line = line, col = col }
+  end
+  local idx = cli.index_graph({
+    version = 1,
+    root = "/proj",
+    nodes = { node("b.py", "z", 9, 1), node("a.py", "y", 5, 1), node("a.py", "x", 2, 1), node("b.py", "w", 3, 1), { id = "ext::p", external = true } },
+    edges = {
+      { caller_id = "a.py::y", callee_id = "b.py::z", file = "a.py", line = 7, col = 1 },
+      { caller_id = "a.py::y", callee_id = "a.py::x", file = "a.py", line = 6, col = 1 },
+      { caller_id = "b.py::z", callee_id = "a.py::x", file = "b.py", line = 10, col = 1 },
+      { caller_id = "b.py::w", callee_id = "a.py::x", file = "b.py", line = 4, col = 1 },
+      { caller_id = "a.py::y", callee_id = "missing", line = 1 },
+    },
+    entry_points = { "a.py::y", "a.py::y", "missing" },
+  })
+  local ids = vim.tbl_map(function(n) return n.id end, idx.all_project_nodes)
+  assert_eq(ids, { "a.py::x", "a.py::y", "b.py::w", "b.py::z" }, "all_project_nodes order")
+  assert_eq(vim.tbl_map(function(n) return n.id end, idx.nodes_by_file["b.py"]), { "b.py::w", "b.py::z" }, "per-file order")
+  assert_eq(idx.entry_points, { "a.py::y" }, "entry points deduped and filtered")
+
+  assert(rawget(idx.outgoing, "a.py::y") == nil, "edge lists are not sorted before they are read")
+  assert_eq(vim.tbl_map(function(e) return e.callee_id end, idx.outgoing["a.py::y"]), { "a.py::x", "b.py::z" }, "outgoing sorted by line")
+  assert_eq(vim.tbl_map(function(e) return e.caller_id end, idx.incoming["a.py::x"]), { "a.py::y", "b.py::w", "b.py::z" }, "incoming sorted by caller file, line")
+  assert(idx.outgoing["a.py::y"][1].source == "treesitter" and idx.outgoing["a.py::y"][1].confidence == "heuristic", "edges are normalized")
+  assert(idx.outgoing["a.py::x"] == nil and idx.incoming["missing"] == nil, "missing lists stay nil")
+end)
+
 -- ============================================================================
 -- Suite 3: Pure call tree engine
 -- ============================================================================
