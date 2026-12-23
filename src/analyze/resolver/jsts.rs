@@ -1,32 +1,40 @@
 use super::*;
+use std::borrow::Cow;
+
+/// One step from a lookup in a file into the file an import or re-export points to.
+struct Hop<'n> {
+    /// `None` when the import names an external package.
+    file: Option<usize>,
+    name: &'n str,
+    allow_local_imports: bool,
+    kind: ImportKind,
+}
 
 impl<'a> ResolverCtx<'a> {
+    /// Methods called `method` on `class` in this file, or inherited from its bases
+    /// when the class declares none.
+    fn jsts_class_methods(&self, file_idx: usize, class: &str, method: &str) -> Vec<usize> {
+        let own: Vec<usize> = self
+            .named_in(file_idx, method)
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let info = &self.indexed[i];
+                info.kind == SymbolKind::Method && info.container.as_deref() == Some(class)
+            })
+            .collect();
+        if !own.is_empty() || !self.file_has_class(file_idx, class) {
+            return own;
+        }
+        self.resolve_in_bases(file_idx, LanguageFamily::JsTs, class, method)
+    }
+
     pub(super) fn same_file_jsts_constructor(
         &self,
         file_idx: usize,
         class_name: &str,
     ) -> Vec<usize> {
-        let direct: Vec<usize> = self
-            .named_in(file_idx, "constructor")
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let info = &self.indexed[i];
-                info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name)
-            })
-            .collect();
-        if !direct.is_empty() {
-            return direct;
-        }
-        if self.file_has_class(file_idx, class_name) {
-            return self.resolve_in_bases(
-                file_idx,
-                LanguageFamily::JsTs,
-                class_name,
-                "constructor",
-            );
-        }
-        Vec::new()
+        self.jsts_class_methods(file_idx, class_name, "constructor")
     }
 
     pub(super) fn same_file_jsts_component_class(
@@ -34,26 +42,12 @@ impl<'a> ResolverCtx<'a> {
         file_idx: usize,
         class_name: &str,
     ) -> Vec<usize> {
-        let render: Vec<usize> = self
-            .named_in(file_idx, "render")
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let info = &self.indexed[i];
-                info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name)
-            })
-            .collect();
-        if !render.is_empty() {
-            return render;
+        let render = self.jsts_class_methods(file_idx, class_name, "render");
+        if render.is_empty() {
+            self.same_file_jsts_constructor(file_idx, class_name)
+        } else {
+            render
         }
-        if self.file_has_class(file_idx, class_name) {
-            let inherited_render =
-                self.resolve_in_bases(file_idx, LanguageFamily::JsTs, class_name, "render");
-            if !inherited_render.is_empty() {
-                return inherited_render;
-            }
-        }
-        self.same_file_jsts_constructor(file_idx, class_name)
     }
 
     pub(super) fn resolve_jsts_imports(
@@ -478,8 +472,7 @@ impl<'a> ResolverCtx<'a> {
             (false, true) => "js-sym-loc",
             (false, false) => "js-sym",
         };
-        let key = (file_idx, key_kind.to_string(), name.to_string());
-        if !visited.insert(key) {
+        if !visited.insert((file_idx, key_kind.to_string(), name.to_string())) {
             return PyLookup::NotFound;
         }
 
@@ -525,96 +518,25 @@ impl<'a> ResolverCtx<'a> {
         }
 
         let mut saw_external = false;
-        let file = &self.files[file_idx];
-        for imp in &file.imports {
-            if !imp.is_reexport && !allow_local_imports {
-                continue;
+        self.follow_imports(file_idx, name, allow_local_imports, |hop| {
+            let Some(target) = hop.file else {
+                saw_external = true;
+                return;
+            };
+            match self.resolve_jsts_symbol_in_file(
+                target,
+                hop.name,
+                is_constructor,
+                is_upper_callee,
+                hop.allow_local_imports,
+                depth + 1,
+                visited,
+            ) {
+                PyLookup::Found(hits) => results.extend(hits),
+                PyLookup::ExternalReexport => saw_external = true,
+                PyLookup::NotFound => {}
             }
-            if imp.kind == ImportKind::Symbol && imp.local_name == name {
-                let orig = imp.imported_name.as_deref().unwrap_or(name);
-                if imp.source_hint.is_empty() {
-                    // Same-file alias (`export default Foo;`, `export { foo };`, `export { foo as bar };`).
-                    match self.resolve_jsts_symbol_in_file(
-                        file_idx,
-                        orig,
-                        is_constructor,
-                        is_upper_callee,
-                        true,
-                        depth + 1,
-                        visited,
-                    ) {
-                        PyLookup::Found(hits) => results.extend(hits),
-                        PyLookup::ExternalReexport => saw_external = true,
-                        PyLookup::NotFound => {}
-                    }
-                    continue;
-                }
-                let targets = self.files_matching_jsts_import(file_idx, file, imp);
-                if targets.is_empty() {
-                    saw_external = true;
-                    continue;
-                }
-                for target_fidx in targets {
-                    match self.resolve_jsts_symbol_in_file(
-                        target_fidx,
-                        orig,
-                        is_constructor,
-                        is_upper_callee,
-                        false,
-                        depth + 1,
-                        visited,
-                    ) {
-                        PyLookup::Found(hits) => results.extend(hits),
-                        PyLookup::ExternalReexport => saw_external = true,
-                        PyLookup::NotFound => {}
-                    }
-                }
-            } else if imp.kind == ImportKind::Module && imp.local_name == name {
-                let targets = self.files_matching_jsts_import(file_idx, file, imp);
-                if targets.is_empty() {
-                    saw_external = true;
-                    continue;
-                }
-                for target_fidx in targets {
-                    match self.resolve_jsts_symbol_in_file(
-                        target_fidx,
-                        "default",
-                        is_constructor,
-                        is_upper_callee,
-                        false,
-                        depth + 1,
-                        visited,
-                    ) {
-                        PyLookup::Found(hits) => results.extend(hits),
-                        PyLookup::ExternalReexport => saw_external = true,
-                        PyLookup::NotFound => {}
-                    }
-                }
-            } else if imp.is_reexport && imp.kind == ImportKind::Glob && name != "default" {
-                // `export * from './sub'` or `module.exports = require('./sub')`
-                // (per ESM spec, `export *` does not re-export `default`).
-                let targets = self.files_matching_jsts_import(file_idx, file, imp);
-                if targets.is_empty() {
-                    saw_external = true;
-                    continue;
-                }
-                for target_fidx in targets {
-                    match self.resolve_jsts_symbol_in_file(
-                        target_fidx,
-                        name,
-                        is_constructor,
-                        is_upper_callee,
-                        false,
-                        depth + 1,
-                        visited,
-                    ) {
-                        PyLookup::Found(hits) => results.extend(hits),
-                        PyLookup::ExternalReexport => saw_external = true,
-                        PyLookup::NotFound => {}
-                    }
-                }
-            }
-        }
+        });
         if !results.is_empty() {
             PyLookup::Found(results)
         } else if saw_external {
@@ -637,8 +559,7 @@ impl<'a> ResolverCtx<'a> {
         } else {
             "js-cls"
         };
-        let key = (file_idx, key_kind.to_string(), class_name.to_string());
-        if !visited.insert(key) {
+        if !visited.insert((file_idx, key_kind.to_string(), class_name.to_string())) {
             return Vec::new();
         }
         if self.file_has_class(file_idx, class_name) {
@@ -649,58 +570,23 @@ impl<'a> ResolverCtx<'a> {
         }
 
         let mut results = Vec::new();
-        let file = &self.files[file_idx];
-        for imp in &file.imports {
-            if !imp.is_reexport && !allow_local_imports {
-                continue;
+        self.follow_imports(file_idx, class_name, allow_local_imports, |hop| {
+            if let Some(target) = hop.file {
+                results.extend(self.resolve_jsts_class_in_file(
+                    target,
+                    hop.name,
+                    hop.allow_local_imports,
+                    depth + 1,
+                    visited,
+                ));
             }
-            if imp.kind == ImportKind::Symbol && imp.local_name == class_name {
-                let orig = imp.imported_name.as_deref().unwrap_or(class_name);
-                if imp.source_hint.is_empty() {
-                    results.extend(self.resolve_jsts_class_in_file(
-                        file_idx,
-                        orig,
-                        true,
-                        depth + 1,
-                        visited,
-                    ));
-                    continue;
-                }
-                for target_fidx in self.files_matching_jsts_import(file_idx, file, imp) {
-                    results.extend(self.resolve_jsts_class_in_file(
-                        target_fidx,
-                        orig,
-                        false,
-                        depth + 1,
-                        visited,
-                    ));
-                }
-            } else if imp.kind == ImportKind::Module && imp.local_name == class_name {
-                for target_fidx in self.files_matching_jsts_import(file_idx, file, imp) {
-                    results.extend(self.resolve_jsts_class_in_file(
-                        target_fidx,
-                        "default",
-                        false,
-                        depth + 1,
-                        visited,
-                    ));
-                }
-            } else if imp.is_reexport && imp.kind == ImportKind::Glob && class_name != "default" {
-                for target_fidx in self.files_matching_jsts_import(file_idx, file, imp) {
-                    results.extend(self.resolve_jsts_class_in_file(
-                        target_fidx,
-                        class_name,
-                        false,
-                        depth + 1,
-                        visited,
-                    ));
-                }
-            }
-        }
+        });
         results
     }
 
-    pub(super) fn resolve_jsts_namespace_in_file(
+    /// Files that `ns_name` names as a namespace (`import * as ns`, `export * as ns`, or a
+    /// re-export of one), plus whether an external package hid the answer.
+    fn resolve_jsts_namespace_in_file(
         &self,
         file_idx: usize,
         ns_name: &str,
@@ -713,92 +599,82 @@ impl<'a> ResolverCtx<'a> {
         } else {
             "js-ns"
         };
-        let key = (file_idx, key_kind.to_string(), ns_name.to_string());
-        if !visited.insert(key) || depth >= MAX_REEXPORT_DEPTH {
+        let first_visit = visited.insert((file_idx, key_kind.to_string(), ns_name.to_string()));
+        if !first_visit || depth >= MAX_REEXPORT_DEPTH {
             return (Vec::new(), false);
         }
-        let mut out = Vec::new();
+        let mut out: Vec<usize> = Vec::new();
         let mut saw_external = false;
+        self.follow_imports(file_idx, ns_name, allow_local_imports, |hop| {
+            let found = match (hop.file, hop.kind) {
+                // Unlike symbol lookups, `export * from 'pkg'` does not make a namespace external.
+                (None, ImportKind::Glob) => return,
+                (None, _) => {
+                    saw_external = true;
+                    return;
+                }
+                (Some(target), ImportKind::Module) => vec![target],
+                (Some(target), _) => {
+                    let (found, external) = self.resolve_jsts_namespace_in_file(
+                        target,
+                        hop.name,
+                        hop.allow_local_imports,
+                        depth + 1,
+                        visited,
+                    );
+                    saw_external |= external;
+                    found
+                }
+            };
+            for f in found {
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        });
+        let external = saw_external && out.is_empty();
+        (out, external)
+    }
+
+    /// Calls `visit` for every import or re-export in `file_idx` that can supply `name`.
+    fn follow_imports(
+        &self,
+        file_idx: usize,
+        name: &str,
+        allow_local_imports: bool,
+        mut visit: impl FnMut(Hop),
+    ) {
         let file = &self.files[file_idx];
         for imp in &file.imports {
             if !imp.is_reexport && !allow_local_imports {
                 continue;
             }
-            if imp.kind == ImportKind::Module && imp.local_name == ns_name {
-                let targets = self.files_matching_jsts_import(file_idx, file, imp);
-                if targets.is_empty() {
-                    saw_external = true;
-                } else {
-                    for target_fidx in targets {
-                        if !out.contains(&target_fidx) {
-                            out.push(target_fidx);
-                        }
-                    }
-                }
-            } else if imp.kind == ImportKind::Symbol && imp.local_name == ns_name {
-                let orig = imp.imported_name.as_deref().unwrap_or(ns_name);
-                if imp.source_hint.is_empty() {
-                    let (found, ext) = self.resolve_jsts_namespace_in_file(
-                        file_idx,
-                        orig,
-                        true,
-                        depth + 1,
-                        visited,
-                    );
-                    if ext {
-                        saw_external = true;
-                    }
-                    for f in found {
-                        if !out.contains(&f) {
-                            out.push(f);
-                        }
-                    }
-                } else {
-                    let targets = self.files_matching_jsts_import(file_idx, file, imp);
-                    if targets.is_empty() {
-                        saw_external = true;
-                    } else {
-                        for target_fidx in targets {
-                            let (found, ext) = self.resolve_jsts_namespace_in_file(
-                                target_fidx,
-                                orig,
-                                false,
-                                depth + 1,
-                                visited,
-                            );
-                            if ext {
-                                saw_external = true;
-                            }
-                            for f in found {
-                                if !out.contains(&f) {
-                                    out.push(f);
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if imp.is_reexport && imp.kind == ImportKind::Glob && ns_name != "default" {
-                for target_fidx in self.files_matching_jsts_import(file_idx, file, imp) {
-                    let (found, ext) = self.resolve_jsts_namespace_in_file(
-                        target_fidx,
-                        ns_name,
-                        false,
-                        depth + 1,
-                        visited,
-                    );
-                    if ext {
-                        saw_external = true;
-                    }
-                    for f in found {
-                        if !out.contains(&f) {
-                            out.push(f);
-                        }
-                    }
-                }
+            let (target_name, allow_local) = match imp.kind {
+                // `export default Foo;`, `export { foo as bar };` have no source: same-file alias.
+                ImportKind::Symbol if imp.local_name == name => (
+                    imp.imported_name.as_deref().unwrap_or(name),
+                    imp.source_hint.is_empty(),
+                ),
+                ImportKind::Module if imp.local_name == name => ("default", false),
+                // `export * from './sub'` or `module.exports = require('./sub')`
+                // (per ESM spec, `export *` does not re-export `default`).
+                ImportKind::Glob if imp.is_reexport && name != "default" => (name, false),
+                _ => continue,
+            };
+            let hop = |file| Hop {
+                file,
+                name: target_name,
+                allow_local_imports: allow_local,
+                kind: imp.kind,
+            };
+            let targets = self.import_targets(file_idx, file, imp);
+            if targets.is_empty() {
+                visit(hop(None));
+            }
+            for &target in targets.iter() {
+                visit(hop(Some(target)));
             }
         }
-        let is_ext = saw_external && out.is_empty();
-        (out, is_ext)
     }
 
     pub(super) fn collect_jsts_class_method(
@@ -808,22 +684,24 @@ impl<'a> ResolverCtx<'a> {
         method_name: &str,
         matches: &mut BTreeSet<usize>,
     ) {
-        let mut found = false;
-        for &idx in self.named_in(file_idx, method_name) {
-            let info = &self.indexed[idx];
-            if info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name) {
-                matches.insert(idx);
-                found = true;
-            }
+        matches.extend(self.jsts_class_methods(file_idx, class_name, method_name));
+    }
+
+    /// Project files an import can refer to; the importing file itself when it has no source.
+    fn import_targets(
+        &self,
+        importing_fidx: usize,
+        file: &ExtractedFile,
+        imp: &RawImport,
+    ) -> Cow<'a, [usize]> {
+        if imp.source_hint.is_empty() {
+            return Cow::Owned(vec![importing_fidx]);
         }
-        if !found && self.file_has_class(file_idx, class_name) {
-            matches.extend(self.resolve_in_bases(
-                file_idx,
-                LanguageFamily::JsTs,
-                class_name,
-                method_name,
-            ));
-        }
+        let found = resolve_jsts_specifier(&file.path, &imp.source_hint)
+            .iter()
+            .map(|candidate| self.module_files(LanguageFamily::JsTs, candidate))
+            .find(|files| !files.is_empty());
+        Cow::Borrowed(found.unwrap_or_default())
     }
 
     pub(super) fn files_matching_jsts_import(
@@ -832,16 +710,7 @@ impl<'a> ResolverCtx<'a> {
         file: &ExtractedFile,
         imp: &RawImport,
     ) -> Vec<usize> {
-        if imp.source_hint.is_empty() {
-            return vec![importing_fidx];
-        }
-        for candidate in resolve_jsts_specifier(&file.path, &imp.source_hint) {
-            let files = self.module_files(LanguageFamily::JsTs, &candidate);
-            if !files.is_empty() {
-                return files.to_vec();
-            }
-        }
-        Vec::new()
+        self.import_targets(importing_fidx, file, imp).into_owned()
     }
 }
 
