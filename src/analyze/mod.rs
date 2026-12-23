@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::Path;
 use tree_sitter::Parser;
 
@@ -422,282 +423,210 @@ fn extract_cpp_best(
 fn sanitize_cpp_macros(source: &str) -> Option<String> {
     let bytes = source.as_bytes();
     let mut out: Option<Vec<u8>> = None;
-    let mut pos = 0usize;
-
-    while pos < bytes.len() {
-        let line_start = pos;
-        while pos < bytes.len() && bytes[pos] != b'\n' {
-            pos += 1;
+    let mut line_start = 0;
+    for line in bytes.split(|&b| b == b'\n') {
+        for range in export_macro_ranges(line) {
+            let buf = out.get_or_insert_with(|| bytes.to_vec());
+            buf[line_start + range.start..line_start + range.end].fill(b' ');
         }
-        let line_end = pos;
-        if pos < bytes.len() && bytes[pos] == b'\n' {
-            pos += 1;
-        }
-
-        let line_bytes = &bytes[line_start..line_end];
-
-        // Skip leading whitespace on the line.
-        let mut ws = 0usize;
-        while ws < line_bytes.len() && line_bytes[ws].is_ascii_whitespace() {
-            ws += 1;
-        }
-        if ws >= line_bytes.len() || line_bytes[ws] == b'#' || line_bytes[ws..].starts_with(b"//") {
-            continue;
-        }
-
-        // 1. Standalone `Q_OBJECT` / `Q_GADGET` / `Q_NAMESPACE` (optionally followed by a comment).
-        let qt_len = if line_bytes[ws..].starts_with(b"Q_OBJECT")
-            || line_bytes[ws..].starts_with(b"Q_GADGET")
-        {
-            Some(8)
-        } else if line_bytes[ws..].starts_with(b"Q_NAMESPACE") {
-            Some(11)
-        } else {
-            None
-        };
-        if let Some(mlen) = qt_len {
-            let after_macro = ws + mlen;
-            let mut rest = after_macro;
-            while rest < line_bytes.len() && line_bytes[rest].is_ascii_whitespace() {
-                rest += 1;
-            }
-            if rest >= line_bytes.len()
-                || line_bytes[rest..].starts_with(b"//")
-                || line_bytes[rest..].starts_with(b"/*")
-            {
-                let buf = out.get_or_insert_with(|| bytes.to_vec());
-                for b in &mut buf[(line_start + ws)..(line_start + after_macro)] {
-                    *b = b' ';
-                }
-                continue;
-            }
-        }
-
-        // 2. `class MACRO Name` / `struct MACRO Name` / `union MACRO Name` export macros
-        // (including two consecutive macros or `MACRO(...)` call-like export macros).
-        let mut i = ws;
-        while i < line_bytes.len() {
-            if line_bytes[i..].starts_with(b"//") {
-                break;
-            }
-            let kw_len = if line_bytes[i..].starts_with(b"class") {
-                5
-            } else if line_bytes[i..].starts_with(b"struct") {
-                6
-            } else if line_bytes[i..].starts_with(b"union") {
-                5
-            } else {
-                i += 1;
-                continue;
-            };
-            let prev_ok = i == 0 || !is_c_ident_char(line_bytes[i - 1]);
-            let after_kw = i + kw_len;
-            let next_ws = after_kw < line_bytes.len() && line_bytes[after_kw].is_ascii_whitespace();
-            if !prev_ok || !next_ws {
-                i += 1;
-                continue;
-            }
-
-            // Collect up to 3 tokens (`[MACRO1] [MACRO2] ClassName`), so an all-caps class name
-            // like `class MY_API URL {` or `class MY_API HTTP final : public Base` is recognized
-            // as the final class name rather than swallowed as a second macro.
-            // Each entry is `(start, full_end, is_macro_like, has_parens)`.
-            let mut tokens: Vec<(usize, usize, bool, bool)> = Vec::new();
-            let mut j = after_kw;
-            let mut unclosed_paren = false;
-            for _ in 0..3 {
-                while j < line_bytes.len() && line_bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                let t_start = j;
-                while j < line_bytes.len() && is_c_ident_char(line_bytes[j]) {
-                    j += 1;
-                }
-                let t_ident_end = j;
-                if t_ident_end == t_start {
-                    break;
-                }
-                let ident = &line_bytes[t_start..t_ident_end];
-                if ident == b"final" || ident == b"alignas" {
-                    break;
-                }
-                let is_macro = is_export_macro_bytes(ident);
-                if tokens.is_empty() && !is_macro {
-                    break;
-                }
-                let mut has_parens = false;
-                if is_macro && j < line_bytes.len() && line_bytes[j] == b'(' {
-                    // Bound macro argument scan so repeated unclosed `class AA(` stays O(N).
-                    let limit = (j + 256).min(line_bytes.len());
-                    let mut depth = 0usize;
-                    let mut closed = false;
-                    while j < limit {
-                        if line_bytes[j] == b'(' {
-                            depth += 1;
-                        } else if line_bytes[j] == b')' {
-                            depth = depth.saturating_sub(1);
-                            j += 1;
-                            if depth == 0 {
-                                closed = true;
-                                break;
-                            }
-                            continue;
-                        }
-                        j += 1;
-                    }
-                    if !closed {
-                        unclosed_paren = true;
-                        break;
-                    }
-                    has_parens = true;
-                }
-                tokens.push((t_start, j, is_macro, has_parens));
-                if !is_macro {
-                    break;
-                }
-            }
-
-            if !unclosed_paren && tokens.len() >= 2 {
-                let &(_, name_end, _, last_has_parens) = tokens.last().unwrap();
-                if !last_has_parens {
-                    let mut k = name_end;
-                    while k < line_bytes.len() && line_bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    let final_kw = line_bytes[k..].starts_with(b"final")
-                        && (k + 5 >= line_bytes.len() || !is_c_ident_char(line_bytes[k + 5]));
-                    let after_name_ok = k >= line_bytes.len()
-                        || matches!(line_bytes[k], b'{' | b':' | b';' | b'<' | b'/')
-                        || final_kw;
-                    if after_name_ok {
-                        let buf = out.get_or_insert_with(|| bytes.to_vec());
-                        for &(ms, me, _, _) in &tokens[..tokens.len() - 1] {
-                            for b in &mut buf[(line_start + ms)..(line_start + me)] {
-                                *b = b' ';
-                            }
-                        }
-                        i = name_end;
-                        continue;
-                    }
-                }
-            }
-            i = after_kw;
-        }
+        line_start += line.len() + 1;
     }
-
     out.map(|v| String::from_utf8(v).expect("ASCII space replacement preserves UTF-8"))
 }
 
-fn is_c_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn is_export_macro_bytes(ident: &[u8]) -> bool {
-    if ident.len() < 2 {
-        return false;
+/// Byte ranges within one line that `sanitize_cpp_macros` blanks.
+fn export_macro_ranges(line: &[u8]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let ws = skip(line, 0, u8::is_ascii_whitespace);
+    let rest = &line[ws..];
+    if rest.is_empty() || rest[0] == b'#' || rest.starts_with(b"//") {
+        return ranges;
     }
-    let mut has_upper = false;
-    for &b in ident {
-        if b.is_ascii_uppercase() {
-            has_upper = true;
-        } else if !b.is_ascii_digit() && b != b'_' {
-            return false;
+
+    // Standalone `Q_OBJECT` / `Q_GADGET` / `Q_NAMESPACE`, optionally followed by a comment.
+    if let Some(qt) = ["Q_OBJECT", "Q_GADGET", "Q_NAMESPACE"]
+        .into_iter()
+        .find(|qt| rest.starts_with(qt.as_bytes()))
+    {
+        let after = ws + qt.len();
+        let tail = line[after..].trim_ascii_start();
+        if tail.is_empty() || tail.starts_with(b"//") || tail.starts_with(b"/*") {
+            ranges.push(ws..after);
+            return ranges;
         }
     }
-    has_upper
-}
 
-fn looks_like_cpp_header(source: &str) -> bool {
-    let mut in_block_comment = false;
-    for raw_line in source.lines() {
-        let mut cleaned = String::with_capacity(raw_line.len());
-        let bytes = raw_line.as_bytes();
-        let mut i = 0;
-        let mut in_str = false;
-        let mut in_char = false;
-        while i < bytes.len() {
-            if in_block_comment {
-                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    in_block_comment = false;
-                    i += 2;
-                    cleaned.push(' ');
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_str {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    in_str = false;
-                }
-                i += 1;
-                continue;
-            }
-            if in_char {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    in_char = false;
-                }
-                i += 1;
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                break;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                in_block_comment = true;
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_str = true;
-                cleaned.push(' ');
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                in_char = true;
-                cleaned.push(' ');
-                i += 1;
-                continue;
-            }
-            cleaned.push(bytes[i] as char);
+    // `class MACRO Name` / `struct MACRO Name` / `union MACRO Name`.
+    let mut i = ws;
+    while i < line.len() {
+        if line[i..].starts_with(b"//") {
+            break;
+        }
+        let Some(keyword) = ["class", "struct", "union"]
+            .into_iter()
+            .find(|kw| line[i..].starts_with(kw.as_bytes()))
+        else {
             i += 1;
-        }
-
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        };
+        let after_keyword = i + keyword.len();
+        let word_start = i == 0 || !is_ident_byte(&line[i - 1]);
+        let space_follows = line.get(after_keyword).is_some_and(u8::is_ascii_whitespace);
+        if !word_start || !space_follows {
+            i += 1;
             continue;
         }
-        if trimmed.contains("::") {
-            return true;
-        }
-        if matches!(trimmed, "public:" | "private:" | "protected:")
-            || trimmed.starts_with("public:")
-            || trimmed.starts_with("private:")
-            || trimmed.starts_with("protected:")
-            || trimmed.starts_with("namespace ")
-            || trimmed.starts_with("namespace{")
-            || trimmed == "namespace"
-            || trimmed.starts_with("template<")
-            || trimmed.starts_with("template ")
-            || trimmed.starts_with("using namespace ")
-            || trimmed.starts_with("class ")
-            || trimmed.contains(" class ")
-            || trimmed.starts_with("virtual ")
-            || trimmed.starts_with("constexpr ")
-        {
-            return true;
+        match export_macros_before_name(line, after_keyword) {
+            Some((macros, name_end)) => {
+                ranges.extend(macros);
+                i = name_end;
+            }
+            None => i = after_keyword,
         }
     }
-    false
+    ranges
+}
+
+/// Reads up to three tokens after a class keyword (`[MACRO1] [MACRO2] ClassName`), so an
+/// all-caps class name like `class MY_API URL {` is the class name rather than a second macro.
+/// Returns the macro token ranges to blank and the end of the class name when the name is
+/// followed by something that can continue a class head.
+fn export_macros_before_name(
+    line: &[u8],
+    after_keyword: usize,
+) -> Option<(Vec<Range<usize>>, usize)> {
+    let mut tokens: Vec<Range<usize>> = Vec::new();
+    let mut last_has_parens = false;
+    let mut end = after_keyword;
+    for _ in 0..3 {
+        let start = skip(line, end, u8::is_ascii_whitespace);
+        end = skip(line, start, is_ident_byte);
+        let ident = &line[start..end];
+        if ident.is_empty() || ident == b"final" || ident == b"alignas" {
+            break;
+        }
+        let is_macro = is_export_macro(ident);
+        if tokens.is_empty() && !is_macro {
+            break;
+        }
+        last_has_parens = is_macro && line.get(end) == Some(&b'(');
+        if last_has_parens {
+            end = macro_args_end(line, end)?;
+        }
+        tokens.push(start..end);
+        if !is_macro {
+            break;
+        }
+    }
+
+    let name = tokens
+        .pop()
+        .filter(|_| !tokens.is_empty() && !last_has_parens)?;
+    let after_name = skip(line, name.end, u8::is_ascii_whitespace);
+    let final_keyword = line[after_name..].starts_with(b"final")
+        && line.get(after_name + 5).is_none_or(|b| !is_ident_byte(b));
+    let continues = line
+        .get(after_name)
+        .is_none_or(|b| matches!(b, b'{' | b':' | b';' | b'<' | b'/'));
+    (continues || final_keyword).then_some((tokens, name.end))
+}
+
+/// End of the balanced `(...)` starting at `open`. The scan is bounded so repeated unclosed
+/// `class AA(` stays O(N).
+fn macro_args_end(line: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (offset, &b) in line[open..line.len().min(open + 256)].iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Index of the first byte at or after `from` that fails `pred`.
+fn skip(line: &[u8], from: usize, pred: impl Fn(&u8) -> bool) -> usize {
+    from + line[from..].iter().take_while(|b| pred(b)).count()
+}
+
+fn is_ident_byte(b: &u8) -> bool {
+    b.is_ascii_alphanumeric() || *b == b'_'
+}
+
+/// `ALL_CAPS_WITH_DIGITS` identifiers of two or more characters, e.g. `MY_API`.
+fn is_export_macro(ident: &[u8]) -> bool {
+    ident.len() >= 2
+        && ident.iter().any(u8::is_ascii_uppercase)
+        && ident
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Heuristic for `.h` files that are really C++: looks for `::`, access specifiers,
+/// `namespace`, `template`, `class`, etc. outside comments, strings and preprocessor lines.
+fn looks_like_cpp_header(source: &str) -> bool {
+    const LINE_PREFIXES: [&str; 11] = [
+        "public:",
+        "private:",
+        "protected:",
+        "namespace ",
+        "namespace{",
+        "template<",
+        "template ",
+        "using namespace ",
+        "class ",
+        "virtual ",
+        "constexpr ",
+    ];
+    let mut in_block_comment = false;
+    source.lines().any(|line| {
+        let cleaned = strip_comments_and_literals(line, &mut in_block_comment);
+        let code = cleaned.trim();
+        !code.starts_with('#')
+            && (code.contains("::")
+                || code == "namespace"
+                || code.contains(" class ")
+                || LINE_PREFIXES.iter().any(|prefix| code.starts_with(prefix)))
+    })
+}
+
+/// Drops comments from one line and replaces string/char literals with a single space.
+/// `in_block_comment` carries an unterminated `/* ... */` over to the next line.
+fn strip_comments_and_literals(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let (b, next) = (bytes[i], bytes.get(i + 1));
+        if *in_block_comment {
+            if (b, next) == (b'*', Some(&b'/')) {
+                *in_block_comment = false;
+                out.push(' ');
+                i += 1;
+            }
+        } else if (b, next) == (b'/', Some(&b'/')) {
+            break;
+        } else if (b, next) == (b'/', Some(&b'*')) {
+            *in_block_comment = true;
+            i += 1;
+        } else if b == b'"' || b == b'\'' {
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() && bytes[i] != b {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+        } else {
+            out.push(b as char);
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Counts `ERROR`/`MISSING` nodes iteratively (deeply nested generated code would overflow
