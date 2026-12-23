@@ -39,7 +39,7 @@ impl LanguageExtractor for GoExtractor {
                 defined_types: HashMap::new(),
                 declared_mods: Vec::new(),
                 package_name: None,
-                allow_module_entry: false,
+                allow_module_entry: true,
                 line_count: line_count(source),
             },
             cursor: root.walk(),

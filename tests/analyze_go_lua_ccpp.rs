@@ -1319,3 +1319,30 @@ void make() { new ::W(1); }
         vec![(global_w.id.as_str(), Confidence::Exact)]
     );
 }
+
+#[test]
+fn go_package_level_initializer_calls_belong_to_module_caller() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.go"),
+        r#"package main
+
+var cmd = &Command{Run: func() { runServe() }}
+var cfg = load()
+
+func runServe() {}
+func load() int { return 1 }
+func main() { cmd.Execute() }
+"#,
+    )
+    .expect("write main.go");
+
+    let graph = scan_no_cache(&dir);
+    let module = find_node(&graph, "main.go", "main.go::<module>");
+    let edges = edges_from(&graph, &module.id);
+    for callee in ["runServe", "load"] {
+        let node = find_node(&graph, "main.go", callee);
+        assert!(!node.is_entry_point, "{callee} has a caller");
+        assert!(edges.iter().any(|(id, _)| *id == node.id), "{callee} edge");
+    }
+}
