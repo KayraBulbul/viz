@@ -1,20 +1,41 @@
 use super::*;
+use std::iter::once;
 
 impl<'a> ResolverCtx<'a> {
-    // ---- C / C++ resolution ----
+    /// Methods called `name` of class `class` defined in file `fidx`, in source order.
+    fn ccpp_methods_in<'s>(
+        &'s self,
+        fidx: usize,
+        name: &str,
+        class: &'s str,
+    ) -> impl Iterator<Item = usize> + 's {
+        let indexed = self.indexed;
+        let methods = self.named_in(fidx, name).iter().copied();
+        methods.filter(move |&i| is_method_of(&indexed[i], class))
+    }
+
+    /// Definitions called `name` in `files` that `file_idx` can see: all of its own, and the
+    /// exported ones of every other file.
+    fn ccpp_visible<'s>(
+        &'s self,
+        file_idx: usize,
+        files: impl Iterator<Item = usize> + 's,
+        name: &'s str,
+    ) -> impl Iterator<Item = (usize, &'a IndexedNode)> + 's {
+        files.flat_map(move |fidx| {
+            self.named_in(fidx, name)
+                .iter()
+                .map(|&i| (i, &self.indexed[i]))
+                .filter(move |(_, info)| fidx == file_idx || info.is_exported)
+        })
+    }
 
     pub(super) fn same_file_ccpp_constructor(
         &self,
         file_idx: usize,
         class_name: &str,
     ) -> Vec<usize> {
-        self.named_in(file_idx, class_name)
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let info = &self.indexed[i];
-                info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name)
-            })
+        self.ccpp_methods_in(file_idx, class_name, class_name)
             .collect()
     }
 
@@ -24,28 +45,17 @@ impl<'a> ResolverCtx<'a> {
         callee_name: &str,
         container: &str,
     ) -> Vec<usize> {
-        let mut hits = Vec::new();
-        for &i in self.named_in(file_idx, callee_name) {
-            let info = &self.indexed[i];
-            if info.kind == SymbolKind::Method && info.container.as_deref() == Some(container) {
-                hits.push(i);
-            }
+        let own: Vec<usize> = self
+            .ccpp_methods_in(file_idx, callee_name, container)
+            .collect();
+        if !own.is_empty() {
+            return own;
         }
-        if !hits.is_empty() {
-            return hits;
-        }
-        for other_fidx in self.ccpp_included_files(file_idx) {
-            if other_fidx == file_idx {
-                continue;
-            }
-            for &i in self.named_in(other_fidx, callee_name) {
-                let info = &self.indexed[i];
-                if info.kind == SymbolKind::Method && info.container.as_deref() == Some(container) {
-                    hits.push(i);
-                }
-            }
-        }
-        hits
+        let included = self.ccpp_included_files(file_idx);
+        included
+            .into_iter()
+            .flat_map(|fidx| self.ccpp_methods_in(fidx, callee_name, container))
+            .collect()
     }
 
     fn includes(&self) -> IncludeIndex<'a> {
@@ -75,6 +85,38 @@ impl<'a> ResolverCtx<'a> {
         reachable
     }
 
+    /// Splits `file`'s `using` declarations into `using namespace` targets and the definitions that
+    /// `using ns::name;` brings in for a call to `name` (skipped unless `match_symbols`).
+    fn ccpp_usings<'f>(
+        &self,
+        file_idx: usize,
+        file: &'f ExtractedFile,
+        reachable: &[usize],
+        name: &str,
+        match_symbols: bool,
+    ) -> Usings<'f> {
+        let mut usings = Usings::default();
+        for imp in file.imports.iter().filter(|imp| imp.relative_dots == 0) {
+            if imp.kind == ImportKind::Glob {
+                usings.namespaces.push(&imp.source_hint);
+            } else if match_symbols && imp.kind == ImportKind::Symbol && imp.local_name == name {
+                if imp.source_hint == "std" || imp.source_hint.starts_with("std::") {
+                    usings.std_symbol = true;
+                    continue;
+                }
+                let qualified = format!("{}::{name}", imp.source_hint);
+                let ctor = format!("{qualified}::{name}");
+                let files = once(file_idx).chain(reachable.iter().copied());
+                for (i, info) in self.ccpp_visible(file_idx, files, name) {
+                    if info.qualified_name == qualified || info.qualified_name == ctor {
+                        usings.symbols.push(i);
+                    }
+                }
+            }
+        }
+        usings
+    }
+
     pub(super) fn resolve_ccpp_unqualified_in_scopes(
         &self,
         file_idx: usize,
@@ -83,100 +125,57 @@ impl<'a> ResolverCtx<'a> {
         caller_mod_scope: &str,
     ) -> ImportLookup {
         let reachable = self.ccpp_included_files(file_idx);
-
-        // 1. Check explicit `using ns::sym;` in `file`.
-        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
-        let mut using_namespaces: Vec<&str> = Vec::new();
-        let mut matched_external = false;
-        for imp in &file.imports {
-            if imp.relative_dots > 0 {
-                continue;
-            }
-            if imp.kind == ImportKind::Glob {
-                using_namespaces.push(imp.source_hint.as_str());
-            } else if imp.kind == ImportKind::Symbol && imp.local_name == call.callee_name {
-                if imp.source_hint == "std" || imp.source_hint.starts_with("std::") {
-                    matched_external = true;
-                    continue;
-                }
-                let expected_qual = format!("{}::{}", imp.source_hint, call.callee_name);
-                let expected_ctor = format!("{expected_qual}::{}", call.callee_name);
-                for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
-                    for &i in &self.file_nodes[fidx] {
-                        let info = &self.indexed[i];
-                        if (info.is_exported || fidx == file_idx)
-                            && (info.qualified_name == expected_qual
-                                || info.qualified_name == expected_ctor)
-                        {
-                            exact_matches.insert(i);
-                        }
-                    }
-                }
-            }
-        }
-        if !exact_matches.is_empty() {
-            return ImportLookup::Matched(tag_matches(
-                exact_matches.into_iter().collect(),
-                Confidence::Exact,
-            ));
+        let name = call.callee_name.as_str();
+        let usings = self.ccpp_usings(file_idx, file, &reachable, name, true);
+        let exact = |hits: Vec<usize>| ImportLookup::Matched(tag_matches(hits, Confidence::Exact));
+        if !usings.symbols.is_empty() {
+            return exact(usings.symbols);
         }
 
-        // 2. Walk enclosing namespaces innermost -> global; at EACH scope check same-file first
+        // Walk enclosing namespaces innermost -> global; at EACH scope check same-file first
         // and then included headers BEFORE moving outward to the parent/global scope.
-        let scopes = ccpp_enclosing_scopes(caller_mod_scope);
-        for scope in &scopes {
+        for scope in ccpp_scope_chain(caller_mod_scope) {
             let same = self.same_file_in_exact_scope(file_idx, call, scope);
             if !same.is_empty() {
-                return ImportLookup::Matched(tag_matches(same, Confidence::Exact));
+                return exact(same);
             }
-            let mut hdr_hits: BTreeSet<usize> = BTreeSet::new();
-            for &fidx in &reachable {
-                for &i in self.named_in(fidx, &call.callee_name) {
-                    let info = &self.indexed[i];
-                    if info.is_exported
-                        && info.kind != SymbolKind::Method
-                        && info.lexical_parent_range.is_none()
-                        && info.module_scope == *scope
-                    {
-                        hdr_hits.insert(i);
-                    }
-                }
-            }
-            if !hdr_hits.is_empty() {
-                return ImportLookup::Matched(tag_matches(
-                    hdr_hits.into_iter().collect(),
-                    Confidence::Exact,
-                ));
+            let in_headers =
+                self.ccpp_free_fns(file_idx, reachable.iter().copied(), name, |ns| ns == scope);
+            if !in_headers.is_empty() {
+                return exact(in_headers);
             }
         }
 
-        // 3. `using namespace ...;` across same file and included headers.
-        if !using_namespaces.is_empty() {
-            for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
-                for &i in self.named_in(fidx, &call.callee_name) {
-                    let info = &self.indexed[i];
-                    if (info.is_exported || fidx == file_idx)
-                        && info.kind != SymbolKind::Method
-                        && info.lexical_parent_range.is_none()
-                        && using_namespaces.contains(&info.module_scope.as_str())
-                    {
-                        exact_matches.insert(i);
-                    }
-                }
-            }
-            if !exact_matches.is_empty() {
-                return ImportLookup::Matched(tag_matches(
-                    exact_matches.into_iter().collect(),
-                    Confidence::Exact,
-                ));
-            }
-        }
-
-        if matched_external {
+        // `using namespace ...;` across same file and included headers.
+        let files = once(file_idx).chain(reachable.iter().copied());
+        let in_namespaces =
+            self.ccpp_free_fns(file_idx, files, name, |ns| usings.namespaces.contains(&ns));
+        if !in_namespaces.is_empty() {
+            exact(in_namespaces)
+        } else if usings.std_symbol {
             ImportLookup::ExternalImport
         } else {
             ImportLookup::NotImported
         }
+    }
+
+    /// Non-method, non-nested functions called `name` in namespaces accepted by `in_namespace`,
+    /// among the definitions of `files` that `file_idx` can see.
+    fn ccpp_free_fns(
+        &self,
+        file_idx: usize,
+        files: impl Iterator<Item = usize>,
+        name: &str,
+        in_namespace: impl Fn(&str) -> bool,
+    ) -> Vec<usize> {
+        self.ccpp_visible(file_idx, files, name)
+            .filter(|(_, info)| {
+                info.kind != SymbolKind::Method
+                    && info.lexical_parent_range.is_none()
+                    && in_namespace(&info.module_scope)
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     pub(super) fn resolve_ccpp_imports(
@@ -187,178 +186,96 @@ impl<'a> ResolverCtx<'a> {
         caller_mod_scope: &str,
     ) -> ImportLookup {
         let reachable = self.ccpp_included_files(file_idx);
-        let mut using_namespaces: Vec<&str> = Vec::new();
-        let mut matched_external_import = false;
-        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
-
-        for imp in &file.imports {
-            if imp.relative_dots > 0 {
-                continue;
-            }
-            if imp.kind == ImportKind::Glob {
-                using_namespaces.push(imp.source_hint.as_str());
-            } else if imp.kind == ImportKind::Symbol
-                && call.qualifier.is_none()
-                && !call.is_method_call
-                && imp.local_name == call.callee_name
-            {
-                if imp.source_hint == "std" || imp.source_hint.starts_with("std::") {
-                    matched_external_import = true;
-                    continue;
-                }
-                let expected_qual = format!("{}::{}", imp.source_hint, call.callee_name);
-                let expected_ctor = format!("{expected_qual}::{}", call.callee_name);
-                for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
-                    for &i in &self.file_nodes[fidx] {
-                        let info = &self.indexed[i];
-                        if (info.is_exported || fidx == file_idx)
-                            && (info.qualified_name == expected_qual
-                                || info.qualified_name == expected_ctor)
-                        {
-                            exact_matches.insert(i);
-                        }
-                    }
-                }
-            }
-        }
+        let name = call.callee_name.as_str();
+        let plain_call = call.qualifier.is_none() && !call.is_method_call;
+        let usings = self.ccpp_usings(file_idx, file, &reachable, name, plain_call);
+        let mut exact = usings.symbols;
+        let with_own = || once(file_idx).chain(reachable.iter().copied());
 
         if call.is_constructor_call {
-            for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
-                for &i in self.named_in(fidx, &call.callee_name) {
-                    let info = &self.indexed[i];
-                    if info.kind == SymbolKind::Method
-                        && info.container.as_deref() == Some(call.callee_name.as_str())
-                    {
-                        if let Some(raw_qual) = call.qualifier.as_deref() {
-                            let qual = raw_qual.strip_prefix("::").unwrap_or(raw_qual);
-                            if info.module_scope == qual
-                                || info.qualified_name.starts_with(&format!("{qual}::"))
-                            {
-                                exact_matches.insert(i);
-                            }
-                        } else {
-                            exact_matches.insert(i);
-                        }
+            let qualifier = call
+                .qualifier
+                .as_deref()
+                .map(|q| q.strip_prefix("::").unwrap_or(q));
+            for fidx in with_own() {
+                for i in self.ccpp_methods_in(fidx, name, name) {
+                    if qualifier.is_none_or(|qual| in_qualifier(&self.indexed[i], qual)) {
+                        exact.push(i);
                     }
                 }
             }
-        } else if call.qualifier.is_none() && !call.is_method_call {
+        } else if plain_call {
             // Walk outward through enclosing namespaces (`mN::detail` -> `mN` -> `""`), then `using namespace`.
-            let scopes = ccpp_enclosing_scopes(caller_mod_scope);
+            let scopes: Vec<&str> = ccpp_scope_chain(caller_mod_scope).collect();
             for scope in &scopes {
-                for &fidx in &reachable {
-                    for &i in self.named_in(fidx, &call.callee_name) {
-                        let info = &self.indexed[i];
-                        if info.is_exported
-                            && info.kind != SymbolKind::Method
-                            && info.lexical_parent_range.is_none()
-                            && info.module_scope == *scope
-                        {
-                            exact_matches.insert(i);
-                        }
-                    }
-                }
-                if !exact_matches.is_empty() {
+                exact.extend(
+                    self.ccpp_free_fns(file_idx, reachable.iter().copied(), name, |ns| {
+                        ns == *scope
+                    }),
+                );
+                if !exact.is_empty() {
                     break;
                 }
             }
-            if exact_matches.is_empty() && !using_namespaces.is_empty() {
-                for &fidx in &reachable {
-                    for &i in self.named_in(fidx, &call.callee_name) {
-                        let info = &self.indexed[i];
-                        if info.is_exported
-                            && info.kind != SymbolKind::Method
-                            && info.lexical_parent_range.is_none()
-                            && using_namespaces.contains(&info.module_scope.as_str())
-                        {
-                            exact_matches.insert(i);
-                        }
-                    }
-                }
+            if exact.is_empty() {
+                exact = self.ccpp_free_fns(file_idx, reachable.iter().copied(), name, |ns| {
+                    usings.namespaces.contains(&ns)
+                });
             }
             // Value-style C++ construction without `new` (`Foo(1)`).
-            if exact_matches.is_empty() {
+            if exact.is_empty() {
                 for &fidx in &reachable {
-                    for &i in self.named_in(fidx, &call.callee_name) {
-                        let info = &self.indexed[i];
-                        if info.kind == SymbolKind::Method
-                            && info.container.as_deref() == Some(call.callee_name.as_str())
-                        {
-                            let ns_matches = scopes.iter().any(|s| s == &info.module_scope)
-                                || using_namespaces.contains(&info.module_scope.as_str());
-                            if ns_matches {
-                                exact_matches.insert(i);
-                            }
+                    for i in self.ccpp_methods_in(fidx, name, name) {
+                        let ns = self.indexed[i].module_scope.as_str();
+                        if scopes.contains(&ns) || usings.namespaces.contains(&ns) {
+                            exact.push(i);
                         }
                     }
                 }
             }
-        } else if let Some(raw_qual) = call.qualifier.as_deref() {
-            if !call.is_method_call {
-                let is_abs_global = raw_qual.starts_with("::");
-                let qual = raw_qual.strip_prefix("::").unwrap_or(raw_qual);
-                // Relative qualifiers (`b::g()` inside `namespace a::c`) walk enclosing scopes
-                // (`a::c::b::g`, `a::b::g`, `b::g`) from innermost to outermost; global-rooted
-                // `::b::g()` searches only `b::g`.
-                let qual_candidates: Vec<String> = if is_abs_global {
-                    vec![format!("{qual}::{}", call.callee_name)]
+        } else if let (Some(raw_qual), false) = (call.qualifier.as_deref(), call.is_method_call) {
+            let is_abs_global = raw_qual.starts_with("::");
+            let qual = raw_qual.strip_prefix("::").unwrap_or(raw_qual);
+            // Relative qualifiers (`b::g()` inside `namespace a::c`) walk enclosing scopes
+            // (`a::c::b::g`, `a::b::g`, `b::g`) from innermost to outermost; global-rooted
+            // `::b::g()` searches only `b::g`.
+            let prefixes: Vec<&str> = if is_abs_global {
+                vec![""]
+            } else {
+                ccpp_scope_chain(caller_mod_scope).collect()
+            };
+            for prefix in prefixes {
+                let expected = if prefix.is_empty() {
+                    format!("{qual}::{name}")
                 } else {
-                    ccpp_enclosing_scopes(caller_mod_scope)
-                        .into_iter()
-                        .map(|scope| {
-                            if scope.is_empty() {
-                                format!("{qual}::{}", call.callee_name)
-                            } else {
-                                format!("{scope}::{qual}::{}", call.callee_name)
-                            }
-                        })
-                        .collect()
+                    format!("{prefix}::{qual}::{name}")
                 };
-                let qual_leaf = qual.rsplit("::").next().unwrap_or(qual);
-                for expected_q in &qual_candidates {
-                    for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
-                        for &i in self.named_in(fidx, &call.callee_name) {
-                            let info = &self.indexed[i];
-                            if (info.is_exported || fidx == file_idx)
-                                && info.qualified_name == *expected_q
-                            {
-                                exact_matches.insert(i);
-                            }
-                        }
-                    }
-                    if !exact_matches.is_empty() {
-                        break;
+                for (i, info) in self.ccpp_visible(file_idx, with_own(), name) {
+                    if info.qualified_name == expected {
+                        exact.push(i);
                     }
                 }
-                if exact_matches.is_empty() {
-                    for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
-                        for &i in self.named_in(fidx, &call.callee_name) {
-                            let info = &self.indexed[i];
-                            if !info.is_exported && fidx != file_idx {
-                                continue;
-                            }
-                            if (info.kind == SymbolKind::Method
-                                && info.container.as_deref() == Some(qual_leaf))
-                                || (info.kind != SymbolKind::Method && info.module_scope == qual)
-                                || (info.kind == SymbolKind::Method
-                                    && info.container.as_deref() == Some(call.callee_name.as_str())
-                                    && (info.module_scope == qual
-                                        || info.qualified_name.starts_with(&format!("{qual}::"))))
-                            {
-                                exact_matches.insert(i);
-                            }
-                        }
+                if !exact.is_empty() {
+                    break;
+                }
+            }
+            if exact.is_empty() {
+                let qual_leaf = qual.rsplit("::").next().unwrap_or(qual);
+                for (i, info) in self.ccpp_visible(file_idx, with_own(), name) {
+                    let is_method = info.kind == SymbolKind::Method;
+                    if (is_method && info.container.as_deref() == Some(qual_leaf))
+                        || (!is_method && info.module_scope == qual)
+                        || (is_method_of(info, name) && in_qualifier(info, qual))
+                    {
+                        exact.push(i);
                     }
                 }
             }
         }
 
-        if !exact_matches.is_empty() {
-            ImportLookup::Matched(tag_matches(
-                exact_matches.into_iter().collect(),
-                Confidence::Exact,
-            ))
-        } else if matched_external_import {
+        if !exact.is_empty() {
+            ImportLookup::Matched(tag_matches(exact, Confidence::Exact))
+        } else if usings.std_symbol {
             ImportLookup::ExternalImport
         } else {
             ImportLookup::NotImported
@@ -366,19 +283,41 @@ impl<'a> ResolverCtx<'a> {
     }
 }
 
-/// Returns C++ enclosing namespace scopes from innermost to outermost, ending with `""` (global).
+/// What a file's non-relative (`using`) imports contribute to resolving a call.
+#[derive(Default)]
+struct Usings<'f> {
+    /// `using namespace ns;` targets.
+    namespaces: Vec<&'f str>,
+    /// Definitions named by a matching `using ns::name;`.
+    symbols: Vec<usize>,
+    /// The call matched a `using std::name;`.
+    std_symbol: bool,
+}
+
+fn is_method_of(info: &IndexedNode, class: &str) -> bool {
+    info.kind == SymbolKind::Method && info.container.as_deref() == Some(class)
+}
+
+/// Whether `info` lives in namespace `qual` or in a scope nested below it.
+fn in_qualifier(info: &IndexedNode, qual: &str) -> bool {
+    info.module_scope == qual
+        || info
+            .qualified_name
+            .strip_prefix(qual)
+            .is_some_and(|rest| rest.starts_with("::"))
+}
+
+/// C++ enclosing namespace scopes from innermost to outermost, ending with `""` (global).
+fn ccpp_scope_chain(scope: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(scope), |s| {
+        s.rsplit_once("::").map(|(parent, _)| parent)
+    })
+    .take_while(|s| !s.is_empty())
+    .chain(once(""))
+}
+
 pub(super) fn ccpp_enclosing_scopes(scope: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut curr = scope;
-    while !curr.is_empty() {
-        out.push(curr.to_string());
-        curr = match curr.rsplit_once("::") {
-            Some((parent, _)) => parent,
-            None => "",
-        };
-    }
-    out.push(String::new());
-    out
+    ccpp_scope_chain(scope).map(str::to_string).collect()
 }
 
 /// Checks whether `class_name` is declared as a class/struct/union in `expected_class_scope`
