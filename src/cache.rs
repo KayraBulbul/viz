@@ -1,8 +1,8 @@
 use crate::schema::{FileInfo, Graph, ANALYZER_VERSION, SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::env;
-use std::ffi::OsStr;
+use std::borrow::Cow;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,47 +10,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Serialize, Deserialize)]
-struct CacheEnvelope {
-    analyzer_version: String,
-    #[serde(default)]
-    manifest_fingerprint: String,
-    graph: Graph,
+/// Borrowed when saving (no graph clone), owned when loaded.
+#[derive(Serialize, Deserialize)]
+struct CacheEnvelope<'a> {
+    analyzer_version: Cow<'a, str>,
+    manifest_fingerprint: Cow<'a, str>,
+    graph: Cow<'a, Graph>,
 }
 
 pub fn default_cache_dir() -> Option<PathBuf> {
-    resolve_cache_dir(env::var_os("XDG_CACHE_HOME"), env::var_os("HOME"))
+    resolve_cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
 }
 
-fn resolve_cache_dir(
-    xdg_cache_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_cache_home {
-        let path = PathBuf::from(xdg);
-        if path.is_absolute() {
-            return Some(path.join("viz"));
-        }
-    }
-    if let Some(home_dir) = home {
-        let path = PathBuf::from(home_dir);
-        if path.is_absolute() {
-            return Some(path.join(".cache").join("viz"));
-        }
-    }
-    None
+fn resolve_cache_dir(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |dir: Option<OsString>| dir.map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute(xdg_cache_home)
+        .map(|dir| dir.join("viz"))
+        .or_else(|| absolute(home).map(|dir| dir.join(".cache/viz")))
 }
 
 pub fn cache_path_for(root: &Path, cache_dir: &Path) -> PathBuf {
-    let mut hasher = Sha256::new();
-    hasher.update(os_str_bytes(root.as_os_str()));
-    let digest = hasher.finalize();
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    cache_dir.join(format!("{hex}.json"))
-}
-
-fn os_str_bytes(value: &OsStr) -> &[u8] {
-    value.as_encoded_bytes()
+    let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    cache_dir.join(format!("{digest:x}.json"))
 }
 
 pub fn load_if_fresh(
@@ -67,22 +48,13 @@ pub fn load_if_fresh(
     }
     let raw = fs::read_to_string(cache_path).ok()?;
     let envelope: CacheEnvelope = serde_json::from_str(&raw).ok()?;
-    if envelope.analyzer_version != ANALYZER_VERSION {
-        return None;
-    }
-    if envelope.manifest_fingerprint != manifest_fingerprint {
-        return None;
-    }
-    if envelope.graph.version != SCHEMA_VERSION {
-        return None;
-    }
-    if envelope.graph.root != expected_root {
-        return None;
-    }
-    if envelope.graph.files != current_files {
-        return None;
-    }
-    Some(envelope.graph)
+    let graph = envelope.graph;
+    let fresh = envelope.analyzer_version == ANALYZER_VERSION
+        && envelope.manifest_fingerprint == manifest_fingerprint
+        && graph.version == SCHEMA_VERSION
+        && graph.root == expected_root
+        && graph.files == current_files;
+    fresh.then(|| graph.into_owned())
 }
 
 pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io::Result<()> {
@@ -91,42 +63,26 @@ pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io:
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache path has no parent"))?;
     fs::create_dir_all(parent)?;
 
-    let envelope = CacheEnvelope {
-        analyzer_version: ANALYZER_VERSION.to_string(),
-        manifest_fingerprint: manifest_fingerprint.to_string(),
-        graph: graph.clone(),
-    };
-    let serialized = serde_json::to_vec(&envelope)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let serialized = serde_json::to_vec(&CacheEnvelope {
+        analyzer_version: Cow::Borrowed(ANALYZER_VERSION),
+        manifest_fingerprint: Cow::Borrowed(manifest_fingerprint),
+        graph: Cow::Borrowed(graph),
+    })?;
 
+    // Write to a unique temp file and rename so readers never see a partial cache.
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        cache_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("cache"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = parent.join(tmp_name);
-
-    if let Err(err) = fs::write(&tmp_path, serialized) {
+    let tmp_path = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let result = fs::write(&tmp_path, serialized).and_then(|()| fs::rename(&tmp_path, cache_path));
+    if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp_path, cache_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::schema::Language;
-    use std::ffi::OsString;
     use tempfile::TempDir;
 
     fn sample_files() -> Vec<FileInfo> {
@@ -244,6 +200,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn distinct_non_utf8_roots_produce_distinct_cache_paths() {
+        use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
         let dir = TempDir::new().expect("temp dir");
