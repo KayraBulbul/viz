@@ -415,137 +415,51 @@ impl<'a> ExtractCtx<'a> {
             return;
         };
         let func = unwrap_c_callee(raw_func);
-
-        let (callee_name, qualifier, raw_target, is_method_call, pos) = match func.kind() {
+        let call = match func.kind() {
             "identifier" => {
                 let name = node_text(func, self.source).trim().to_string();
-                (name.clone(), None, name, false, func.start_position())
+                new_call(node, func, name.clone(), None, name)
             }
             "qualified_identifier" => {
-                let is_global = node_text(func, self.source).trim().starts_with("::");
-                let full = extract_ccpp_qualified_text(func, self.source);
-                let clean = full.trim_start_matches("::");
-                match clean.rsplit_once("::") {
-                    Some((qual, leaf)) if !leaf.is_empty() => {
-                        let stored_qual = if is_global {
-                            format!("::{qual}")
-                        } else {
-                            qual.to_string()
-                        };
-                        let raw = if is_global {
-                            format!("::{clean}")
-                        } else {
-                            clean.to_string()
-                        };
-                        (
-                            leaf.to_string(),
-                            Some(stored_qual),
-                            raw,
-                            false,
-                            func.start_position(),
-                        )
-                    }
-                    _ => {
-                        let stored_qual = if is_global {
-                            Some("::".to_string())
-                        } else {
-                            None
-                        };
-                        let raw = if is_global {
-                            format!("::{clean}")
-                        } else {
-                            clean.to_string()
-                        };
-                        (
-                            clean.to_string(),
-                            stored_qual,
-                            raw,
-                            false,
-                            func.start_position(),
-                        )
-                    }
-                }
+                let (name, qualifier, raw_target) = scoped_target(func, self.source);
+                new_call(node, func, name, qualifier, raw_target)
             }
             "field_expression" => {
                 let Some(field) = func.child_by_field_name("field") else {
                     return;
                 };
                 let name = node_text(field, self.source).trim().to_string();
-                let qual = func
+                let qualifier = func
                     .child_by_field_name("argument")
                     .and_then(|arg| extract_c_receiver(arg, self.source));
-                let raw = match &qual {
+                let raw_target = match &qualifier {
                     Some(q) => format!("{q}.{name}"),
                     None => format!(".{name}"),
                 };
-                (name, qual, raw, true, field.start_position())
+                RawCall {
+                    is_method_call: true,
+                    ..new_call(node, field, name, qualifier, raw_target)
+                }
             }
             _ => return,
         };
-
-        if callee_name.is_empty() {
-            return;
+        if !call.callee_name.is_empty() {
+            self.calls.push(call);
         }
-
-        self.calls.push(RawCall {
-            callee_name,
-            qualifier,
-            raw_target,
-            line: pos.row + 1,
-            col: pos.column + 1,
-            byte: node.start_byte(),
-            is_method_call,
-            is_constructor_call: false,
-        });
     }
 
     fn record_new_expression(&mut self, node: Node<'a>) {
         let Some(ty_node) = node.child_by_field_name("type") else {
             return;
         };
-        let full = extract_ccpp_qualified_text(ty_node, self.source);
-        let is_global = node_text(ty_node, self.source)
-            .trim_start()
-            .starts_with("::");
-        let clean = full.trim_start_matches("::");
-        if clean.is_empty() {
+        let (name, qualifier, raw_target) = scoped_target(ty_node, self.source);
+        // A type with a missing leaf (`Foo::`) is not a constructor call.
+        if name.is_empty() || name.ends_with("::") {
             return;
         }
-        let (qual, name) = match clean.rsplit_once("::") {
-            Some((q, n)) => (
-                Some(if is_global {
-                    format!("::{q}")
-                } else {
-                    q.to_string()
-                }),
-                n.to_string(),
-            ),
-            None => (
-                if is_global {
-                    Some("::".to_string())
-                } else {
-                    None
-                },
-                clean.to_string(),
-            ),
-        };
-        if name.is_empty() {
-            return;
-        }
-        let pos = ty_node.start_position();
         self.calls.push(RawCall {
-            callee_name: name,
-            qualifier: qual,
-            raw_target: if is_global {
-                format!("::{clean}")
-            } else {
-                clean.to_string()
-            },
-            line: pos.row + 1,
-            col: pos.column + 1,
-            byte: node.start_byte(),
-            is_method_call: false,
             is_constructor_call: true,
+            ..new_call(node, ty_node, name, qualifier, raw_target)
         });
     }
 
@@ -648,6 +562,49 @@ fn unwrap_c_callee(mut node: Node<'_>) -> Node<'_> {
 fn template_name(node: Node<'_>) -> Option<Node<'_>> {
     node.child_by_field_name("name")
         .or_else(|| node.named_child(0))
+}
+
+/// Builds a plain call; `at` supplies the reported line/column.
+fn new_call(
+    node: Node<'_>,
+    at: Node<'_>,
+    callee_name: String,
+    qualifier: Option<String>,
+    raw_target: String,
+) -> RawCall {
+    let pos = at.start_position();
+    RawCall {
+        callee_name,
+        qualifier,
+        raw_target,
+        line: pos.row + 1,
+        col: pos.column + 1,
+        byte: node.start_byte(),
+        is_method_call: false,
+        is_constructor_call: false,
+    }
+}
+
+/// Splits a possibly `::`-qualified name into `(callee_name, qualifier, raw_target)`,
+/// keeping a leading global `::` on the qualifier and raw target.
+fn scoped_target(node: Node<'_>, source: &str) -> (String, Option<String>, String) {
+    let full = extract_ccpp_qualified_text(node, source);
+    let clean = full.trim_start_matches("::");
+    let is_global = node_text(node, source).trim().starts_with("::");
+    let prefix = if is_global { "::" } else { "" };
+    let raw_target = format!("{prefix}{clean}");
+    match clean.rsplit_once("::") {
+        Some((qual, leaf)) if !leaf.is_empty() => (
+            leaf.to_string(),
+            Some(format!("{prefix}{qual}")),
+            raw_target,
+        ),
+        _ => (
+            clean.to_string(),
+            is_global.then(|| "::".to_string()),
+            raw_target,
+        ),
+    }
 }
 
 fn extract_c_receiver(mut node: Node<'_>, source: &str) -> Option<String> {
