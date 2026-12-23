@@ -37,19 +37,13 @@ pub(crate) fn extract_ccpp(
     tree: &Tree,
     language: Language,
 ) -> ExtractedFile {
+    let lower = path.to_ascii_lowercase();
     let mut ctx = ExtractCtx {
         source,
-        is_header: is_ccpp_header_path(path),
-        defs: Vec::new(),
-        imports: Vec::new(),
-        calls: Vec::new(),
-        class_bases: HashMap::new(),
-        defined_types: HashMap::new(),
-        ns_scopes: Vec::new(),
-        anon_ns_depth: 0,
-        scopes: Vec::new(),
-        class_stack: Vec::new(),
-        fn_ranges: Vec::new(),
+        is_header: [".h", ".hh", ".hpp", ".hxx"]
+            .iter()
+            .any(|ext| lower.ends_with(ext)),
+        ..ExtractCtx::default()
     };
     ctx.walk_iterative(tree.root_node());
     ExtractedFile {
@@ -67,21 +61,22 @@ pub(crate) fn extract_ccpp(
     }
 }
 
-/// Scope state pushed while entering a node, undone when the walk leaves it.
-#[derive(Default, PartialEq)]
-struct Frame {
+/// Lengths of the scope stacks, restored once the walk leaves the node that grew them.
+#[derive(PartialEq)]
+struct ScopeMarks {
     ns_scopes: usize,
     scopes: usize,
-    classes: usize,
+    class_stack: usize,
     fn_ranges: usize,
-    anon_ns: usize,
+    anon_ns_depth: usize,
 }
 
 enum WalkEvent<'a> {
     Enter(Node<'a>),
-    Exit(Frame),
+    Exit(ScopeMarks),
 }
 
+#[derive(Default)]
 struct ExtractCtx<'a> {
     source: &'a str,
     is_header: bool,
@@ -98,25 +93,32 @@ struct ExtractCtx<'a> {
 }
 
 impl<'a> ExtractCtx<'a> {
+    fn marks(&self) -> ScopeMarks {
+        ScopeMarks {
+            ns_scopes: self.ns_scopes.len(),
+            scopes: self.scopes.len(),
+            class_stack: self.class_stack.len(),
+            fn_ranges: self.fn_ranges.len(),
+            anon_ns_depth: self.anon_ns_depth,
+        }
+    }
+
     fn walk_iterative(&mut self, root: Node<'a>) {
         let mut cursor = root.walk();
         let mut stack = vec![WalkEvent::Enter(root)];
         while let Some(event) = stack.pop() {
             let node = match event {
                 WalkEvent::Enter(node) => node,
-                WalkEvent::Exit(frame) => {
-                    self.ns_scopes
-                        .truncate(self.ns_scopes.len() - frame.ns_scopes);
-                    self.scopes.truncate(self.scopes.len() - frame.scopes);
-                    self.class_stack
-                        .truncate(self.class_stack.len() - frame.classes);
-                    self.fn_ranges
-                        .truncate(self.fn_ranges.len() - frame.fn_ranges);
-                    self.anon_ns_depth -= frame.anon_ns;
+                WalkEvent::Exit(marks) => {
+                    self.ns_scopes.truncate(marks.ns_scopes);
+                    self.scopes.truncate(marks.scopes);
+                    self.class_stack.truncate(marks.class_stack);
+                    self.fn_ranges.truncate(marks.fn_ranges);
+                    self.anon_ns_depth = marks.anon_ns_depth;
                     continue;
                 }
             };
-            let mut frame = Frame::default();
+            let marks = self.marks();
             match node.kind() {
                 "preproc_include" => {
                     self.record_include(node);
@@ -126,21 +128,18 @@ impl<'a> ExtractCtx<'a> {
                     self.record_using_declaration(node);
                     continue;
                 }
-                "namespace_definition" => frame = self.enter_namespace(node),
+                "namespace_definition" => self.enter_namespace(node),
                 "class_specifier" | "struct_specifier" | "union_specifier" => {
-                    frame = self.enter_class(node);
+                    self.enter_class(node);
                 }
-                "function_definition" => frame = self.enter_function(node).unwrap_or_default(),
-                "lambda_expression" => {
-                    self.fn_ranges.push((node.start_byte(), node.end_byte()));
-                    frame.fn_ranges = 1;
-                }
+                "function_definition" => self.enter_function(node),
+                "lambda_expression" => self.fn_ranges.push((node.start_byte(), node.end_byte())),
                 "call_expression" => self.record_call_expression(node),
                 "new_expression" => self.record_new_expression(node),
                 _ => {}
             }
-            if frame != Frame::default() {
-                stack.push(WalkEvent::Exit(frame));
+            if marks != self.marks() {
+                stack.push(WalkEvent::Exit(marks));
             }
             // Anonymous tokens never match a kind above and have no children.
             let first_child = stack.len();
@@ -150,13 +149,13 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn record_include(&mut self, node: Node<'a>) {
-        let Some(path_node) = node.child_by_field_name("path") else {
+        // Only `"local.h"` (string_literal) is a project-local header; `<stdio.h>` (system_lib_string) is external.
+        let Some(path_node) = node
+            .child_by_field_name("path")
+            .filter(|p| p.kind() == "string_literal")
+        else {
             return;
         };
-        // Only `"local.h"` (string_literal) is a project-local header; `<stdio.h>` (system_lib_string) is external.
-        if path_node.kind() != "string_literal" {
-            return;
-        }
         let header = strip_c_quotes(node_text(path_node, self.source));
         if !header.is_empty() {
             self.imports.push(glob_import(header, 1, String::new()));
@@ -175,15 +174,10 @@ impl<'a> ExtractCtx<'a> {
         let scope = self.ns_scopes.join("::");
         let Some(target) = target else {
             // Fallback parse for `using namespace a::b;` if tree-sitter wraps differently.
-            let rest = node_text(node, self.source)
-                .trim()
-                .strip_prefix("using namespace");
-            if let Some(ns) = rest.map(|r| {
-                r.trim()
-                    .trim_end_matches(';')
-                    .trim()
-                    .trim_start_matches("::")
-            }) {
+            let text = node_text(node, self.source).trim();
+            if let Some(rest) = text.strip_prefix("using namespace") {
+                let ns = rest.trim().trim_end_matches(';').trim();
+                let ns = ns.trim_start_matches("::");
                 if !ns.is_empty() {
                     self.imports.push(glob_import(ns, 0, scope));
                 }
@@ -213,7 +207,7 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
-    fn enter_namespace(&mut self, node: Node<'a>) -> Frame {
+    fn enter_namespace(&mut self, node: Node<'a>) {
         let name = node
             .child_by_field_name("name")
             .map(|n| extract_ccpp_qualified_text(n, self.source))
@@ -227,35 +221,23 @@ impl<'a> ExtractCtx<'a> {
                 .or_default()
                 .insert(self.ns_scopes.join("::"));
         }
-        let pushed = self.ns_scopes.len() - before;
         // Anonymous namespace `namespace { ... }` gives internal linkage (translation-unit private).
-        let anon_ns = usize::from(pushed == 0);
-        self.anon_ns_depth += anon_ns;
-        Frame {
-            ns_scopes: pushed,
-            scopes: pushed,
-            anon_ns,
-            ..Frame::default()
+        if self.ns_scopes.len() == before {
+            self.anon_ns_depth += 1;
         }
     }
 
-    fn enter_class(&mut self, node: Node<'a>) -> Frame {
+    fn enter_class(&mut self, node: Node<'a>) {
         // Ignore forward declarations (`class Foo;`) that have no `body`.
         if node.child_by_field_name("body").is_none() {
-            return Frame::default();
+            return;
         }
         let name = node
             .child_by_field_name("name")
-            .map(|n| extract_ccpp_qualified_text(n, self.source))
-            .map(|s| s.rsplit("::").next().unwrap_or_default().to_string())
+            .map(|n| last_segment(n, self.source))
             .filter(|s| !s.is_empty());
-        let Some(name) = name else {
-            self.class_stack.push(None);
-            return Frame {
-                classes: 1,
-                ..Frame::default()
-            };
-        };
+        self.class_stack.push(name.clone());
+        let Some(name) = name else { return };
 
         self.defined_types
             .entry(self.ns_scopes.join("::"))
@@ -275,61 +257,47 @@ impl<'a> ExtractCtx<'a> {
                     "type_identifier" | "qualified_identifier" | "template_type"
                 )
             }) {
-                let full = extract_ccpp_qualified_text(base, self.source);
-                let base = full.rsplit("::").next().unwrap_or_default().trim();
+                let base = last_segment(base, self.source);
                 if !base.is_empty() && base != name {
-                    self.class_bases
-                        .entry(name.clone())
-                        .or_default()
-                        .push(base.to_string());
+                    self.class_bases.entry(name.clone()).or_default().push(base);
                 }
             }
         }
-
-        self.scopes.push(name.clone());
-        self.class_stack.push(Some(name));
-        Frame {
-            scopes: 1,
-            classes: 1,
-            ..Frame::default()
-        }
+        self.scopes.push(name);
     }
 
-    /// Records a function definition and returns the scopes its body runs in, or `None`
-    /// when the node is not a real function definition.
-    fn enter_function(&mut self, node: Node<'a>) -> Option<Frame> {
-        let decl = node.child_by_field_name("declarator")?;
+    /// Records a function definition and enters its scopes; error-recovered nodes that are
+    /// not real function definitions are left alone.
+    fn enter_function(&mut self, node: Node<'a>) {
+        let Some(decl) = node.child_by_field_name("declarator") else {
+            return;
+        };
         // A valid C/C++ function definition always has a `function_declarator` (`name(...)`);
         // error-recovered `class MY_API Widget : public Base { ... }` or `namespace foo { ... }`
         // nodes lack one and must not become phantom functions.
-        let name_node = unwrap_c_declarator_name(decl)?;
-        let (name, prefix_segs) = match name_node.kind() {
-            "qualified_identifier" => {
-                let full = extract_ccpp_qualified_text(name_node, self.source);
-                let mut segs: Vec<String> = full
-                    .trim_start_matches("::")
-                    .split("::")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                (segs.pop()?, segs)
+        let Some(name_node) = unwrap_c_declarator_name(decl) else {
+            return;
+        };
+        let full = match name_node.kind() {
+            "qualified_identifier" => extract_ccpp_qualified_text(name_node, self.source),
+            "field_identifier" | "destructor_name" | "operator_name" | "identifier" => {
+                node_text(name_node, self.source).trim().to_string()
             }
-            "field_identifier" | "destructor_name" | "operator_name" | "identifier" => (
-                node_text(name_node, self.source).trim().to_string(),
-                Vec::new(),
-            ),
-            _ => return None,
+            _ => return,
         };
-        if name.is_empty() {
-            return None;
-        }
-        let enclosing_class = self.class_stack.last().cloned().flatten();
-        let container = prefix_segs.last().cloned().or(enclosing_class);
-        let kind = if container.is_some() {
-            SymbolKind::Method
-        } else {
-            SymbolKind::Function
+        let mut prefix_segs: Vec<String> = full
+            .trim_start_matches("::")
+            .split("::")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let Some(name) = prefix_segs.pop() else {
+            return;
         };
+        let container = prefix_segs
+            .last()
+            .cloned()
+            .or_else(|| self.class_stack.last().cloned().flatten());
 
         // If tree-sitter error-recovery merged a preceding `class`/`namespace` block (e.g. Qt
         // `Q_OBJECT`) into this `function_definition` via a direct `ERROR` child before `declarator`,
@@ -339,7 +307,10 @@ impl<'a> ExtractCtx<'a> {
             .children(&mut cursor)
             .any(|ch| ch.is_error() && ch.end_byte() <= decl.start_byte());
         let span_node = if has_error_before_decl { decl } else { node };
-        let is_static = has_c_static_storage(node, self.source);
+        let is_static = node.named_children(&mut cursor).any(|child| {
+            child.kind() == "storage_class_specifier"
+                && node_text(child, self.source).trim() == "static"
+        });
 
         // In C/C++, `static` free functions and definitions inside anonymous namespaces in `.c`/`.cpp`
         // files have internal linkage (private to that translation unit), whereas `static inline`
@@ -348,7 +319,8 @@ impl<'a> ExtractCtx<'a> {
             self.is_header || (self.anon_ns_depth == 0 && (container.is_some() || !is_static));
         let is_main = name == "main" && self.ns_scopes.is_empty() && container.is_none();
 
-        let extra_scopes = prefix_segs.len();
+        // Out-of-line `void Foo::bar() { ... }` bodies run inside `Foo`.
+        let is_out_of_line = !prefix_segs.is_empty();
         self.scopes.extend(prefix_segs);
         let scope_start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
         let qualified_name = self.scopes[scope_start..]
@@ -358,23 +330,29 @@ impl<'a> ExtractCtx<'a> {
             .collect::<Vec<_>>()
             .join("::");
 
-        let sig_source = match node.child_by_field_name("body") {
-            Some(body) if body.start_byte() >= span_node.start_byte() => self
-                .source
-                .get(span_node.start_byte()..body.start_byte())
-                .unwrap_or(""),
-            _ => node_text(span_node, self.source),
-        };
+        let sig_end = node
+            .child_by_field_name("body")
+            .map(|body| body.start_byte())
+            .filter(|&body_start| body_start >= span_node.start_byte())
+            .unwrap_or(span_node.end_byte());
+        let sig_source = self
+            .source
+            .get(span_node.start_byte()..sig_end)
+            .unwrap_or("");
 
         let start = span_node.start_position();
         let end = node.end_position();
         self.defs.push(RawDef {
             name: name.clone(),
             qualified_name,
+            kind: if container.is_some() {
+                SymbolKind::Method
+            } else {
+                SymbolKind::Function
+            },
             container: container.clone(),
             module_scope: self.ns_scopes.join("::"),
             lexical_parent_range: self.fn_ranges.last().copied(),
-            kind,
             line: start.row + 1,
             end_line: end.row + 1,
             col: start.column + 1,
@@ -390,17 +368,9 @@ impl<'a> ExtractCtx<'a> {
 
         self.scopes.push(name);
         self.fn_ranges.push((node.start_byte(), node.end_byte()));
-        // Out-of-line `void Foo::bar() { ... }` bodies run inside `Foo`.
-        let in_class = container.is_some() && extra_scopes > 0;
-        if in_class {
+        if is_out_of_line {
             self.class_stack.push(container);
         }
-        Some(Frame {
-            scopes: extra_scopes + 1,
-            classes: usize::from(in_class),
-            fn_ranges: 1,
-            ..Frame::default()
-        })
     }
 
     fn record_call_expression(&mut self, node: Node<'a>) {
@@ -425,10 +395,7 @@ impl<'a> ExtractCtx<'a> {
                 let qualifier = func
                     .child_by_field_name("argument")
                     .and_then(|arg| extract_c_receiver(arg, self.source));
-                let raw_target = match &qualifier {
-                    Some(q) => format!("{q}.{name}"),
-                    None => format!(".{name}"),
-                };
+                let raw_target = format!("{}.{name}", qualifier.as_deref().unwrap_or_default());
                 RawCall {
                     is_method_call: true,
                     ..new_call(node, field, name, qualifier, raw_target)
@@ -608,27 +575,21 @@ fn extract_ccpp_qualified_text(node: Node<'_>, source: &str) -> String {
 }
 
 fn extract_ccpp_leaf_text(node: Node<'_>, source: &str) -> String {
-    match node.kind() {
-        "template_type" | "template_function" => template_name(node)
-            .map(|n| node_text(n, source).trim().to_string())
-            .unwrap_or_default(),
-        _ => node_text(node, source).trim().to_string(),
-    }
+    let named = match node.kind() {
+        "template_type" | "template_function" => template_name(node),
+        _ => Some(node),
+    };
+    named.map_or_else(String::new, |n| node_text(n, source).trim().to_string())
 }
 
-fn has_c_static_storage(func_node: Node<'_>, source: &str) -> bool {
-    let mut cursor = func_node.walk();
-    let found = func_node.named_children(&mut cursor).any(|child| {
-        child.kind() == "storage_class_specifier" && node_text(child, source).trim() == "static"
-    });
-    found
-}
-
-fn is_ccpp_header_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    [".h", ".hh", ".hpp", ".hxx"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+/// The last `::` segment of a (possibly qualified or templated) name.
+fn last_segment(node: Node<'_>, source: &str) -> String {
+    let full = extract_ccpp_qualified_text(node, source);
+    full.rsplit("::")
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 fn glob_import(source_hint: &str, relative_dots: usize, module_scope: String) -> RawImport {
