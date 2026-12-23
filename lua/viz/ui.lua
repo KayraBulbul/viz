@@ -45,6 +45,19 @@ local TREE_FOOTERS = {
 
 local session = nil
 
+-- Row highlights are drawn per visible line instead of stored as extmarks for every row.
+vim.api.nvim_set_decoration_provider(NS_TREE, {
+  on_win = function(_, _, buf)
+    return session ~= nil and buf == session.tree_buf
+  end,
+  on_line = function(_, _, buf, line)
+    local row = session.rows[line + 1]
+    for _, hl in ipairs(row and tree_mod.highlights(row) or {}) do
+      pcall(vim.api.nvim_buf_set_extmark, buf, NS_TREE, line, hl[2], { end_col = hl[3], hl_group = hl[1], ephemeral = true })
+    end
+  end,
+})
+
 local function valid_border_char(val)
   return type(val) == "string" and vim.fn.strchars(val) <= 1 and vim.fn.strdisplaywidth(val) <= 1
 end
@@ -141,9 +154,10 @@ local function refresh_tree_title(s)
   apply_win_title(s.tree_win, s.layout.border, tree_title(s), footer)
 end
 
-local function set_lines(buf, lines)
+-- Replaces lines [first, last) (0-based) of `buf`; -1 for `last` means the end.
+local function set_lines(buf, first, last, lines)
   vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_buf_set_lines(buf, first, last, false, lines)
   vim.bo[buf].modifiable = false
 end
 
@@ -207,7 +221,7 @@ local function set_preview_placeholder(s, title, lines)
   vim.api.nvim_buf_clear_namespace(s.preview_buf, NS_PREVIEW, 0, -1)
   pcall(vim.treesitter.stop, s.preview_buf)
   vim.bo[s.preview_buf].syntax = ""
-  set_lines(s.preview_buf, vim.tbl_map(single_line, lines))
+  set_lines(s.preview_buf, 0, -1, vim.tbl_map(single_line, lines))
   apply_win_title(s.preview_win, s.layout.border, single_line(title))
 end
 
@@ -267,7 +281,7 @@ local function update_preview(s)
   end
 
   if s.preview_file ~= abs_path then
-    set_lines(s.preview_buf, lines)
+    set_lines(s.preview_buf, 0, -1, lines)
     apply_preview_syntax(s.preview_buf, ft_or_err)
     s.preview_file = abs_path
   end
@@ -287,14 +301,31 @@ local function update_preview(s)
   s.preview_key = key
 end
 
--- Redraws the tree and moves the cursor to `target_line`, else to the row with
+-- Moves the cursor to `target_line`, else to the row with `target_path`, else keeps `prev_line`;
+-- then updates the title and the preview.
+local function place_cursor(s, target_line, target_path, prev_line)
+  if not target_line and target_path then
+    for i, row in ipairs(s.rows) do
+      if row.path_key == target_path then
+        target_line = i
+        break
+      end
+    end
+  end
+  local count = vim.api.nvim_buf_line_count(s.tree_buf)
+  pcall(vim.api.nvim_win_set_cursor, s.tree_win, { math.min(math.max(1, target_line or prev_line), count), 0 })
+
+  refresh_tree_title(s)
+  update_preview(s)
+end
+
+-- Redraws the whole tree and moves the cursor to `target_line`, else to the row with
 -- `target_path` (default: the row under the cursor), else keeps the line number.
 local function render_tree(s, target_line, target_path)
   if not vim.api.nvim_buf_is_valid(s.tree_buf) or not vim.api.nvim_win_is_valid(s.tree_win) then
     return
   end
   local prev_row, prev_line = cursor_row(s)
-  target_path = target_path or (prev_row and prev_row.path_key)
 
   local rows, lines = tree_mod.render(s.tree)
   s.rows = rows
@@ -304,27 +335,18 @@ local function render_tree(s, target_line, target_path)
         or "  (empty call graph)",
     }
   end
-  set_lines(s.tree_buf, lines)
+  set_lines(s.tree_buf, 0, -1, lines)
+  place_cursor(s, target_line, target_path or (prev_row and prev_row.path_key), prev_line)
+end
 
-  vim.api.nvim_buf_clear_namespace(s.tree_buf, NS_TREE, 0, -1)
-  for i, row in ipairs(rows) do
-    for _, hl in ipairs(row.highlights) do
-      pcall(vim.api.nvim_buf_set_extmark, s.tree_buf, NS_TREE, i - 1, hl[2], { end_col = hl[3], hl_group = hl[1] })
-    end
+-- Rewrites only the rows of line `i` and below that changed when that row was expanded or collapsed.
+local function patch_row(s, i)
+  local old_n, new_n = tree_mod.update_row(s.tree, s.rows, i)
+  local lines = {}
+  for k = i, i + new_n do
+    lines[#lines + 1] = s.rows[k].text
   end
-
-  if not target_line and target_path then
-    for i, row in ipairs(rows) do
-      if row.path_key == target_path then
-        target_line = i
-        break
-      end
-    end
-  end
-  pcall(vim.api.nvim_win_set_cursor, s.tree_win, { math.min(math.max(1, target_line or prev_line), #lines), 0 })
-
-  refresh_tree_title(s)
-  update_preview(s)
+  set_lines(s.tree_buf, i - 1, i + old_n, lines)
 end
 
 local function lsp_want_key(mode, row)
@@ -374,9 +396,14 @@ local function maybe_enrich_lsp(s, row)
     tree_mod.set_lsp_edges(tree, mode, node_id, edges)
     local should_expand = s.lsp_want_expand[key]
     s.lsp_want_expand[key] = nil
-    if should_expand and edges and #edges > 0 and tree.mode == mode then
+    -- An empty answer changes nothing on screen.
+    if not (edges and #edges > 0) then
+      return
+    end
+    if should_expand and tree.mode == mode then
       tree.expanded[row.path_key] = true
     end
+    -- New edges can change children and roots anywhere, so redraw everything (once per node and mode).
     render_tree(s)
   end)
   if not ok then
@@ -690,7 +717,8 @@ function M.open(index, opts)
       s.lsp_want_expand[lsp_want_key(s.tree.mode, row)] = nil
     end
     if changed then
-      render_tree(s, line)
+      patch_row(s, line)
+      place_cursor(s, line)
     end
     if not was_expanded then
       maybe_enrich_lsp(s, row)
@@ -704,7 +732,8 @@ function M.open(index, opts)
     end
     local action, target = tree_mod.collapse_or_parent(s.tree, row)
     if action == "collapsed" then
-      render_tree(s, target)
+      patch_row(s, target)
+      place_cursor(s, target)
     elseif action == "parent" then
       pcall(vim.api.nvim_win_set_cursor, s.tree_win, { target, 0 })
       update_preview(s)

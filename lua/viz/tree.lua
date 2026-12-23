@@ -9,7 +9,7 @@ local function sanitize_line(s)
   if type(s) ~= "string" then
     return ""
   end
-  return (s:gsub("[\r\n]+", " "))
+  return s:find("[\r\n]") and (s:gsub("[\r\n]+", " ")) or s
 end
 
 local function edge_priority(edge)
@@ -278,98 +278,160 @@ function M.get_root_ids(state)
   return collect_filtered_roots(state, lowercase(state.filter))
 end
 
-local function format_row(node, edge, call_count, depth, expandable, expanded, is_cycle)
-  local parts, highlights, col = {}, {}, 0
+--- Display pieces of `row` in order (indent, glyph, name, count, cycle tag, edge tag, location),
+--- followed by the highlight group of the glyph, name, edge tag and location.
+local function pieces(row)
+  local node, edge = row.node, row.edge
+  local glyph, glyph_hl = "• ", "VizLocation"
+  if row.is_cycle then
+    glyph, glyph_hl = "↺ ", "VizCycle"
+  elseif row.expanded then
+    glyph, glyph_hl = "▾ ", "VizGlyph"
+  elseif row.expandable then
+    glyph, glyph_hl = "▸ ", "VizGlyph"
+  end
+  local tag, tag_hl = "", nil
+  if edge and edge.source == "lsp" then
+    tag, tag_hl = " [LSP]", "VizLspTag"
+  elseif edge and edge.confidence == "heuristic" then
+    tag, tag_hl = " ~", "VizHeuristic"
+  end
+  local loc, loc_hl = "", "VizLocation"
+  if node.external then
+    loc, loc_hl = " [ext]", "VizExternal"
+  elseif node.file and node.file ~= "" then
+    loc = sanitize_line("  " .. (node.line > 0 and node.file .. ":" .. node.line or node.file))
+  end
+  return string.rep("  ", row.depth),
+    glyph,
+    sanitize_line(node.qualified_name ~= "" and node.qualified_name or node.name),
+    row.call_count > 1 and " ×" .. row.call_count or "",
+    row.is_cycle and " [cycle]" or "",
+    tag,
+    loc,
+    glyph_hl,
+    node.external and "VizExternal" or "VizNodeName",
+    tag_hl,
+    loc_hl
+end
 
-  local function push(text, hl)
-    text = sanitize_line(text)
-    if text ~= "" then
-      parts[#parts + 1] = text
-      if hl then
-        highlights[#highlights + 1] = { hl, col, col + #text }
-      end
-      col = col + #text
+--- Highlights of `row` as `{ group, start_col, end_col }` byte ranges of `row.text`.
+function M.highlights(row)
+  local indent, glyph, name, count, cycle, tag, loc, glyph_hl, name_hl, tag_hl, loc_hl = pieces(row)
+  local hls, col = {}, #indent
+  local function add(text, hl)
+    if hl and text ~= "" then
+      hls[#hls + 1] = { hl, col, col + #text }
+    end
+    col = col + #text
+  end
+  add(glyph, glyph_hl)
+  add(name, name_hl)
+  add(count, "VizCount")
+  add(cycle, "VizCycle")
+  add(tag, tag_hl)
+  add(loc, loc_hl)
+  return hls
+end
+
+--- (Re)derive what `row` shows from the current state: whether it can and does expand, and its text.
+local function set_row_state(state, row)
+  row.expandable = not row.is_cycle and row.depth < MAX_DEPTH and has_children(state, row.node_id)
+  row.expanded = row.expandable and state.expanded[row.path_key] == true
+  local indent, glyph, name, count, cycle, tag, loc = pieces(row)
+  row.text = indent .. glyph .. name .. count .. cycle .. tag .. loc
+end
+
+--- Append the rows of the visible descendants of expanded `parent` to `out`.
+local function add_children(state, out, parent, ancestors)
+  local parent_id = parent.node_id
+  ancestors[parent_id] = true
+  for _, child in ipairs(M.get_children(state, parent_id)) do
+    local row = {
+      node_id = child.target_id,
+      node = child.node,
+      edge = child.edge,
+      call_count = child.count,
+      path_key = make_path_key(parent.path_key, child.target_id),
+      parent = parent,
+      depth = parent.depth + 1,
+      is_cycle = ancestors[child.target_id] == true,
+    }
+    set_row_state(state, row)
+    out[#out + 1] = row
+    if row.expanded then
+      add_children(state, out, row, ancestors)
     end
   end
-
-  push(string.rep("  ", depth))
-  if is_cycle then
-    push("↺ ", "VizCycle")
-  elseif expanded then
-    push("▾ ", "VizGlyph")
-  elseif expandable then
-    push("▸ ", "VizGlyph")
-  else
-    push("• ", "VizLocation")
-  end
-  push(node.qualified_name ~= "" and node.qualified_name or node.name, node.external and "VizExternal" or "VizNodeName")
-  if call_count > 1 then
-    push(" ×" .. call_count, "VizCount")
-  end
-  if is_cycle then
-    push(" [cycle]", "VizCycle")
-  end
-  if edge and edge.source == "lsp" then
-    push(" [LSP]", "VizLspTag")
-  elseif edge and edge.confidence == "heuristic" then
-    push(" ~", "VizHeuristic")
-  end
-  if node.external then
-    push(" [ext]", "VizExternal")
-  elseif node.file and node.file ~= "" then
-    push("  " .. (node.line > 0 and node.file .. ":" .. node.line or node.file), "VizLocation")
-  end
-
-  return table.concat(parts), highlights
+  ancestors[parent_id] = nil
 end
 
 --- Render visible rows and display lines for `state`.
 function M.render(state)
-  local rows = {}
-  local lines = {}
-  local ancestors = {}
-
-  local function visit(node, edge, call_count, depth, parent_path, parent_line_nr)
-    local node_id = node.id
-    local path_key = make_path_key(parent_path, node_id)
-    local is_cycle = ancestors[node_id] == true
-    local expandable = not is_cycle and depth < MAX_DEPTH and has_children(state, node_id)
-    local expanded = expandable and state.expanded[path_key] == true
-
-    local text, highlights = format_row(node, edge, call_count, depth, expandable, expanded, is_cycle)
-    local line_nr = #rows + 1
-    rows[line_nr] = {
-      line_nr = line_nr,
-      node_id = node_id,
-      node = node,
-      edge = edge,
-      call_count = call_count,
-      path_key = path_key,
-      parent_path = parent_path,
-      parent_line_nr = parent_line_nr,
-      depth = depth,
-      expandable = expandable,
-      expanded = expanded,
-      is_cycle = is_cycle,
-      text = text,
-      highlights = highlights,
+  local rows, lines, ancestors = {}, {}, {}
+  for _, root_id in ipairs(M.get_root_ids(state)) do
+    local row = {
+      node_id = root_id,
+      node = state.index.nodes_by_id[root_id],
+      call_count = 1,
+      path_key = root_id,
+      depth = 0,
+      is_cycle = false,
     }
-    lines[line_nr] = text
-
-    if expanded then
-      ancestors[node_id] = true
-      for _, child in ipairs(M.get_children(state, node_id)) do
-        visit(child.node, child.edge, child.count, depth + 1, path_key, line_nr)
-      end
-      ancestors[node_id] = nil
+    set_row_state(state, row)
+    rows[#rows + 1] = row
+    if row.expanded then
+      add_children(state, rows, row, ancestors)
     end
   end
+  for i, row in ipairs(rows) do
+    row.line_nr = i
+    lines[i] = row.text
+  end
+  return rows, lines
+end
 
-  for _, root_id in ipairs(M.get_root_ids(state)) do
-    visit(state.index.nodes_by_id[root_id], nil, 1, 0, nil, nil)
+--- Rebuild `rows[i]` and its descendants in place after it was expanded, collapsed or got new
+--- children. Returns how many rows below it were replaced and how many replaced them.
+function M.update_row(state, rows, i)
+  local row = rows[i]
+  local after = i + 1
+  while rows[after] and rows[after].depth > row.depth do
+    after = after + 1
   end
 
-  return rows, lines
+  set_row_state(state, row)
+  local fresh = {}
+  if row.expanded then
+    local ancestors, up = {}, row.parent
+    while up do
+      ancestors[up.node_id] = true
+      up = up.parent
+    end
+    add_children(state, fresh, row, ancestors)
+  end
+
+  local old_n, new_n, total = after - i - 1, #fresh, #rows
+  local delta = new_n - old_n
+  if delta > 0 then
+    for k = total, after, -1 do
+      rows[k + delta] = rows[k]
+      rows[k + delta].line_nr = k + delta
+    end
+  elseif delta < 0 then
+    for k = after, total do
+      rows[k + delta] = rows[k]
+      rows[k + delta].line_nr = k + delta
+    end
+    for k = total + delta + 1, total do
+      rows[k] = nil
+    end
+  end
+  for k = 1, new_n do
+    rows[i + k] = fresh[k]
+    fresh[k].line_nr = i + k
+  end
+  return old_n, new_n
 end
 
 function M.toggle(state, row)
@@ -401,8 +463,8 @@ function M.collapse_or_parent(state, row)
   if row.expanded and was_expanded then
     return "collapsed", row.line_nr
   end
-  if row.parent_line_nr then
-    return "parent", row.parent_line_nr
+  if row.parent then
+    return "parent", row.parent.line_nr
   end
   return "noop", row.line_nr
 end

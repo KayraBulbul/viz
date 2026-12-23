@@ -672,6 +672,185 @@ run_test("ui opens two-pane modal, updates preview safely, survives placeholders
   cleanup_dir(tmp)
 end)
 
+run_test("ui expand and collapse rewrite only the affected rows and skip no-op LSP re-renders", function()
+  config.setup({ lsp = true })
+  local nodes, edges, entry_points = {}, {}, {}
+  for i = 1, 20000 do
+    nodes[i] = { id = "f.py::n" .. i, name = "n" .. i, qualified_name = "n" .. i, kind = "function", file = "f.py", line = i, end_line = i, col = 1, signature = "", is_entry_point = true, external = false }
+    entry_points[i] = nodes[i].id
+  end
+  for _, call in ipairs({ { 7, 8 }, { 7, 9 }, { 7, 10 }, { 8, 7 } }) do
+    edges[#edges + 1] = { caller_id = "f.py::n" .. call[1], callee_id = "f.py::n" .. call[2], file = "f.py", line = call[1], col = 1, confidence = "exact" }
+  end
+  local idx = cli.index_graph({ version = 1, root = "/proj", files = {}, nodes = nodes, edges = edges, entry_points = entry_points })
+  local s = ui.open(idx)
+
+  local written, orig_set_lines = 0, vim.api.nvim_buf_set_lines
+  vim.api.nvim_buf_set_lines = function(buf, first, last, strict, lines)
+    if buf == s.tree_buf then
+      written = written + #lines
+    end
+    return orig_set_lines(buf, first, last, strict, lines)
+  end
+  local function press(line, key)
+    vim.api.nvim_win_set_cursor(s.tree_win, { line, 0 })
+    vim.api.nvim_feedkeys(key, "tx", false)
+  end
+  -- The incrementally patched buffer and rows must equal a fresh render of the same state.
+  local function check(msg)
+    local _, lines = tree_mod.render(s.tree)
+    assert_eq(vim.api.nvim_buf_get_lines(s.tree_buf, 0, -1, false), lines, msg .. ": buffer lines")
+    assert_eq(#s.rows, #lines, msg .. ": row count")
+    for i, row in ipairs(s.rows) do
+      assert(row.line_nr == i and row.text == lines[i], msg .. ": row " .. i)
+      assert(row.parent == nil or s.rows[row.parent.line_nr] == row.parent, msg .. ": parent of row " .. i)
+    end
+  end
+
+  press(7, "l")
+  assert_eq(written, 4, "expanding one row rewrites it and its 3 children only")
+  assert_eq(#s.rows, 20003, "children inserted")
+  assert_eq(vim.api.nvim_win_get_cursor(s.tree_win)[1], 7, "cursor stays on the expanded row")
+  check("expand")
+  -- The no-client LSP lookup finishes without anything changing, so nothing is redrawn.
+  vim.wait(100, function() return false end)
+  assert_eq(written, 4, "no-op LSP result does not re-render")
+
+  press(9, "l") -- children are sorted: n10, n8, n9
+  assert_eq(written, 6, "expanding a child rewrites it and its cycle row only")
+  assert(s.rows[10].is_cycle, "n8 -> n7 is shown as a cycle")
+  check("nested expand")
+
+  press(7, "h")
+  assert_eq(written, 7, "collapsing rewrites one row")
+  assert_eq(#s.rows, 20000, "descendants removed")
+  check("collapse")
+
+  press(7, "l")
+  assert_eq(#s.rows, 20004, "re-expanding restores the nested expansion")
+  check("re-expand")
+
+  local hls = tree_mod.highlights(s.rows[7])
+  assert_eq(
+    hls,
+    { { "VizGlyph", 0, 4 }, { "VizNodeName", 4, 6 }, { "VizLocation", 6, 14 } },
+    "row highlights"
+  )
+  assert_eq(s.rows[7].text, "▾ n7  f.py:7", "row text")
+
+  vim.api.nvim_buf_set_lines = orig_set_lines
+  ui.close()
+  config.setup({})
+end)
+
+run_test("ui redraws roots when a non-empty LSP reply changes what a filter reaches", function()
+  local tmp = make_temp_dir("lsp_filter")
+  vim.fn.writefile({ "def main():", "    pass", "def helper():", "    pass" }, tmp .. "/a.py")
+  local idx
+  cli.scan({ root = tmp, no_cache = true }, function(err, res)
+    assert(not err, err)
+    idx = res
+  end)
+  assert(vim.wait(5000, function() return idx end, 10), "fixture scan timed out")
+  local main_id
+  for id, node in pairs(idx.nodes_by_id) do
+    if node.name == "main" then
+      main_id = id
+    end
+  end
+
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local orig_get_clients, orig_input = vim.lsp.get_clients, vim.ui.input
+  local client = {
+    id = 901,
+    offset_encoding = "utf-16",
+    config = { root_dir = tmp },
+    is_stopped = function() return false end,
+    supports_method = function() return true end,
+    cancel_request = function() end,
+    request = function(_, method, _, cb)
+      vim.schedule(function()
+        if method:find("prepare") then
+          cb(nil, { item("main", 0) })
+        else
+          cb(nil, { { to = item("helper", 2), fromRanges = { range(1, 4, 5) } } })
+        end
+      end)
+      return true, 1
+    end,
+  }
+  vim.lsp.get_clients = function() return { client } end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx, { root_node_ids = { main_id } })
+  vim.ui.input = function(_, on_confirm) on_confirm("helper") end
+  vim.api.nvim_feedkeys("/", "tx", false) -- before the reply: `helper` is not reachable from `main`
+  assert_eq(#s.rows, 0, "no match before the LSP reply")
+  assert(vim.wait(2000, function() return #s.rows == 1 end, 10), "LSP reply must surface the match")
+  assert_eq(s.rows[1].node.name, "helper", "filtered root appears")
+  local _, lines = tree_mod.render(s.tree)
+  assert_eq(vim.api.nvim_buf_get_lines(s.tree_buf, 0, -1, false), lines, "buffer equals a fresh render")
+
+  vim.lsp.get_clients, vim.ui.input = orig_get_clients, orig_input
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("ui redraws roots for an LSP reply that lands after a mode switch", function()
+  local tmp = make_temp_dir("lsp_mode")
+  vim.fn.writefile({ "def main():", "    pass", "def helper():", "    pass", "def synth():", "    pass" }, tmp .. "/a.py")
+  local function node(name, line)
+    return { id = "a.py::" .. name .. ":" .. line, name = name, qualified_name = name, kind = "function", file = "a.py", line = line, end_line = line + 1, col = 1, signature = "", is_entry_point = false, external = false }
+  end
+  local idx = cli.index_graph({
+    version = 1, root = tmp, files = {}, nodes = { node("main", 1), node("helper", 3) }, edges = {}, entry_points = {},
+  })
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local orig_get_clients = vim.lsp.get_clients
+  vim.lsp.get_clients = function()
+    return { {
+      id = 902,
+      offset_encoding = "utf-16",
+      config = { root_dir = tmp },
+      is_stopped = function() return false end,
+      supports_method = function() return true end,
+      cancel_request = function() end,
+      request = function(_, method, _, cb)
+        vim.schedule(function()
+          cb(nil, method:find("prepare") and { item("main", 0) } or { { to = item("synth", 4), fromRanges = { range(1, 4, 5) } } })
+        end)
+        return true, 1
+      end,
+    } }
+  end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx)
+  assert_eq(#s.rows, 2, "roots are the project nodes")
+  vim.api.nvim_win_set_cursor(s.tree_win, { 1, 0 })
+  vim.api.nvim_feedkeys("l", "tx", false) -- asks the server about `main` (outgoing)
+  vim.api.nvim_feedkeys("i", "tx", false) -- switches to incoming before the reply lands
+  assert(vim.wait(2000, function() return #s.rows == 3 end, 10), "synthesised node must become a root")
+  local _, lines = tree_mod.render(s.tree)
+  assert_eq(vim.api.nvim_buf_get_lines(s.tree_buf, 0, -1, false), lines, "buffer equals a fresh render")
+
+  vim.lsp.get_clients = orig_get_clients
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
 -- ============================================================================
 -- Suite 5: Optional LSP call hierarchy enrichment
 -- ============================================================================
