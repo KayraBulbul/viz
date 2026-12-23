@@ -1,7 +1,5 @@
 use crate::schema::{FileInfo, Graph, ANALYZER_VERSION, SCHEMA_VERSION};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -10,12 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Borrowed when saving (no graph clone), owned when loaded.
-#[derive(Serialize, Deserialize)]
-struct CacheEnvelope<'a> {
-    analyzer_version: Cow<'a, str>,
-    manifest_fingerprint: Cow<'a, str>,
-    graph: Cow<'a, Graph>,
+/// Hex digest of everything a cached graph depends on.
+///
+/// A cache file is the compact graph JSON, a newline, then this key. Checking
+/// freshness is therefore one hash plus a string compare, and a hit can be
+/// printed as stored without parsing it.
+fn freshness_key(version: u32, root: &str, files: &[FileInfo], fingerprint: &str) -> String {
+    let inputs = serde_json::to_vec(&(ANALYZER_VERSION, version, root, fingerprint, files))
+        .expect("plain data always serializes");
+    format!("{:x}", Sha256::digest(inputs))
 }
 
 pub fn default_cache_dir() -> Option<PathBuf> {
@@ -34,27 +35,47 @@ pub fn cache_path_for(root: &Path, cache_dir: &Path) -> PathBuf {
     cache_dir.join(format!("{digest:x}.json"))
 }
 
-pub fn load_if_fresh(
+/// Returns the cached graph as compact, newline-terminated JSON if it is still fresh.
+pub fn load_json_if_fresh(
     cache_path: &Path,
     expected_root: &str,
     current_files: &[FileInfo],
     manifest_fingerprint: &str,
-) -> Option<Graph> {
+) -> Option<String> {
     if current_files
         .iter()
         .any(|f| f.mtime_secs.is_none() || f.mtime_nanos.is_none())
     {
         return None;
     }
-    let raw = fs::read_to_string(cache_path).ok()?;
-    let envelope: CacheEnvelope = serde_json::from_str(&raw).ok()?;
-    let graph = envelope.graph;
-    let fresh = envelope.analyzer_version == ANALYZER_VERSION
-        && envelope.manifest_fingerprint == manifest_fingerprint
-        && graph.version == SCHEMA_VERSION
-        && graph.root == expected_root
-        && graph.files == current_files;
-    fresh.then(|| graph.into_owned())
+    let mut raw = fs::read_to_string(cache_path).ok()?;
+    let key = freshness_key(
+        SCHEMA_VERSION,
+        expected_root,
+        current_files,
+        manifest_fingerprint,
+    );
+    let key_start = raw.len().checked_sub(key.len())?;
+    if raw.get(key_start..)? != key {
+        return None;
+    }
+    raw.truncate(key_start);
+    Some(raw)
+}
+
+pub fn load_if_fresh(
+    cache_path: &Path,
+    expected_root: &str,
+    current_files: &[FileInfo],
+    manifest_fingerprint: &str,
+) -> Option<Graph> {
+    let json = load_json_if_fresh(
+        cache_path,
+        expected_root,
+        current_files,
+        manifest_fingerprint,
+    )?;
+    serde_json::from_str(&json).ok()
 }
 
 pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io::Result<()> {
@@ -63,16 +84,20 @@ pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io:
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache path has no parent"))?;
     fs::create_dir_all(parent)?;
 
-    let serialized = serde_json::to_vec(&CacheEnvelope {
-        analyzer_version: Cow::Borrowed(ANALYZER_VERSION),
-        manifest_fingerprint: Cow::Borrowed(manifest_fingerprint),
-        graph: Cow::Borrowed(graph),
-    })?;
+    let mut contents = serde_json::to_vec(graph)?;
+    contents.push(b'\n');
+    let key = freshness_key(
+        graph.version,
+        &graph.root,
+        &graph.files,
+        manifest_fingerprint,
+    );
+    contents.extend_from_slice(key.as_bytes());
 
     // Write to a unique temp file and rename so readers never see a partial cache.
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let result = fs::write(&tmp_path, serialized).and_then(|()| fs::rename(&tmp_path, cache_path));
+    let result = fs::write(&tmp_path, contents).and_then(|()| fs::rename(&tmp_path, cache_path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }

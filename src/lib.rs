@@ -3,8 +3,9 @@ pub mod cache;
 pub mod schema;
 pub mod walker;
 
-use crate::schema::{Graph, SCHEMA_VERSION};
-use std::io;
+use crate::analyze::RustWorkspaceInfo;
+use crate::schema::{FileInfo, Graph, SCHEMA_VERSION};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,65 +24,124 @@ impl Default for ScanOptions {
     }
 }
 
-pub fn scan_project(path: &Path, options: &ScanOptions) -> io::Result<Graph> {
-    let root = path.canonicalize().map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!("cannot access '{}': {err}", path.display()),
-        )
-    })?;
-    if !root.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path is not a directory: {}", root.display()),
-        ));
-    }
-    let Some(root_str) = root.to_str().map(str::to_owned) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("root path is not valid UTF-8: {}", root.display()),
-        ));
-    };
+/// Everything known about a project before choosing between the cache and a full analysis.
+struct Project {
+    root: PathBuf,
+    root_str: String,
+    files: Vec<FileInfo>,
+    rust_crates: RustWorkspaceInfo,
+    manifest_fp: String,
+    cache_file: Option<PathBuf>,
+}
 
-    let files = walker::collect_files(&root)?;
-    let (rust_crates, manifest_fp) = analyze::discover_rust_crates(&root, &files);
-
-    let cache_file = options
-        .cache_dir
-        .clone()
-        .or_else(cache::default_cache_dir)
-        .filter(|_| options.use_cache)
-        .map(|dir| cache::cache_path_for(&root, &dir));
-
-    if let Some(cached) = cache_file
-        .as_deref()
-        .and_then(|file| cache::load_if_fresh(file, &root_str, &files, &manifest_fp))
-    {
-        return Ok(cached);
-    }
-
-    let (nodes, edges, entry_points) = analyze::analyze_files(&root, &files, &rust_crates);
-    let graph = Graph {
-        version: SCHEMA_VERSION,
-        root: root_str,
-        generated_at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
-        files,
-        nodes,
-        edges,
-        entry_points,
-    };
-
-    if let Some(cache_file) = &cache_file {
-        if let Err(err) = cache::save(cache_file, &graph, &manifest_fp) {
-            walker::warn(format_args!(
-                "failed to write cache '{}': {err}",
-                cache_file.display()
+impl Project {
+    fn open(path: &Path, options: &ScanOptions) -> io::Result<Self> {
+        let root = path.canonicalize().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("cannot access '{}': {err}", path.display()),
+            )
+        })?;
+        if !root.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path is not a directory: {}", root.display()),
             ));
         }
+        let Some(root_str) = root.to_str().map(str::to_owned) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("root path is not valid UTF-8: {}", root.display()),
+            ));
+        };
+
+        let files = walker::collect_files(&root)?;
+        let (rust_crates, manifest_fp) = analyze::discover_rust_crates(&root, &files);
+        let cache_file = options
+            .cache_dir
+            .clone()
+            .or_else(cache::default_cache_dir)
+            .filter(|_| options.use_cache)
+            .map(|dir| cache::cache_path_for(&root, &dir));
+
+        Ok(Self {
+            root,
+            root_str,
+            files,
+            rust_crates,
+            manifest_fp,
+            cache_file,
+        })
     }
-    Ok(graph)
+
+    /// The cached graph as compact JSON, if the cache is enabled and still fresh.
+    fn cached_json(&self) -> Option<String> {
+        let cache_file = self.cache_file.as_deref()?;
+        cache::load_json_if_fresh(cache_file, &self.root_str, &self.files, &self.manifest_fp)
+    }
+
+    /// Uses the parsed cache entry when there is one, otherwise analyzes and refreshes the cache.
+    fn into_graph(self, cached_json: Option<String>) -> Graph {
+        if let Some(graph) = cached_json.and_then(|json| serde_json::from_str(&json).ok()) {
+            return graph;
+        }
+
+        let (nodes, edges, entry_points) =
+            analyze::analyze_files(&self.root, &self.files, &self.rust_crates);
+        let graph = Graph {
+            version: SCHEMA_VERSION,
+            root: self.root_str,
+            generated_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            files: self.files,
+            nodes,
+            edges,
+            entry_points,
+        };
+
+        if let Some(cache_file) = &self.cache_file {
+            if let Err(err) = cache::save(cache_file, &graph, &self.manifest_fp) {
+                walker::warn(format_args!(
+                    "failed to write cache '{}': {err}",
+                    cache_file.display()
+                ));
+            }
+        }
+        graph
+    }
+}
+
+pub fn scan_project(path: &Path, options: &ScanOptions) -> io::Result<Graph> {
+    let project = Project::open(path, options)?;
+    let cached = project.cached_json();
+    Ok(project.into_graph(cached))
+}
+
+/// Scans a project and writes the graph as newline-terminated JSON.
+///
+/// A fresh cache entry is copied out as stored, without parsing and
+/// re-serializing the graph. This is byte-identical to serializing the cached
+/// graph, because the cache holds exactly that serialization.
+pub fn write_scan(
+    path: &Path,
+    options: &ScanOptions,
+    pretty: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let project = Project::open(path, options)?;
+    let cached = project.cached_json();
+    if let (Some(json), false) = (&cached, pretty) {
+        return out.write_all(json.as_bytes());
+    }
+
+    let graph = project.into_graph(cached);
+    if pretty {
+        serde_json::to_writer_pretty(&mut *out, &graph)?;
+    } else {
+        serde_json::to_writer(&mut *out, &graph)?;
+    }
+    writeln!(out)
 }
 
 #[cfg(test)]
@@ -214,5 +274,30 @@ mod tests {
         let missing_err = scan_project(&missing, &ScanOptions::default()).unwrap_err();
         assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
         assert!(missing_err.to_string().contains("does-not-exist"));
+    }
+
+    #[test]
+    fn write_scan_prints_cache_hits_identically_to_fresh_scans() {
+        let project = TempDir::new().expect("project dir");
+        let cache_dir = TempDir::new().expect("cache dir");
+        fs::write(project.path().join("app.rs"), "fn main() {}\n").expect("write app.rs");
+        let opts = ScanOptions {
+            use_cache: true,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+        };
+        let scan = |pretty| {
+            let mut out = Vec::new();
+            write_scan(project.path(), &opts, pretty, &mut out).expect("write scan");
+            out
+        };
+
+        let fresh = scan(false);
+        assert!(fresh.ends_with(b"}\n"));
+        assert_eq!(scan(false), fresh, "raw cache hit");
+
+        let pretty = scan(true);
+        let compact: Graph = serde_json::from_slice(&fresh).expect("compact json");
+        assert_eq!(serde_json::from_slice::<Graph>(&pretty).unwrap(), compact);
+        assert_eq!(pretty, scan(true), "pretty cache hit");
     }
 }

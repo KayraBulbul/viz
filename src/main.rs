@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process;
-use viz::{scan_project, ScanOptions};
+use viz::{write_scan, ScanOptions};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -59,13 +59,7 @@ fn main() {
 }
 
 fn run_scan(path: &Path, options: &ScanOptions, pretty: bool) -> io::Result<()> {
-    let graph = scan_project(path, options)?;
     let mut writer = BufWriter::with_capacity(1 << 16, io::stdout().lock());
-    if pretty {
-        serde_json::to_writer_pretty(&mut writer, &graph)?;
-    } else {
-        serde_json::to_writer(&mut writer, &graph)?;
-    }
-    writeln!(writer)?;
+    write_scan(path, options, pretty, &mut writer)?;
     writer.flush()
 }
