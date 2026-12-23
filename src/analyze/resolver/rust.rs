@@ -2086,8 +2086,10 @@ impl<'a> ResolverCtx<'a> {
         visited: &mut HashSet<(usize, String, String)>,
     ) -> bool {
         let key = (fidx, scope.to_string(), sym.to_string());
-        if let Some(&cached) = self.external_import_cache.borrow().get(&key) {
-            if depth == 0 || !cached {
+        // Only top-level queries (fresh `visited`) are cached: a deeper result depends on what
+        // the shared `visited` set already pruned, so it is not a pure function of the key.
+        if depth == 0 {
+            if let Some(&cached) = self.external_import_cache.borrow().get(&key) {
                 return cached;
             }
         }
