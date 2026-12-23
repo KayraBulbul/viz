@@ -294,6 +294,42 @@ run_test("init commands :Viz, :VizCursor, :VizRefresh, get_last_index, and cance
   cleanup_dir(tmp)
 end)
 
+run_test(":VizCursor maps the cursor through unsaved buffer changes to the saved file", function()
+  local tmp = make_temp_dir("unsaved")
+  vim.fn.mkdir(tmp .. "/.git", "p")
+  local file = tmp .. "/a.py"
+  vim.fn.writefile({ "def first():", "    return 1", "def second():", "    return 2", "def third():", "    return 3" }, file)
+  viz.setup({ lsp = false })
+  vim.cmd("edit " .. vim.fn.fnameescape(file))
+  local function root_at(line, msgs)
+    vim.api.nvim_win_set_cursor(0, { line, 0 })
+    local notify = vim.notify
+    vim.notify = function(msg) msgs[#msgs + 1] = msg end
+    vim.cmd("VizCursor")
+    assert(vim.wait(5000, function() return ui.is_open() end, 15), ":VizCursor did not open the modal")
+    vim.notify = notify
+    local name = ui.get_session().rows[1].node.name
+    ui.close()
+    return name
+  end
+
+  vim.api.nvim_buf_set_lines(0, 0, 0, false, { "# one", "# two" }) -- everything shifts down by two
+  local msgs = {}
+  assert_eq(root_at(3, msgs), "first", "cursor on `def first` after inserting lines above")
+  assert_eq(root_at(7, msgs), "third", "cursor on `def third`")
+  assert_eq(msgs, {}, "exactly mapped lines do not warn")
+
+  vim.api.nvim_buf_set_lines(0, 5, 6, false, { "    return 22", "    x = 1" }) -- grow `second`'s body
+  assert_eq(root_at(8, msgs), "third", "cursor below grown lines")
+  assert_eq(#msgs, 0, "no warning below the edit")
+  assert_eq(root_at(7, msgs), "second", "cursor on an added line uses the nearest saved line")
+  assert_eq(#msgs, 1, "added lines warn: " .. vim.inspect(msgs))
+
+  vim.cmd("enew!")
+  viz.setup({})
+  cleanup_dir(tmp)
+end)
+
 run_test("config setup warns once per unknown or invalid option and uses the default", function()
   local warnings, notify = {}, vim.notify
   vim.notify = function(msg) warnings[#warnings + 1] = msg end

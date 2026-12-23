@@ -23,6 +23,31 @@ local function load_ui()
   return ui
 end
 
+--- Translate buffer line `line` to the line of the saved file, which is what the scan indexed.
+--- The second result is false when `line` lies in unsaved edits that add or remove lines.
+local function saved_line(bufnr, line)
+  local ok, disk = pcall(vim.fn.readfile, vim.api.nvim_buf_get_name(bufnr))
+  if not ok then
+    return line, false
+  end
+  local function text(lines)
+    return table.concat(lines, "\n") .. "\n"
+  end
+  local hunks = vim.diff(text(disk), text(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)), { result_type = "indices" })
+  local delta = 0
+  for _, h in ipairs(hunks) do
+    local sa, ca, sb, cb = unpack(h) -- `ca` saved lines from `sa` became `cb` buffer lines from `sb`
+    local first = cb == 0 and sb + 1 or sb
+    if line < first then
+      break
+    elseif line < first + cb then
+      return ca == cb and sa + line - sb or math.max(sa, 1), ca == cb
+    end
+    delta = delta + ca - cb
+  end
+  return line + delta, true
+end
+
 function M.setup(opts)
   return config.setup(opts)
 end
@@ -54,6 +79,14 @@ function M.open(opts)
   local cursor = vim.api.nvim_win_get_cursor(origin_win)
   local cursor_line = opts.line or cursor[1]
   local cursor_col = opts.col or (cursor[2] + 1)
+  local scan_line = cursor_line -- the cursor line in the saved file
+  if opts.cursor and origin_buf_path ~= "" and vim.bo[origin_buf].modified then
+    local exact
+    scan_line, exact = saved_line(origin_buf, cursor_line)
+    if not exact then
+      notify("the cursor is on unsaved changes; using the nearest line of the saved file", vim.log.levels.WARN)
+    end
+  end
 
   local root = opts.root
   if type(root) ~= "string" or root == "" then
@@ -100,7 +133,7 @@ function M.open(opts)
 
     local root_node_ids, focus_node
     if opts.cursor then
-      focus_node = cli.find_node_at_cursor(index, origin_buf_path, cursor_line, cursor_col)
+      focus_node = cli.find_node_at_cursor(index, origin_buf_path, scan_line, cursor_col)
       if focus_node then
         root_node_ids = { focus_node.id }
       else
