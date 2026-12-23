@@ -300,6 +300,27 @@ mod tests {
     }
 
     #[test]
+    fn non_utf8_bytes_do_not_drop_the_file_or_shift_positions() {
+        let project = TempDir::new().expect("project dir");
+        let src =
+            b"/* J\xf6rg */ int helper(void) { return 1; }\nint main(void) { return helper(); }\n";
+        fs::write(project.path().join("x.c"), src).expect("write x.c");
+        let opts = ScanOptions {
+            use_cache: false,
+            ..ScanOptions::default()
+        };
+
+        let graph = scan_project(project.path(), &opts).expect("scan");
+        let pos: Vec<_> = graph
+            .nodes
+            .iter()
+            .map(|n| (&*n.name, n.line, n.col))
+            .collect();
+        assert_eq!(pos, [("helper", 1, 12), ("main", 2, 1)]);
+        assert!(graph.edges.iter().any(|e| e.callee_id == "x.c::helper:1"));
+    }
+
+    #[test]
     fn no_cache_does_not_create_cache_file() {
         let project = TempDir::new().expect("project dir");
         let cache_dir = TempDir::new().expect("cache dir");

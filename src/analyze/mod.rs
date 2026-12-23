@@ -332,6 +332,21 @@ fn parse_cargo_crate_names(content: &str) -> Vec<String> {
     names
 }
 
+/// Reads a file as text. Invalid UTF-8 bytes (Latin-1 comments in old C/C++) become `?`, one per
+/// byte, so offsets, lines and columns stay unchanged; valid UTF-8 is not copied.
+fn read_source(path: &Path) -> io::Result<String> {
+    String::from_utf8(fs::read(path)?).or_else(|err| {
+        let mut bytes = err.into_bytes();
+        let mut at = 0;
+        while let Err(e) = std::str::from_utf8(&bytes[at..]) {
+            let start = at + e.valid_up_to();
+            at = e.error_len().map_or(bytes.len(), |len| start + len);
+            bytes[start..at].fill(b'?');
+        }
+        String::from_utf8(bytes).map_err(io::Error::other)
+    })
+}
+
 fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, String> {
     let extractor =
         extractor_for(file.language).ok_or_else(|| format!("no extractor for {}", file.path))?;
@@ -342,7 +357,7 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, Stri
         ));
     }
 
-    let source = fs::read_to_string(root.join(&file.path))
+    let source = read_source(&root.join(&file.path))
         .map_err(|err| format!("cannot read '{}': {err}", file.path))?;
 
     let mut parser = Parser::new();
