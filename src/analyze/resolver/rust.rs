@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 /// Definition indices plus the confidence they were found with.
 type Resolved = (Vec<usize>, Confidence);
@@ -55,6 +56,96 @@ fn split_first(path: &str) -> (&str, &str) {
 fn strip_keyword<'p>(path: &'p str, keyword: &str) -> Option<&'p str> {
     let rest = path.strip_prefix(keyword)?;
     (rest.is_empty() || rest.starts_with("::")).then(|| rest.trim_start_matches("::"))
+}
+
+/// What a lookup in one file searches for.
+#[derive(Clone, Copy)]
+enum Target<'t> {
+    /// A free function, or a binding, called `callee_name`.
+    Function,
+    /// The associated function `callee_name` of the type with this name.
+    Method(&'t str),
+}
+
+impl Target<'_> {
+    /// The name an import must bind for this lookup to follow it, and which an external
+    /// import of that name shadows globs for.
+    fn bound_name<'n>(self, callee_name: &'n str) -> &'n str
+    where
+        Self: 'n,
+    {
+        match self {
+            Target::Function => callee_name,
+            Target::Method(type_name) => type_name,
+        }
+    }
+
+    fn visit_key(self, callee_name: &str) -> String {
+        match self {
+            Target::Function => callee_name.to_string(),
+            Target::Method(type_name) => format!("{type_name}::{callee_name}"),
+        }
+    }
+
+    fn is_defined_in(self, info: &IndexedNode, scope: &str) -> bool {
+        info.module_scope == scope
+            && match self {
+                Target::Function => {
+                    info.kind != SymbolKind::Method && info.lexical_parent_range.is_none()
+                }
+                Target::Method(type_name) => info.container.as_deref() == Some(type_name),
+            }
+    }
+
+    /// Project-wide definitions that could be the lookup's result.
+    fn candidates<'a>(self, ctx: &ResolverCtx<'a>, callee_name: &str) -> &'a [usize] {
+        match self {
+            Target::Function => ctx.named(LanguageFamily::Rust, callee_name),
+            Target::Method(type_name) => {
+                ctx.methods_named(LanguageFamily::Rust, type_name, callee_name)
+            }
+        }
+    }
+
+    fn admits(self, info: &IndexedNode) -> bool {
+        matches!(self, Target::Method(_)) || info.kind != SymbolKind::Method
+    }
+
+    /// Whether a candidate can be reached through a glob import of its file's module.
+    fn is_top_level(self, info: &IndexedNode) -> bool {
+        self.admits(info)
+            && info.module_scope.is_empty()
+            && (matches!(self, Target::Method(_)) || info.lexical_parent_range.is_none())
+    }
+
+    /// The module path and name to resolve when following the named import `imp`.
+    fn import_path<'i>(
+        self,
+        imp: &'i RawImport,
+        callee_name: &'i str,
+    ) -> Option<(&'i str, &'i str)> {
+        match self {
+            Target::Function => {
+                if imp.kind != ImportKind::Symbol || imp.local_name != callee_name {
+                    return None;
+                }
+                let (parent, _) = imp.source_hint.rsplit_once("::")?;
+                let original = imp.imported_name.as_deref().unwrap_or(callee_name);
+                (!is_rust_stdlib_path(parent)).then_some((parent, original))
+            }
+            Target::Method(type_name) => (imp.local_name == type_name
+                && !is_rust_stdlib_path(&imp.source_hint))
+            .then_some((&imp.source_hint, callee_name)),
+        }
+    }
+
+    /// The path to resolve `callee_name` through when searching inside the glob `source_hint`.
+    fn glob_path(self, source_hint: &str) -> Cow<'_, str> {
+        match self {
+            Target::Function => Cow::Borrowed(source_hint),
+            Target::Method(type_name) => Cow::Owned(format!("{source_hint}::{type_name}")),
+        }
+    }
 }
 
 impl SimpleModTarget {
@@ -643,37 +734,32 @@ impl<'a> ResolverCtx<'a> {
         }
 
         // 1. Free function or `use`/`pub use` binding at every `(file_mod, inline_scope)` split.
-        for (file_mod, inline_scope) in mod_splits(&segs) {
-            let hits = self.find_fn_or_binding_in_rust_mod(
-                &file_mod,
-                &inline_scope,
-                callee_name,
-                explicit_root_file,
-                depth,
-                visited,
-            );
-            if !hits.0.is_empty() {
-                return hits;
-            }
+        let hits = self.find_in_mod_path(
+            &segs,
+            Target::Function,
+            callee_name,
+            explicit_root_file,
+            depth,
+            visited,
+        );
+        if !hits.0.is_empty() {
+            return hits;
         }
 
         // 2. Associated function / method `...::Type::method`.
         let Some((&type_name, mod_segs)) = segs.split_last() else {
             return nothing();
         };
-        for (file_mod, inline_scope) in mod_splits(mod_segs) {
-            let hits = self.find_type_method_or_binding_in_rust_mod(
-                &file_mod,
-                &inline_scope,
-                type_name,
-                callee_name,
-                explicit_root_file,
-                depth,
-                visited,
-            );
-            if !hits.0.is_empty() {
-                return hits;
-            }
+        let hits = self.find_in_mod_path(
+            mod_segs,
+            Target::Method(type_name),
+            callee_name,
+            explicit_root_file,
+            depth,
+            visited,
+        );
+        if !hits.0.is_empty() {
+            return hits;
         }
 
         // 2b. Re-exported intermediate or trailing module (named OR chained glob, top-level OR inline `mod`),
@@ -1078,427 +1164,162 @@ impl<'a> ResolverCtx<'a> {
         }
     }
 
-    pub(super) fn find_fn_or_binding_in_rust_mod(
+    /// Looks for `callee_name` (per `target`) in every file of every `(file_mod, inline_scope)`
+    /// split of the module path `segs`, longest file module first.
+    fn find_in_mod_path(
         &self,
-        file_mod: &str,
-        inline_scope: &str,
+        segs: &[&str],
+        target: Target,
         callee_name: &str,
         explicit_root_file: Option<&str>,
         depth: usize,
         visited: &mut HashSet<VisitKey>,
-    ) -> (Vec<usize>, Confidence) {
-        let Some(fidxs) = self
-            .by_module_path
-            .get(&(LanguageFamily::Rust, file_mod.to_string()))
-        else {
-            return (Vec::new(), Confidence::Exact);
-        };
-
-        let mut exact = Vec::new();
-        let mut heur = Vec::new();
-        for &fidx in fidxs {
-            if skip_other_crate_root(
-                &self.files[fidx].path,
-                self.rust_contexts[fidx].as_ref(),
-                explicit_root_file,
-            ) {
-                continue;
+    ) -> Resolved {
+        for (file_mod, inline_scope) in mod_splits(segs) {
+            let mut tally = Tally::default();
+            for fidx in self.rust_files_in(&file_mod, explicit_root_file) {
+                let found = self.find_in_single_rust_file(
+                    fidx,
+                    &inline_scope,
+                    target,
+                    callee_name,
+                    depth,
+                    visited,
+                );
+                tally.add(found, false);
             }
-            let (hits, conf) = self.find_fn_or_binding_in_single_rust_file(
-                fidx,
-                inline_scope,
-                callee_name,
-                depth,
-                visited,
-            );
-            if conf == Confidence::Exact {
-                exact.extend(hits);
-            } else {
-                heur.extend(hits);
+            let found = tally.finish();
+            if !found.0.is_empty() {
+                return found;
             }
         }
-        if !exact.is_empty() {
-            (exact, Confidence::Exact)
-        } else {
-            (heur, Confidence::Heuristic)
-        }
+        nothing()
     }
 
-    pub(super) fn find_fn_or_binding_in_single_rust_file(
+    /// Finds `callee_name` (per `target`) in `inline_scope` of one file: a local definition, a
+    /// named in-project import, or a definition reachable through the scope's glob imports.
+    fn find_in_single_rust_file(
         &self,
         fidx: usize,
         inline_scope: &str,
+        target: Target,
         callee_name: &str,
         depth: usize,
         visited: &mut HashSet<VisitKey>,
-    ) -> (Vec<usize>, Confidence) {
-        let key = (fidx, inline_scope.to_string(), callee_name.to_string());
+    ) -> Resolved {
+        let key = (
+            fidx,
+            inline_scope.to_string(),
+            target.visit_key(callee_name),
+        );
         if !visited.insert(key) {
-            return (Vec::new(), Confidence::Exact);
+            return nothing();
         }
 
-        let mut exact = Vec::new();
-        for &node_idx in self.named_in(fidx, callee_name) {
-            let info = &self.indexed[node_idx];
-            if info.kind != SymbolKind::Method
-                && info.module_scope == inline_scope
-                && info.lexical_parent_range.is_none()
-            {
-                exact.push(node_idx);
-            }
-        }
-        if !exact.is_empty() || depth >= MAX_REEXPORT_DEPTH {
-            return (exact, Confidence::Exact);
+        let local: Vec<usize> = self
+            .named_in(fidx, callee_name)
+            .iter()
+            .copied()
+            .filter(|&i| target.is_defined_in(&self.indexed[i], inline_scope))
+            .collect();
+        if !local.is_empty() || depth >= MAX_REEXPORT_DEPTH {
+            return (local, Confidence::Exact);
         }
 
-        let mut heur = Vec::new();
-        let target_file = &self.files[fidx];
+        let scope_imports = || {
+            let imports = &self.files[fidx].imports;
+            imports
+                .iter()
+                .filter(|imp| imp.module_scope == inline_scope)
+        };
         // Pass 1: named imports in `(fidx, inline_scope)`.
-        for imp in &target_file.imports {
-            if imp.module_scope != inline_scope || imp.kind == ImportKind::Glob {
-                continue;
-            }
-            if imp.kind == ImportKind::Symbol && imp.local_name == callee_name {
-                let orig = imp.imported_name.as_deref().unwrap_or(callee_name);
-                if let Some((parent, _)) = imp.source_hint.rsplit_once("::") {
-                    if !is_rust_stdlib_path(parent) {
-                        let (hits, conf) = self.resolve_rust_module_path(
-                            fidx,
-                            target_file,
-                            parent,
-                            orig,
-                            inline_scope,
-                            depth + 1,
-                            visited,
-                        );
-                        if conf == Confidence::Exact {
-                            exact.extend(hits);
-                        } else {
-                            heur.extend(hits);
-                        }
-                    }
-                }
+        let mut tally = Tally::default();
+        for imp in scope_imports().filter(|imp| imp.kind != ImportKind::Glob) {
+            if let Some((path, name)) = target.import_path(imp, callee_name) {
+                let found =
+                    self.resolve_rust_path(fidx, path, name, inline_scope, depth + 1, visited);
+                tally.add(found, false);
             }
         }
-        if !exact.is_empty() {
-            return (exact, Confidence::Exact);
+        if !tally.exact.is_empty() {
+            return tally.finish();
         }
 
         // In Rust, a named external import in this scope shadows any glob in the same scope
         // (after local definitions and named in-project imports have been checked above).
-        if self.scope_has_direct_external_named_import(fidx, inline_scope, callee_name) {
-            return (Vec::new(), Confidence::Exact);
+        let bound_name = target.bound_name(callee_name);
+        if self.scope_has_direct_external_named_import(fidx, inline_scope, bound_name) {
+            return nothing();
         }
 
         // Pass 2: glob imports in `(fidx, inline_scope)`.
-        // Fast path: check `by_name` directly against this scope's glob targets before recursing
-        // through every glob (turns 50-module mutual-glob scans from quadratic into O(1) per call).
-        let candidate_nodes = self
-            .by_name
-            .get(&(LanguageFamily::Rust, callee_name.to_string()));
-        let has_non_method_cand = candidate_nodes.is_some_and(|cands| {
-            cands
-                .iter()
-                .any(|&i| self.indexed[i].kind != SymbolKind::Method)
-        });
-        let is_aliased = self.rust_aliased_names.contains(callee_name);
-        if !has_non_method_cand && !is_aliased {
-            return (heur, Confidence::Heuristic);
+        // Fast path: check the project-wide index directly against this scope's glob targets
+        // before recursing through every glob (turns 50-module mutual-glob scans from quadratic
+        // into O(1) per call).
+        let candidates = target.candidates(self, callee_name);
+        let has_candidate = candidates.iter().any(|&i| target.admits(&self.indexed[i]));
+        if !has_candidate && !self.rust_aliased_names.contains(bound_name) {
+            return tally.finish();
         }
 
-        let mut glob_targets: Vec<(&RawImport, Vec<SimpleModTarget>)> = Vec::new();
-        for imp in &target_file.imports {
-            if imp.module_scope != inline_scope
-                || imp.kind != ImportKind::Glob
-                || is_rust_stdlib_path(&imp.source_hint)
-            {
+        let glob_targets: Vec<(&RawImport, Vec<SimpleModTarget>)> = scope_imports()
+            .filter(|imp| imp.kind == ImportKind::Glob && !is_rust_stdlib_path(&imp.source_hint))
+            .map(|imp| {
+                let targets =
+                    self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
+                (imp, targets)
+            })
+            .collect();
+
+        let mut fast = Vec::new();
+        let mut fast_multi = false;
+        for &node_idx in candidates {
+            let info = &self.indexed[node_idx];
+            if !target.is_top_level(info) {
                 continue;
             }
-            let targets =
-                self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
-            glob_targets.push((imp, targets));
-        }
-
-        if let Some(cands) = candidate_nodes {
-            let mut fast_multi = false;
-            for &node_idx in cands {
-                let info = &self.indexed[node_idx];
-                if info.kind == SymbolKind::Method
-                    || !info.module_scope.is_empty()
-                    || info.lexical_parent_range.is_some()
-                {
+            let node_mod = normalize_module_path(&info.file_path, LanguageFamily::Rust);
+            let cand_ctx = self
+                .by_file_path
+                .get(&info.file_path)
+                .and_then(|&cfidx| self.rust_contexts[cfidx].as_ref());
+            let mut matched = false;
+            for (_, targets) in &glob_targets {
+                if targets.iter().any(|t| t.has_inline_variant) {
                     continue;
                 }
-                let node_mod = normalize_module_path(&info.file_path, LanguageFamily::Rust);
-                let cand_ctx = self
-                    .by_file_path
-                    .get(&info.file_path)
-                    .and_then(|&cfidx| self.rust_contexts[cfidx].as_ref());
-                let mut matched = false;
-                for (_, targets) in &glob_targets {
-                    if targets.iter().any(|t| t.has_inline_variant) {
-                        continue;
-                    }
-                    if targets.iter().any(|t| {
-                        t.mod_path == node_mod
-                            && !skip_other_crate_root(
-                                &info.file_path,
-                                cand_ctx,
-                                t.exp_root.as_deref(),
-                            )
-                    }) {
-                        matched = true;
-                        if targets.len() > 1 {
-                            fast_multi = true;
-                        }
-                    }
-                }
-                if matched {
-                    exact.push(node_idx);
+                if targets.iter().any(|t| {
+                    t.mod_path == node_mod
+                        && !skip_other_crate_root(&info.file_path, cand_ctx, t.exp_root.as_deref())
+                }) {
+                    matched = true;
+                    fast_multi |= targets.len() > 1;
                 }
             }
-            if !exact.is_empty() {
-                let conf = if fast_multi {
-                    Confidence::Heuristic
-                } else {
-                    Confidence::Exact
-                };
-                return (exact, conf);
+            if matched {
+                fast.push(node_idx);
             }
+        }
+        if !fast.is_empty() {
+            let conf = if fast_multi {
+                Confidence::Heuristic
+            } else {
+                Confidence::Exact
+            };
+            return (fast, conf);
         }
 
         // Fallback: multi-hop glob chains or aliased re-exports inside globbed modules.
         for (imp, _) in glob_targets {
-            let (hits, conf) = self.resolve_rust_module_path(
-                fidx,
-                target_file,
-                &imp.source_hint,
-                callee_name,
-                inline_scope,
-                depth + 1,
-                visited,
-            );
-            if conf == Confidence::Exact {
-                exact.extend(hits);
-            } else {
-                heur.extend(hits);
-            }
+            let path = target.glob_path(&imp.source_hint);
+            let found =
+                self.resolve_rust_path(fidx, &path, callee_name, inline_scope, depth + 1, visited);
+            tally.add(found, false);
         }
-        if !exact.is_empty() {
-            (exact, Confidence::Exact)
-        } else {
-            (heur, Confidence::Heuristic)
-        }
+        tally.finish()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn find_type_method_or_binding_in_rust_mod(
-        &self,
-        file_mod: &str,
-        inline_scope: &str,
-        type_name: &str,
-        callee_name: &str,
-        explicit_root_file: Option<&str>,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
-    ) -> (Vec<usize>, Confidence) {
-        let Some(fidxs) = self
-            .by_module_path
-            .get(&(LanguageFamily::Rust, file_mod.to_string()))
-        else {
-            return (Vec::new(), Confidence::Exact);
-        };
-
-        let mut exact = Vec::new();
-        let mut heur = Vec::new();
-        for &fidx in fidxs {
-            if skip_other_crate_root(
-                &self.files[fidx].path,
-                self.rust_contexts[fidx].as_ref(),
-                explicit_root_file,
-            ) {
-                continue;
-            }
-            let (hits, conf) = self.find_type_method_or_binding_in_single_rust_file(
-                fidx,
-                inline_scope,
-                type_name,
-                callee_name,
-                depth,
-                visited,
-            );
-            if conf == Confidence::Exact {
-                exact.extend(hits);
-            } else {
-                heur.extend(hits);
-            }
-        }
-        if !exact.is_empty() {
-            (exact, Confidence::Exact)
-        } else {
-            (heur, Confidence::Heuristic)
-        }
-    }
-
-    pub(super) fn find_type_method_or_binding_in_single_rust_file(
-        &self,
-        fidx: usize,
-        inline_scope: &str,
-        type_name: &str,
-        callee_name: &str,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
-    ) -> (Vec<usize>, Confidence) {
-        let key = (
-            fidx,
-            inline_scope.to_string(),
-            format!("{type_name}::{callee_name}"),
-        );
-        if !visited.insert(key) {
-            return (Vec::new(), Confidence::Exact);
-        }
-
-        let mut exact = Vec::new();
-        for &node_idx in self.named_in(fidx, callee_name) {
-            let info = &self.indexed[node_idx];
-            if info.container.as_deref() == Some(type_name) && info.module_scope == inline_scope {
-                exact.push(node_idx);
-            }
-        }
-        if !exact.is_empty() || depth >= MAX_REEXPORT_DEPTH {
-            return (exact, Confidence::Exact);
-        }
-
-        let mut heur = Vec::new();
-        let target_file = &self.files[fidx];
-        // Pass 1: named imports in `(fidx, inline_scope)`.
-        for imp in &target_file.imports {
-            if imp.module_scope != inline_scope || imp.kind == ImportKind::Glob {
-                continue;
-            }
-            if imp.local_name == type_name && !is_rust_stdlib_path(&imp.source_hint) {
-                let (hits, conf) = self.resolve_rust_module_path(
-                    fidx,
-                    target_file,
-                    &imp.source_hint,
-                    callee_name,
-                    inline_scope,
-                    depth + 1,
-                    visited,
-                );
-                if conf == Confidence::Exact {
-                    exact.extend(hits);
-                } else {
-                    heur.extend(hits);
-                }
-            }
-        }
-        if !exact.is_empty() {
-            return (exact, Confidence::Exact);
-        }
-
-        // A named external import for `type_name` in this scope shadows globs (e.g. `use std::process::Command; use crate::cli::*;`),
-        // after local definitions and named in-project imports have been checked above.
-        if self.scope_has_direct_external_named_import(fidx, inline_scope, type_name) {
-            return (Vec::new(), Confidence::Exact);
-        }
-
-        // Pass 2: glob imports in `(fidx, inline_scope)`.
-        // Gate glob type fan-out in O(1) and check `by_container_and_name` directly against
-        // this scope's glob targets before recursing through every glob.
-        let candidate_nodes = self.by_container_and_name.get(&(
-            LanguageFamily::Rust,
-            type_name.to_string(),
-            callee_name.to_string(),
-        ));
-        let is_aliased = self.rust_aliased_names.contains(type_name);
-        if candidate_nodes.is_none() && !is_aliased {
-            return (heur, Confidence::Heuristic);
-        }
-
-        let mut glob_targets: Vec<(&RawImport, Vec<SimpleModTarget>)> = Vec::new();
-        for imp in &target_file.imports {
-            if imp.module_scope != inline_scope
-                || imp.kind != ImportKind::Glob
-                || is_rust_stdlib_path(&imp.source_hint)
-            {
-                continue;
-            }
-            let targets =
-                self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
-            glob_targets.push((imp, targets));
-        }
-
-        if let Some(cands) = candidate_nodes {
-            let mut fast_multi = false;
-            for &node_idx in cands {
-                let info = &self.indexed[node_idx];
-                if !info.module_scope.is_empty() {
-                    continue;
-                }
-                let node_mod = normalize_module_path(&info.file_path, LanguageFamily::Rust);
-                let cand_ctx = self
-                    .by_file_path
-                    .get(&info.file_path)
-                    .and_then(|&cfidx| self.rust_contexts[cfidx].as_ref());
-                let mut matched = false;
-                for (_, targets) in &glob_targets {
-                    if targets.iter().any(|t| t.has_inline_variant) {
-                        continue;
-                    }
-                    if targets.iter().any(|t| {
-                        t.mod_path == node_mod
-                            && !skip_other_crate_root(
-                                &info.file_path,
-                                cand_ctx,
-                                t.exp_root.as_deref(),
-                            )
-                    }) {
-                        matched = true;
-                        if targets.len() > 1 {
-                            fast_multi = true;
-                        }
-                    }
-                }
-                if matched {
-                    exact.push(node_idx);
-                }
-            }
-            if !exact.is_empty() {
-                let conf = if fast_multi {
-                    Confidence::Heuristic
-                } else {
-                    Confidence::Exact
-                };
-                return (exact, conf);
-            }
-        }
-
-        for (imp, _) in glob_targets {
-            let glob_type_path = format!("{}::{type_name}", imp.source_hint);
-            let (hits, conf) = self.resolve_rust_module_path(
-                fidx,
-                target_file,
-                &glob_type_path,
-                callee_name,
-                inline_scope,
-                depth + 1,
-                visited,
-            );
-            if conf == Confidence::Exact {
-                exact.extend(hits);
-            } else {
-                heur.extend(hits);
-            }
-        }
-        if !exact.is_empty() {
-            (exact, Confidence::Exact)
-        } else {
-            (heur, Confidence::Heuristic)
-        }
-    }
-
-    pub(super) fn find_in_same_file_rust_scope(
+    fn find_in_same_file_rust_scope(
         &self,
         file_idx: usize,
         base_scope: &str,
@@ -1506,41 +1327,31 @@ impl<'a> ResolverCtx<'a> {
         callee_name: &str,
         depth: usize,
         visited: &mut HashSet<VisitKey>,
-    ) -> (Vec<usize>, Confidence) {
-        let target_scope = join_colons(base_scope, rest);
-        let fn_matches = self.find_fn_or_binding_in_single_rust_file(
+    ) -> Resolved {
+        let found = self.find_in_single_rust_file(
             file_idx,
-            &target_scope,
+            &join_colons(base_scope, rest),
+            Target::Function,
             callee_name,
             depth,
             visited,
         );
-        if !fn_matches.0.is_empty() {
-            return fn_matches;
+        if !found.0.is_empty() || rest.is_empty() {
+            return found;
         }
-
-        if !rest.is_empty() {
-            let (mod_sub, type_name) = split_mod_and_type(rest);
-            let method_scope = join_colons(base_scope, mod_sub);
-            return self.find_type_method_or_binding_in_single_rust_file(
-                file_idx,
-                &method_scope,
-                type_name,
-                callee_name,
-                depth,
-                visited,
-            );
-        }
-        (Vec::new(), Confidence::Exact)
+        let (mod_sub, type_name) = split_mod_and_type(rest);
+        self.find_in_single_rust_file(
+            file_idx,
+            &join_colons(base_scope, mod_sub),
+            Target::Method(type_name),
+            callee_name,
+            depth,
+            visited,
+        )
     }
 
-    pub(super) fn rust_module_exists(&self, module_path: &str) -> bool {
-        self.by_module_path
-            .contains_key(&(LanguageFamily::Rust, module_path.to_string()))
-            || self.by_file_path.contains_key(&format!("{module_path}.rs"))
-            || self
-                .by_file_path
-                .contains_key(&format!("{module_path}/mod.rs"))
+    fn rust_module_exists(&self, module_path: &str) -> bool {
+        rust_mod_exists_in(self.by_module_path, self.by_file_path, module_path)
     }
 
     /// Resolves Rust `use` statements strictly inside `caller_mod_scope` (in Rust, child `mod` blocks
