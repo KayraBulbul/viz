@@ -15,6 +15,13 @@ struct Tally {
     heur: Vec<usize>,
 }
 
+/// What following one named `use` revealed about a call.
+enum Followed {
+    External,
+    Project(Resolved),
+    Ignored,
+}
+
 impl Tally {
     /// Files `found` under its confidence, or under `Heuristic` when `demote` is set.
     fn add(&mut self, (hits, conf): Resolved, demote: bool) {
@@ -22,6 +29,17 @@ impl Tally {
             self.exact.extend(hits);
         } else {
             self.heur.extend(hits);
+        }
+    }
+
+    fn into_lookup(self) -> Option<ImportLookup> {
+        let lookup = |hits, conf| Some(ImportLookup::Matched(tag_matches(hits, conf)));
+        if !self.exact.is_empty() {
+            lookup(self.exact, Confidence::Exact)
+        } else if !self.heur.is_empty() {
+            lookup(self.heur, Confidence::Heuristic)
+        } else {
+            None
         }
     }
 
@@ -46,6 +64,11 @@ fn mod_splits<'s>(segs: &'s [&str]) -> impl Iterator<Item = (String, String)> + 
 /// `a` joined with the `::` path `b` as a `/` path.
 fn join_path(a: &str, b: &str) -> String {
     join_slash(a, &b.replace("::", "/"))
+}
+
+/// The first segment of `path`, ignoring a leading `::`.
+fn crate_name(path: &str) -> &str {
+    split_first(path.strip_prefix("::").unwrap_or(path)).0
 }
 
 fn split_first(path: &str) -> (&str, &str) {
@@ -196,8 +219,7 @@ fn extend_unique(out: &mut Vec<SimpleModTarget>, targets: Vec<SimpleModTarget>) 
 
 impl<'a> ResolverCtx<'a> {
     pub(super) fn is_known_rust_crate_path(&self, qual: &str) -> bool {
-        let stripped = qual.strip_prefix("::").unwrap_or(qual);
-        self.rust_crates.contains_key(split_first(stripped).0)
+        self.rust_crates.contains_key(crate_name(qual))
     }
 
     /// The `lib.rs` of a workspace crate rooted at `src_dir`, when it is part of the project.
@@ -1354,6 +1376,13 @@ impl<'a> ResolverCtx<'a> {
         rust_mod_exists_in(self.by_module_path, self.by_file_path, module_path)
     }
 
+    /// Whether `path` names something in the project rather than an external crate.
+    fn is_in_project_path(&self, fidx: usize, path: &str, scope: &str) -> bool {
+        is_rust_relative_or_crate_path(path)
+            || self.rust_unprefixed_path_is_local(fidx, path, scope)
+            || self.is_known_rust_crate_path(path)
+    }
+
     /// Resolves Rust `use` statements strictly inside `caller_mod_scope` (in Rust, child `mod` blocks
     /// do not inherit parent `use` bindings). Checks named imports first, then glob imports for both
     /// unqualified calls (`go()`) and qualified calls (`Client::new()`, `api::Client::new()`).
@@ -1364,294 +1393,196 @@ impl<'a> ResolverCtx<'a> {
         call: &RawCall,
         caller_mod_scope: &str,
     ) -> ImportLookup {
-        let mut matched_external_import = false;
-        let mut matched_project_import = false;
-        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
-        let mut heur_matches: BTreeSet<usize> = BTreeSet::new();
+        let callee = call.callee_name.as_str();
+        let scope_imports = || {
+            let imports = &file.imports;
+            imports
+                .iter()
+                .filter(|imp| imp.module_scope == caller_mod_scope)
+        };
+
+        // Resolves `path::name` for one named import; `retry_parent` also looks for an external
+        // re-export of the path's last segment.
+        let follow = |path: &str, name: &str, retry_parent: bool| {
+            if !self.is_in_project_path(file_idx, path, caller_mod_scope) {
+                let is_external =
+                    callee.ends_with('!') || !is_rust_proc_macro_crate(crate_name(path));
+                return if is_external {
+                    Followed::External
+                } else {
+                    Followed::Ignored
+                };
+            }
+            let found = self.resolve_rust_module_path(
+                file_idx,
+                file,
+                path,
+                name,
+                caller_mod_scope,
+                0,
+                &mut HashSet::new(),
+            );
+            if !found.0.is_empty() {
+                return Followed::Project(found);
+            }
+            let mut ext_visited = HashSet::new();
+            let is_ext_reexport = self.glob_target_has_external_import(
+                file_idx,
+                path,
+                caller_mod_scope,
+                name,
+                0,
+                &mut ext_visited,
+            ) || retry_parent
+                && path.rsplit_once("::").is_some_and(|(parent, sym)| {
+                    self.glob_target_has_external_import(
+                        file_idx,
+                        parent,
+                        caller_mod_scope,
+                        sym,
+                        0,
+                        &mut ext_visited,
+                    )
+                });
+            if is_ext_reexport {
+                Followed::External
+            } else {
+                Followed::Project(nothing())
+            }
+        };
 
         // Pass A: named imports in `caller_mod_scope`.
-        for imp in &file.imports {
-            if imp.module_scope != caller_mod_scope || imp.kind == ImportKind::Glob {
-                continue;
-            }
-            if call.qualifier.is_none()
-                && !call.is_method_call
-                && imp.local_name == call.callee_name
-            {
-                let target_name = imp.imported_name.as_deref().unwrap_or(&call.callee_name);
-                if let Some((parent_mod, _)) = imp.source_hint.rsplit_once("::") {
-                    if is_rust_stdlib_path(parent_mod) {
-                        matched_external_import = true;
+        let mut tally = Tally::default();
+        let mut matched_external_import = false;
+        let mut matched_project_import = false;
+        for imp in scope_imports().filter(|imp| imp.kind != ImportKind::Glob) {
+            let followed = match call.qualifier.as_deref() {
+                None if !call.is_method_call && imp.local_name == callee => {
+                    let Some((parent_mod, _)) = imp.source_hint.rsplit_once("::") else {
                         continue;
-                    }
-                    let is_in_project = is_rust_relative_or_crate_path(parent_mod)
-                        || self.rust_unprefixed_path_is_local(
-                            file_idx,
-                            parent_mod,
-                            &imp.module_scope,
-                        )
-                        || self.is_known_rust_crate_path(parent_mod);
-                    if is_in_project {
-                        let mut visited = HashSet::new();
-                        let (hits, conf) = self.resolve_rust_module_path(
-                            file_idx,
-                            file,
-                            parent_mod,
-                            target_name,
-                            &imp.module_scope,
-                            0,
-                            &mut visited,
-                        );
-                        if !hits.is_empty() {
-                            matched_project_import = true;
-                            if conf == Confidence::Exact {
-                                exact_matches.extend(hits);
-                            } else {
-                                heur_matches.extend(hits);
-                            }
-                        } else {
-                            let mut ext_visited = HashSet::new();
-                            if self.glob_target_has_external_import(
-                                file_idx,
-                                parent_mod,
-                                &imp.module_scope,
-                                target_name,
-                                0,
-                                &mut ext_visited,
-                            ) {
-                                matched_external_import = true;
-                            } else {
-                                matched_project_import = true;
-                            }
-                        }
+                    };
+                    if is_rust_stdlib_path(parent_mod) {
+                        Followed::External
                     } else {
-                        let first_crate = parent_mod
-                            .strip_prefix("::")
-                            .unwrap_or(parent_mod)
-                            .split("::")
-                            .next()
-                            .unwrap_or("");
-                        if call.callee_name.ends_with('!') || !is_rust_proc_macro_crate(first_crate)
-                        {
-                            matched_external_import = true;
-                        }
+                        let target_name = imp.imported_name.as_deref().unwrap_or(callee);
+                        follow(parent_mod, target_name, false)
                     }
                 }
-            } else if let Some(qual) = call.qualifier.as_deref() {
-                if qual.starts_with("::") {
-                    continue;
-                }
-                let root_qual = qual.split("::").next();
-                if root_qual != Some(imp.local_name.as_str()) {
-                    continue;
-                }
-                if is_rust_stdlib_path(&imp.source_hint) {
-                    matched_external_import = true;
-                    continue;
-                }
-                let expanded_qual = if qual == imp.local_name {
-                    imp.source_hint.clone()
-                } else if let Some(rest) = qual.strip_prefix(&format!("{}::", imp.local_name)) {
-                    format!("{}::{rest}", imp.source_hint)
-                } else {
-                    continue;
-                };
-                let is_in_project = is_rust_relative_or_crate_path(&expanded_qual)
-                    || self.rust_unprefixed_path_is_local(
-                        file_idx,
-                        &expanded_qual,
-                        &imp.module_scope,
-                    )
-                    || self.is_known_rust_crate_path(&expanded_qual);
-                if is_in_project {
-                    let mut visited = HashSet::new();
-                    let (hits, conf) = self.resolve_rust_module_path(
-                        file_idx,
-                        file,
-                        &expanded_qual,
-                        &call.callee_name,
-                        &imp.module_scope,
-                        0,
-                        &mut visited,
-                    );
-                    if !hits.is_empty() {
-                        matched_project_import = true;
-                        if conf == Confidence::Exact {
-                            exact_matches.extend(hits);
-                        } else {
-                            heur_matches.extend(hits);
-                        }
+                Some(qual) if !qual.starts_with("::") && split_first(qual).0 == imp.local_name => {
+                    if is_rust_stdlib_path(&imp.source_hint) {
+                        Followed::External
                     } else {
-                        let mut ext_visited = HashSet::new();
-                        let is_ext_reexport = self.glob_target_has_external_import(
-                            file_idx,
-                            &expanded_qual,
-                            &imp.module_scope,
-                            &call.callee_name,
-                            0,
-                            &mut ext_visited,
-                        ) || expanded_qual.rsplit_once("::").is_some_and(
-                            |(parent, sym)| {
-                                self.glob_target_has_external_import(
-                                    file_idx,
-                                    parent,
-                                    &imp.module_scope,
-                                    sym,
-                                    0,
-                                    &mut ext_visited,
-                                )
-                            },
-                        );
-                        if is_ext_reexport {
-                            matched_external_import = true;
-                        } else {
-                            matched_project_import = true;
-                        }
-                    }
-                } else {
-                    let first_crate = expanded_qual
-                        .strip_prefix("::")
-                        .unwrap_or(&expanded_qual)
-                        .split("::")
-                        .next()
-                        .unwrap_or("");
-                    if call.callee_name.ends_with('!') || !is_rust_proc_macro_crate(first_crate) {
-                        matched_external_import = true;
+                        let expanded =
+                            format!("{}{}", imp.source_hint, &qual[imp.local_name.len()..]);
+                        follow(&expanded, callee, true)
                     }
                 }
+                _ => continue,
+            };
+            match followed {
+                Followed::External => matched_external_import = true,
+                Followed::Project(found) => {
+                    matched_project_import = true;
+                    tally.add(found, false);
+                }
+                Followed::Ignored => {}
             }
         }
-
-        if !exact_matches.is_empty() {
-            return ImportLookup::Matched(tag_matches(
-                exact_matches.into_iter().collect(),
-                Confidence::Exact,
-            ));
-        }
-        if !heur_matches.is_empty() {
-            return ImportLookup::Matched(tag_matches(
-                heur_matches.into_iter().collect(),
-                Confidence::Heuristic,
-            ));
-        }
-        if matched_external_import && !matched_project_import {
-            return ImportLookup::ExternalImport;
+        if let Some(found) = tally.into_lookup() {
+            return found;
         }
         if matched_project_import {
             return ImportLookup::NotImported;
         }
+        if matched_external_import {
+            return ImportLookup::ExternalImport;
+        }
 
         // Pass B: glob imports in `caller_mod_scope` (handles both `go()` and `Client::new()`).
         // Resolve exact project definitions FIRST (e.g. `use std::env; fn env() {}` resolves to `fn env`),
-        // then check recursively whether the glob target imports `target_sym` from an external crate
+        // then check recursively whether the glob target imports `sym` from an external crate
         // so external imports are not hijacked by heuristic fallbacks.
-        let target_sym = match call.qualifier.as_deref() {
-            None if !call.is_method_call => Some(call.callee_name.as_str()),
-            Some(q) if !q.starts_with("::") => q.split("::").next(),
-            _ => None,
+        let qualifier = match call.qualifier.as_deref() {
+            None if !call.is_method_call => None,
+            Some(q) if !q.starts_with("::") => Some(q),
+            _ => return ImportLookup::NotImported,
         };
+        let sym = qualifier.map_or(callee, |q| split_first(q).0);
+        let mut tally = Tally::default();
         let mut glob_saw_external = false;
         let mut glob_visited: HashSet<VisitKey> = HashSet::new();
-        let mut ext_visited: HashSet<(usize, String, String)> = HashSet::new();
-        for imp in &file.imports {
-            if imp.module_scope != caller_mod_scope
-                || imp.kind != ImportKind::Glob
-                || is_rust_stdlib_path(&imp.source_hint)
-            {
+        let mut ext_visited = HashSet::new();
+        for imp in scope_imports() {
+            if imp.kind != ImportKind::Glob || is_rust_stdlib_path(&imp.source_hint) {
                 continue;
             }
-            let glob_qual = match call.qualifier.as_deref() {
-                None if !call.is_method_call => imp.source_hint.clone(),
-                Some(q) if !q.starts_with("::") => format!("{}::{q}", imp.source_hint),
-                _ => continue,
+            let glob_qual = match qualifier {
+                None => imp.source_hint.clone(),
+                Some(q) => format!("{}::{q}", imp.source_hint),
             };
-            let (glob_hits, conf) = self.resolve_rust_module_path(
+            let found = self.resolve_rust_module_path(
                 file_idx,
                 file,
                 &glob_qual,
-                &call.callee_name,
-                &imp.module_scope,
+                callee,
+                caller_mod_scope,
                 0,
                 &mut glob_visited,
             );
-            if !glob_hits.is_empty() {
-                if conf == Confidence::Exact {
-                    exact_matches.extend(glob_hits);
-                } else {
-                    heur_matches.extend(glob_hits);
-                }
-                continue;
-            }
-            if let Some(sym) = target_sym {
-                if self.glob_target_has_external_import(
-                    file_idx,
-                    &imp.source_hint,
-                    caller_mod_scope,
-                    sym,
-                    0,
-                    &mut ext_visited,
-                ) {
-                    glob_saw_external = true;
-                    continue;
-                }
+            if !found.0.is_empty() {
+                tally.add(found, false);
+            } else if self.glob_target_has_external_import(
+                file_idx,
+                &imp.source_hint,
+                caller_mod_scope,
+                sym,
+                0,
+                &mut ext_visited,
+            ) {
+                glob_saw_external = true;
             }
         }
-
-        if !exact_matches.is_empty() {
-            ImportLookup::Matched(tag_matches(
-                exact_matches.into_iter().collect(),
-                Confidence::Exact,
-            ))
-        } else if !heur_matches.is_empty() {
-            ImportLookup::Matched(tag_matches(
-                heur_matches.into_iter().collect(),
-                Confidence::Heuristic,
-            ))
-        } else if glob_saw_external {
-            ImportLookup::ExternalImport
-        } else {
-            ImportLookup::NotImported
+        match tally.into_lookup() {
+            Some(found) => found,
+            None if glob_saw_external => ImportLookup::ExternalImport,
+            None => ImportLookup::NotImported,
         }
     }
 
-    pub(super) fn glob_target_has_external_import(
+    /// Whether a glob import of `glob_source` in `caller_mod_scope` leads to an external import
+    /// of `sym`.
+    fn glob_target_has_external_import(
         &self,
         file_idx: usize,
         glob_source: &str,
         caller_mod_scope: &str,
         sym: &str,
         depth: usize,
-        visited: &mut HashSet<(usize, String, String)>,
+        visited: &mut HashSet<VisitKey>,
     ) -> bool {
         if depth >= MAX_REEXPORT_DEPTH {
             return false;
         }
         // Case 1: `use super::*;` inside an inline `mod` -> inspect parent scope in the same file.
-        if glob_source == "super" || glob_source.starts_with("super::") {
-            let (super_count, rest) = count_leading_supers(glob_source);
-            let inline_parts: Vec<&str> = caller_mod_scope
-                .split("::")
-                .filter(|s| !s.is_empty())
-                .collect();
-            if super_count <= inline_parts.len() {
-                let parent_scope = inline_parts[..inline_parts.len() - super_count].join("::");
-                let target_scope = join_colons(&parent_scope, rest);
-                return self.scope_has_external_named_import(
-                    file_idx,
-                    &target_scope,
-                    sym,
-                    depth + 1,
-                    visited,
-                );
-            }
+        let (super_count, rest) = count_leading_supers(glob_source);
+        let inline_parts: Vec<&str> = caller_mod_scope
+            .split("::")
+            .filter(|s| !s.is_empty())
+            .collect();
+        if super_count > 0 && super_count <= inline_parts.len() {
+            let parent_scope = inline_parts[..inline_parts.len() - super_count].join("::");
+            let target_scope = join_colons(&parent_scope, rest);
+            return self.scope_has_external_named_import(
+                file_idx,
+                &target_scope,
+                sym,
+                depth + 1,
+                visited,
+            );
         }
         // Case 2: inline sibling/child module in the same file (`use prelude::*;` or `use self::prelude::*;`).
         let inline_rel = glob_source.strip_prefix("self::").unwrap_or(glob_source);
-        if !inline_rel.is_empty()
-            && !matches!(inline_rel, "crate" | "self" | "super")
-            && !inline_rel.starts_with("crate::")
-            && !inline_rel.starts_with("super::")
-        {
+        if !inline_rel.is_empty() && !is_rust_relative_or_crate_path(inline_rel) {
             let inline_target = join_colons(caller_mod_scope, inline_rel);
             if self.files[file_idx]
                 .imports
@@ -1670,113 +1601,84 @@ impl<'a> ResolverCtx<'a> {
         }
         // Case 3: file-based or file+inline-scope target (`use crate::prelude::*;`, `use crate::app::prelude::*;`,
         // file-based `use super::*;`, or workspace crate prelude).
-        for target in self.resolve_rust_simple_mod_targets(file_idx, glob_source, caller_mod_scope)
-        {
+        let targets = self.resolve_rust_simple_mod_targets(file_idx, glob_source, caller_mod_scope);
+        targets.iter().any(|target| {
             let segs: Vec<&str> = target
                 .mod_path
                 .split('/')
                 .filter(|s| !s.is_empty())
                 .collect();
-            for split in (0..=segs.len()).rev() {
-                let file_mod = segs[..split].join("/");
-                let inline_scope = segs[split..].join("::");
-                if let Some(fidxs) = self.by_module_path.get(&(LanguageFamily::Rust, file_mod)) {
-                    for &target_fidx in fidxs {
-                        if skip_other_crate_root(
-                            &self.files[target_fidx].path,
-                            self.rust_contexts[target_fidx].as_ref(),
-                            target.exp_root.as_deref(),
-                        ) {
-                            continue;
-                        }
-                        if self.scope_has_external_named_import(
-                            target_fidx,
+            let found = mod_splits(&segs).any(|(file_mod, inline_scope)| {
+                self.rust_files_in(&file_mod, target.exp_root.as_deref())
+                    .any(|tfidx| {
+                        self.scope_has_external_named_import(
+                            tfidx,
                             &inline_scope,
                             sym,
                             depth + 1,
                             visited,
-                        ) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
+                        )
+                    })
+            });
+            found
+        })
     }
 
-    pub(super) fn scope_has_direct_external_named_import(
-        &self,
-        fidx: usize,
-        scope: &str,
-        sym: &str,
-    ) -> bool {
+    /// Whether `scope` of `fidx` imports `sym` from an external crate (and defines no item of
+    /// that name itself), without following re-exports.
+    fn scope_has_direct_external_named_import(&self, fidx: usize, scope: &str, sym: &str) -> bool {
+        let file = &self.files[fidx];
         // Local type/trait/function definitions in this scope take precedence over external imports
         // (e.g. `use std::env; fn env() {}`, or a local `struct`/`trait` paired with a derive macro).
-        if self.files[fidx]
+        let defines_type = file
             .defined_types
             .get(scope)
-            .is_some_and(|types| types.contains(sym))
+            .is_some_and(|types| types.contains(sym));
+        if defines_type
+            || self
+                .named_in(fidx, sym)
+                .iter()
+                .any(|&i| Target::Function.is_defined_in(&self.indexed[i], scope))
         {
-            return false;
-        }
-        if self.named_in(fidx, sym).iter().any(|&node_idx| {
-            let info = &self.indexed[node_idx];
-            info.kind != SymbolKind::Method
-                && info.module_scope == scope
-                && info.lexical_parent_range.is_none()
-        }) {
             return false;
         }
 
         let mut saw_external = false;
-        for imp in &self.files[fidx].imports {
+        for imp in &file.imports {
             if imp.module_scope != scope || imp.kind == ImportKind::Glob || imp.local_name != sym {
                 continue;
             }
-            let check_path = imp
+            let (check_path, _) = imp
                 .source_hint
                 .rsplit_once("::")
-                .map(|(p, _)| p)
-                .unwrap_or(&imp.source_hint);
+                .unwrap_or((&imp.source_hint, ""));
             if is_rust_stdlib_path(check_path) {
                 saw_external = true;
-                continue;
-            }
-            let in_project = is_rust_relative_or_crate_path(check_path)
-                || self.rust_unprefixed_path_is_local(fidx, check_path, scope)
-                || self.is_known_rust_crate_path(check_path);
-            if in_project {
+            } else if self.is_in_project_path(fidx, check_path, scope) {
                 // An explicit in-project named import exists in this scope (e.g. `pub use zeroable::Zeroable`
                 // alongside `pub use probe_derive::Zeroable`), so do not suppress it as external.
                 return false;
-            }
-            // Proc-macro / derive crates live strictly in the macro namespace and cannot shadow
-            // types, traits, or functions re-exported via a sibling glob (`pub use zeroable::*; pub use bytemuck_derive::Zeroable;`).
-            let first_crate = check_path
-                .strip_prefix("::")
-                .unwrap_or(check_path)
-                .split("::")
-                .next()
-                .unwrap_or("");
-            if !is_rust_proc_macro_crate(first_crate) {
+            } else if !is_rust_proc_macro_crate(crate_name(check_path)) {
+                // Proc-macro / derive crates live strictly in the macro namespace and cannot shadow
+                // types, traits, or functions re-exported via a sibling glob (`pub use zeroable::*; pub use bytemuck_derive::Zeroable;`).
                 saw_external = true;
             }
         }
         saw_external
     }
 
-    pub(super) fn scope_has_external_named_import(
+    /// Whether `scope` of `fidx` imports `sym` from an external crate, directly or through
+    /// in-project re-exports and glob imports. Only top-level queries (`depth == 0`, fresh
+    /// `visited`) are memoized: a deeper result depends on what `visited` already pruned.
+    fn scope_has_external_named_import(
         &self,
         fidx: usize,
         scope: &str,
         sym: &str,
         depth: usize,
-        visited: &mut HashSet<(usize, String, String)>,
+        visited: &mut HashSet<VisitKey>,
     ) -> bool {
         let key = (fidx, scope.to_string(), sym.to_string());
-        // Only top-level queries (fresh `visited`) are cached: a deeper result depends on what
-        // the shared `visited` set already pruned, so it is not a pure function of the key.
         if depth == 0 {
             if let Some(&cached) = self.external_import_cache.borrow().get(&key) {
                 return cached;
@@ -1785,68 +1687,49 @@ impl<'a> ResolverCtx<'a> {
         if !visited.insert(key.clone()) {
             return false;
         }
-        let result = self.scope_has_external_named_import_inner(fidx, scope, sym, depth, visited);
+        let result = self.scope_has_direct_external_named_import(fidx, scope, sym)
+            || depth < MAX_REEXPORT_DEPTH && {
+                let in_scope = || {
+                    let imports = &self.files[fidx].imports;
+                    imports.iter().filter(|imp| imp.module_scope == scope)
+                };
+                // Named in-project re-exports (e.g. `a.rs` has `pub use crate::b::Command`, `b.rs` has `pub use clap::Command`).
+                in_scope()
+                    .filter(|imp| imp.kind != ImportKind::Glob && imp.local_name == sym)
+                    .any(|imp| {
+                        let orig = imp.imported_name.as_deref().unwrap_or(sym);
+                        imp.source_hint.rsplit_once("::").is_some_and(|(parent, _)| {
+                            !is_rust_stdlib_path(parent)
+                                && self.glob_target_has_external_import(
+                                    fidx,
+                                    parent,
+                                    scope,
+                                    orig,
+                                    depth + 1,
+                                    visited,
+                                )
+                        })
+                    })
+                    // Nested glob imports (e.g. `use crate::prelude::*;` or `mod unix { use super::*; }`).
+                    || in_scope()
+                        .filter(|imp| {
+                            imp.kind == ImportKind::Glob && !is_rust_stdlib_path(&imp.source_hint)
+                        })
+                        .any(|imp| {
+                            self.glob_target_has_external_import(
+                                fidx,
+                                &imp.source_hint,
+                                scope,
+                                sym,
+                                depth,
+                                visited,
+                            )
+                        })
+            };
         if depth == 0 {
             self.external_import_cache.borrow_mut().insert(key, result);
         }
         result
-    }
-
-    pub(super) fn scope_has_external_named_import_inner(
-        &self,
-        fidx: usize,
-        scope: &str,
-        sym: &str,
-        depth: usize,
-        visited: &mut HashSet<(usize, String, String)>,
-    ) -> bool {
-        if self.scope_has_direct_external_named_import(fidx, scope, sym) {
-            return true;
-        }
-        if depth >= MAX_REEXPORT_DEPTH {
-            return false;
-        }
-        // Follow named in-project re-exports (e.g. `a.rs` has `pub use crate::b::Command`, `b.rs` has `pub use clap::Command`).
-        for imp in &self.files[fidx].imports {
-            if imp.module_scope != scope || imp.kind == ImportKind::Glob || imp.local_name != sym {
-                continue;
-            }
-            let orig = imp.imported_name.as_deref().unwrap_or(sym);
-            if let Some((parent, _)) = imp.source_hint.rsplit_once("::") {
-                if !is_rust_stdlib_path(parent)
-                    && self.glob_target_has_external_import(
-                        fidx,
-                        parent,
-                        scope,
-                        orig,
-                        depth + 1,
-                        visited,
-                    )
-                {
-                    return true;
-                }
-            }
-        }
-        // Recurse through nested glob imports (e.g. `use crate::prelude::*;` or nested `mod unix { use super::*; }`).
-        for imp in &self.files[fidx].imports {
-            if imp.module_scope != scope
-                || imp.kind != ImportKind::Glob
-                || is_rust_stdlib_path(&imp.source_hint)
-            {
-                continue;
-            }
-            if self.glob_target_has_external_import(
-                fidx,
-                &imp.source_hint,
-                scope,
-                sym,
-                depth,
-                visited,
-            ) {
-                return true;
-            }
-        }
-        false
     }
 }
 
