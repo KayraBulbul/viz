@@ -48,162 +48,31 @@ impl<'a> ResolverCtx<'a> {
         hits
     }
 
+    fn includes(&self) -> IncludeIndex<'a> {
+        IncludeIndex {
+            files: self.files,
+            by_file_path: self.by_file_path,
+            by_stem: self.ccpp_by_stem,
+            by_basename_stem: self.ccpp_by_basename_stem,
+            by_filename: self.ccpp_by_filename,
+        }
+    }
+
     /// Returns all project C/C++ header and paired implementation files reachable from `file_idx`
     /// via `#include "..."` (up to depth 4) plus same-stem header/source pairs (`foo.cpp` <-> `foo.hpp`).
     pub(super) fn ccpp_included_files(&self, start_fidx: usize) -> Vec<usize> {
         if let Some(cached) = self.ccpp_includes_cache.borrow().get(&start_fidx) {
             return cached.clone();
         }
-        let mut reachable: Vec<usize> = Vec::new();
-        let mut seen: HashSet<usize> = HashSet::new();
-        let mut queue: Vec<(usize, usize)> = vec![(start_fidx, 0)];
-        seen.insert(start_fidx);
-
-        // Always include paired header/source with the exact same stem (`foo.c` <-> `foo.h`),
-        // or split `include/foo.h` <-> `src/foo.c` when `start_fidx` itself is a header/source.
-        let start_stem = strip_extension(&self.files[start_fidx].path).to_string();
-        let mut added_start_pair = false;
-        if let Some(paired) = self.ccpp_by_stem.get(&start_stem) {
-            for &pf in paired {
-                if pf != start_fidx {
-                    added_start_pair = true;
-                    if seen.insert(pf) {
-                        reachable.push(pf);
-                        queue.push((pf, 1));
-                    }
-                }
-            }
-        }
-        if !added_start_pair {
-            if let Some(base_stem) = Path::new(&self.files[start_fidx].path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-            {
-                if let Some(cands) = self.ccpp_by_basename_stem.get(base_stem) {
-                    if cands.len() <= 4 {
-                        for &pf in cands {
-                            if seen.insert(pf) {
-                                reachable.push(pf);
-                                queue.push((pf, 1));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut head = 0usize;
-        while head < queue.len() {
-            let (curr_fidx, depth) = queue[head];
-            head += 1;
-            if depth >= MAX_REEXPORT_DEPTH {
-                continue;
-            }
-            let curr_file = &self.files[curr_fidx];
-            for imp in &curr_file.imports {
-                if imp.kind != ImportKind::Glob || imp.relative_dots == 0 {
-                    continue;
-                }
-                for header_fidx in self.resolve_ccpp_header(&curr_file.path, &imp.source_hint) {
-                    if seen.insert(header_fidx) {
-                        reachable.push(header_fidx);
-                        queue.push((header_fidx, depth + 1));
-                    }
-                    // Include matching implementation files (`.c`/`.cc`/`.cpp`) for this header.
-                    let header_stem = strip_extension(&self.files[header_fidx].path).to_string();
-                    let mut added_impl = false;
-                    if let Some(same_dir_impls) = self.ccpp_by_stem.get(&header_stem) {
-                        for &impl_fidx in same_dir_impls {
-                            if impl_fidx != header_fidx {
-                                added_impl = true;
-                                if seen.insert(impl_fidx) {
-                                    reachable.push(impl_fidx);
-                                }
-                            }
-                        }
-                    }
-                    // Handle split `include/util.h` + `src/util.c` layouts by basename stem.
-                    if !added_impl {
-                        if let Some(base_stem) = Path::new(&self.files[header_fidx].path)
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                        {
-                            if let Some(cands) = self.ccpp_by_basename_stem.get(base_stem) {
-                                if cands.len() <= 4 {
-                                    for &impl_fidx in cands {
-                                        if seen.insert(impl_fidx) {
-                                            reachable.push(impl_fidx);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let mut reachable = Vec::new();
+        self.includes().walk(start_fidx, true, |fidx| {
+            reachable.push(fidx);
+            false
+        });
         self.ccpp_includes_cache
             .borrow_mut()
             .insert(start_fidx, reachable.clone());
         reachable
-    }
-
-    pub(super) fn resolve_ccpp_header(&self, including_file: &str, header: &str) -> Vec<usize> {
-        let clean_hdr = header.replace('\\', "/");
-        let mut segs: Vec<&str> = including_file
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        segs.pop(); // drop filename
-
-        // 1. Relative to the including file's directory.
-        let mut rel_segs = segs.clone();
-        let mut valid_rel = true;
-        for part in clean_hdr.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    if rel_segs.is_empty() {
-                        valid_rel = false;
-                        break;
-                    }
-                    rel_segs.pop();
-                }
-                other => rel_segs.push(other),
-            }
-        }
-        if valid_rel {
-            let rel_path = rel_segs.join("/");
-            if let Some(&fidx) = self.by_file_path.get(&rel_path) {
-                return vec![fidx];
-            }
-        }
-
-        // 2. Project root, `include/<header>`, `src/<header>`, or ancestor `include/<header>`.
-        let trimmed = clean_hdr.trim_start_matches("./");
-        for cand in [
-            trimmed.to_string(),
-            format!("include/{trimmed}"),
-            format!("src/{trimmed}"),
-        ] {
-            if let Some(&fidx) = self.by_file_path.get(&cand) {
-                return vec![fidx];
-            }
-        }
-
-        // 3. O(1)-indexed filename suffix match for nested subprojects (e.g. `foo/include/bar/baz.h`).
-        let suffix = format!("/{trimmed}");
-        let mut matches = Vec::new();
-        if let Some(fname) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) {
-            if let Some(cands) = self.ccpp_by_filename.get(fname) {
-                for &fidx in cands {
-                    if self.files[fidx].path.ends_with(&suffix) {
-                        matches.push(fidx);
-                    }
-                }
-            }
-        }
-        matches
     }
 
     pub(super) fn resolve_ccpp_unqualified_in_scopes(
@@ -527,130 +396,147 @@ pub(super) fn ccpp_file_or_headers_declare_class(
     ccpp_by_basename_stem: &HashMap<String, Vec<usize>>,
     ccpp_by_filename: &HashMap<String, Vec<usize>>,
 ) -> bool {
-    let declares_class = |fidx: usize| -> bool {
+    let declares_class = |fidx: usize| {
         files[fidx]
             .defined_types
             .get(expected_class_scope)
             .is_some_and(|types| types.contains(class_name))
     };
-    if declares_class(file_idx) {
-        return true;
+    let includes = IncludeIndex {
+        files,
+        by_file_path,
+        by_stem: ccpp_by_stem,
+        by_basename_stem: ccpp_by_basename_stem,
+        by_filename: ccpp_by_filename,
+    };
+    declares_class(file_idx) || includes.walk(file_idx, false, declares_class)
+}
+
+/// The project-wide lookup tables needed to follow C/C++ `#include "..."` edges.
+struct IncludeIndex<'a> {
+    files: &'a [ExtractedFile],
+    by_file_path: &'a HashMap<String, usize>,
+    by_stem: &'a HashMap<String, Vec<usize>>,
+    by_basename_stem: &'a HashMap<String, Vec<usize>>,
+    by_filename: &'a HashMap<String, Vec<usize>>,
+}
+
+impl<'a> IncludeIndex<'a> {
+    /// Files paired with `fidx`: same-path-stem siblings (`foo.c` <-> `foo.h`) or, when there are
+    /// none, files with the same basename stem in a split `include/foo.h` + `src/foo.c` layout.
+    fn paired(&self, fidx: usize) -> impl Iterator<Item = usize> + 'a {
+        let path = &self.files[fidx].path;
+        let same_stem = self.by_stem.get(strip_extension(path));
+        let candidates = match same_stem.filter(|c| c.iter().any(|&f| f != fidx)) {
+            Some(siblings) => siblings.as_slice(),
+            None => Path::new(path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| self.by_basename_stem.get(stem))
+                .filter(|c| c.len() <= 4)
+                .map_or(&[][..], Vec::as_slice),
+        };
+        candidates.iter().copied().filter(move |&f| f != fidx)
     }
 
-    let mut seen: HashSet<usize> = HashSet::new();
-    let mut queue: Vec<(usize, usize)> = vec![(file_idx, 0)];
-    seen.insert(file_idx);
+    /// Project files that `#include "header"` in `including` can name: relative to its directory,
+    /// else the project root, `include/` or `src/`, else any file whose path ends with the header.
+    /// A root/`include/`/`src/` match yields only the first one when `first_only` is set.
+    fn header(&self, including: &str, header: &str, first_only: bool) -> Vec<usize> {
+        let clean = header.replace('\\', "/");
+        let mut rel: Vec<&str> = including.split('/').filter(|s| !s.is_empty()).collect();
+        rel.pop(); // drop the filename
+        let stays_inside = clean.split('/').all(|part| match part {
+            "" | "." => true,
+            ".." => rel.pop().is_some(),
+            other => {
+                rel.push(other);
+                true
+            }
+        });
+        if stays_inside {
+            if let Some(&fidx) = self.by_file_path.get(&rel.join("/")) {
+                return vec![fidx];
+            }
+        }
 
-    let file = &files[file_idx];
-    let stem = strip_extension(&file.path);
-    let mut added_pair = false;
-    if let Some(paired) = ccpp_by_stem.get(stem) {
-        for &pf in paired {
-            if pf != file_idx {
-                added_pair = true;
-                if declares_class(pf) {
+        let trimmed = clean.trim_start_matches("./");
+        let mut hits: Vec<usize> = [
+            trimmed.to_string(),
+            format!("include/{trimmed}"),
+            format!("src/{trimmed}"),
+        ]
+        .iter()
+        .filter_map(|path| self.by_file_path.get(path).copied())
+        .collect();
+        if first_only {
+            hits.truncate(1);
+        }
+        if !hits.is_empty() {
+            return hits;
+        }
+
+        // Nested subprojects (e.g. `foo/include/bar/baz.h`), via the filename index.
+        let suffix = format!("/{trimmed}");
+        let by_name = Path::new(trimmed)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| self.by_filename.get(name));
+        by_name
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&fidx| self.files[fidx].path.ends_with(&suffix))
+            .collect()
+    }
+
+    /// Calls `visit` on every file reachable from `start` through paired files and `#include "..."`
+    /// edges (breadth first, `MAX_REEXPORT_DEPTH` deep), each once and in discovery order; stops
+    /// and returns true as soon as `visit` does. With `with_impls` (the include-graph mode), the
+    /// first match of an ambiguous header wins and each header's paired implementation files are
+    /// visited too, without following their includes.
+    fn walk(&self, start: usize, with_impls: bool, mut visit: impl FnMut(usize) -> bool) -> bool {
+        let mut seen = HashSet::from([start]);
+        let mut queue = vec![(start, 0)];
+        for fidx in self.paired(start) {
+            if seen.insert(fidx) {
+                if visit(fidx) {
                     return true;
                 }
-                if seen.insert(pf) {
-                    queue.push((pf, 1));
-                }
+                queue.push((fidx, 1));
             }
         }
-    }
-    if !added_pair {
-        if let Some(base_stem) = Path::new(&file.path).file_stem().and_then(|s| s.to_str()) {
-            if let Some(cands) = ccpp_by_basename_stem.get(base_stem) {
-                if cands.len() <= 4 {
-                    for &pf in cands {
-                        if pf != file_idx {
-                            if declares_class(pf) {
-                                return true;
-                            }
-                            if seen.insert(pf) {
-                                queue.push((pf, 1));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut head = 0usize;
-    while head < queue.len() {
-        let (curr_fidx, depth) = queue[head];
-        head += 1;
-        if depth >= MAX_REEXPORT_DEPTH {
-            continue;
-        }
-        let curr = &files[curr_fidx];
-        let dir_segs: Vec<&str> = curr.path.split('/').filter(|s| !s.is_empty()).collect();
-        let base_dir = if dir_segs.len() > 1 {
-            &dir_segs[..dir_segs.len() - 1]
-        } else {
-            &[][..]
-        };
-        for imp in &curr.imports {
-            if imp.kind != ImportKind::Glob || imp.relative_dots == 0 {
+        let mut head = 0;
+        while head < queue.len() {
+            let (curr, depth) = queue[head];
+            head += 1;
+            if depth >= MAX_REEXPORT_DEPTH {
                 continue;
             }
-            let clean_hdr = imp.source_hint.replace('\\', "/");
-            let mut rel: Vec<&str> = base_dir.to_vec();
-            let mut valid_rel = true;
-            for part in clean_hdr.split('/') {
-                match part {
-                    "" | "." => {}
-                    ".." => {
-                        if rel.is_empty() {
-                            valid_rel = false;
-                            break;
+            let file = &self.files[curr];
+            for imp in &file.imports {
+                if imp.kind != ImportKind::Glob || imp.relative_dots == 0 {
+                    continue;
+                }
+                for header in self.header(&file.path, &imp.source_hint, with_impls) {
+                    if seen.insert(header) {
+                        if visit(header) {
+                            return true;
                         }
-                        rel.pop();
+                        queue.push((header, depth + 1));
                     }
-                    other => rel.push(other),
-                }
-            }
-            let mut matched = Vec::new();
-            if valid_rel {
-                if let Some(&hfidx) = by_file_path.get(&rel.join("/")) {
-                    matched.push(hfidx);
-                }
-            }
-            if matched.is_empty() {
-                let trimmed = clean_hdr.trim_start_matches("./");
-                for cand in [
-                    trimmed.to_string(),
-                    format!("include/{trimmed}"),
-                    format!("src/{trimmed}"),
-                ] {
-                    if let Some(&hfidx) = by_file_path.get(&cand) {
-                        matched.push(hfidx);
-                    }
-                }
-                if matched.is_empty() {
-                    let suffix = format!("/{trimmed}");
-                    if let Some(fname) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) {
-                        if let Some(cands) = ccpp_by_filename.get(fname) {
-                            for &hfidx in cands {
-                                if files[hfidx].path.ends_with(&suffix) {
-                                    matched.push(hfidx);
-                                }
+                    if with_impls {
+                        for impl_fidx in self.paired(header) {
+                            if seen.insert(impl_fidx) && visit(impl_fidx) {
+                                return true;
                             }
                         }
                     }
                 }
             }
-            for hfidx in matched {
-                if declares_class(hfidx) {
-                    return true;
-                }
-                if seen.insert(hfidx) {
-                    queue.push((hfidx, depth + 1));
-                }
-            }
         }
+        false
     }
-    false
 }
 
 pub(super) fn is_c_stdlib_fn(name: &str) -> bool {
