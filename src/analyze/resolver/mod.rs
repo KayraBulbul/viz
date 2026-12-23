@@ -3,6 +3,7 @@ use crate::analyze::{
     RustWorkspaceInfo,
 };
 use crate::schema::{Confidence, Edge, LanguageFamily, Node, SymbolKind};
+use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -45,7 +46,6 @@ struct IndexedNode {
     id: String,
     file_path: String,
     file_stem: String,
-    name: String,
     qualified_name: String,
     container: Option<String>,
     module_scope: String,
@@ -255,7 +255,6 @@ pub fn resolve_graph(
                 id,
                 file_path: file.path.clone(),
                 file_stem: stem.clone(),
-                name: def.name.clone(),
                 qualified_name: def.qualified_name.clone(),
                 container: def_container.clone(),
                 module_scope: def_mod_scope,
@@ -308,6 +307,29 @@ pub fn resolve_graph(
         }
     }
 
+    let file_names: Vec<HashMap<&str, Vec<usize>>> = files
+        .par_iter()
+        .zip(&file_nodes)
+        .map(|(file, nodes)| {
+            let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (def, &i) in file.defs.iter().zip(nodes) {
+                names.entry(def.name.as_str()).or_default().push(i);
+            }
+            names
+        })
+        .collect();
+    let self_named: Vec<Vec<usize>> = file_nodes
+        .iter()
+        .map(|nodes| {
+            let has_self_name = |&&i: &&usize| indexed[i].inner_self_name.is_some();
+            nodes.iter().filter(has_self_name).copied().collect()
+        })
+        .collect();
+    let enclosing: Vec<Vec<(usize, Option<usize>)>> = file_nodes
+        .par_iter()
+        .map(|nodes| enclosing_table(nodes, &indexed))
+        .collect();
+
     // Synthetic module entry nodes for scripting languages with top-level calls.
     let mut module_node_ids: Vec<Option<String>> = vec![None; files.len()];
     for (file_idx, file) in files.iter().enumerate() {
@@ -317,7 +339,7 @@ pub fn resolve_graph(
         let has_top_level_call = file
             .calls
             .iter()
-            .any(|call| find_enclosing_def(&file_nodes[file_idx], &indexed, call.byte).is_none());
+            .any(|call| find_enclosing_def(&enclosing[file_idx], call.byte).is_none());
         if has_top_level_call {
             let id = format!("{}::<module>:1", file.path);
             let family = file.language.family();
@@ -338,7 +360,6 @@ pub fn resolve_graph(
                 id: id.clone(),
                 file_path: file.path.clone(),
                 file_stem: module_stem(&file.path, family),
-                name: "<module>".to_string(),
                 qualified_name: format!("{}::<module>", file.path),
                 container: None,
                 module_scope: String::new(),
@@ -543,10 +564,13 @@ pub fn resolve_graph(
         }
     }
 
-    let ctx = ResolverCtx {
+    // Each worker thread gets its own context so the memo caches need no locking.
+    let make_ctx = || ResolverCtx {
         files,
         indexed: &indexed,
         file_nodes: &file_nodes,
+        file_names: &file_names,
+        self_named: &self_named,
         by_name: &by_name,
         by_qualified: &by_qualified,
         by_container_and_name: &by_container_and_name,
@@ -570,74 +594,83 @@ pub fn resolve_graph(
         ccpp_includes_cache: RefCell::new(HashMap::new()),
     };
 
-    let mut external_nodes: BTreeMap<String, Node> = BTreeMap::new();
-    let mut edges: Vec<Edge> = Vec::new();
-    let mut seen_edges: HashSet<(String, String, usize, usize)> = HashSet::new();
+    let per_file: Vec<(Vec<Edge>, Vec<Node>)> = files
+        .par_iter()
+        .enumerate()
+        .map_init(make_ctx, |ctx, (file_idx, file)| {
+            let mut edges: Vec<Edge> = Vec::new();
+            let mut externals: Vec<Node> = Vec::new();
+            let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::new();
+            let mut seen_external: HashMap<String, usize> = HashMap::new();
+            for call in &file.calls {
+                let enclosing_idx = find_enclosing_def(&enclosing[file_idx], call.byte);
+                let (caller_key, caller_id, caller_container, caller_mod_scope) =
+                    match enclosing_idx {
+                        Some(idx) => (
+                            idx,
+                            &indexed[idx].id,
+                            indexed[idx].container.as_deref(),
+                            indexed[idx].module_scope.as_str(),
+                        ),
+                        None => match &module_node_ids[file_idx] {
+                            Some(mod_id) => (usize::MAX, mod_id, None, ""),
+                            None => continue,
+                        },
+                    };
 
-    for (file_idx, file) in files.iter().enumerate() {
-        for call in &file.calls {
-            let enclosing_idx = find_enclosing_def(&file_nodes[file_idx], &indexed, call.byte);
-            let (caller_id, caller_container, caller_mod_scope) = match enclosing_idx {
-                Some(idx) => (
-                    indexed[idx].id.clone(),
-                    indexed[idx].container.as_deref(),
-                    indexed[idx].module_scope.as_str(),
-                ),
-                None => match &module_node_ids[file_idx] {
-                    Some(mod_id) => (mod_id.clone(), None, ""),
-                    None => continue,
-                },
-            };
-
-            let (resolved, known_external_import) =
-                ctx.resolve_call(file_idx, file, call, caller_container, caller_mod_scope);
-
-            if resolved.is_empty() {
-                let ext_label = format_external_label(call, known_external_import);
-                let ext_id = format!("ext::{ext_label}");
-                external_nodes
-                    .entry(ext_id.clone())
-                    .or_insert_with(|| Node {
-                        id: ext_id.clone(),
-                        name: call.callee_name.clone(),
-                        qualified_name: ext_label.clone(),
-                        kind: SymbolKind::External,
-                        file: None,
-                        line: 0,
-                        end_line: 0,
-                        col: 0,
-                        signature: ext_label,
-                        is_entry_point: false,
-                        external: true,
-                    });
-
-                let key = (caller_id.clone(), ext_id.clone(), call.line, call.col);
-                if seen_edges.insert(key) {
-                    edges.push(Edge {
-                        caller_id,
-                        callee_id: ext_id,
-                        file: file.path.clone(),
-                        line: call.line,
-                        col: call.col,
-                        confidence: Confidence::External,
-                    });
-                }
-            } else {
-                for (target_idx, confidence) in resolved {
-                    let callee_id = indexed[target_idx].id.clone();
-                    let key = (caller_id.clone(), callee_id.clone(), call.line, call.col);
-                    if seen_edges.insert(key) {
+                let (resolved, known_external_import) =
+                    ctx.resolve_call(file_idx, file, call, caller_container, caller_mod_scope);
+                let mut push = |callee_key: usize, callee_id: &str, confidence| {
+                    if seen_edges.insert((caller_key, callee_key, call.line, call.col)) {
                         edges.push(Edge {
                             caller_id: caller_id.clone(),
-                            callee_id,
+                            callee_id: callee_id.to_string(),
                             file: file.path.clone(),
                             line: call.line,
                             col: call.col,
                             confidence,
                         });
                     }
+                };
+
+                if resolved.is_empty() {
+                    let ext_label = format_external_label(call, known_external_import);
+                    let ext_id = format!("ext::{ext_label}");
+                    // Externals are keyed past the project nodes so they never collide with them.
+                    let next_key = indexed.len() + externals.len();
+                    let ext_key = *seen_external.entry(ext_id.clone()).or_insert(next_key);
+                    if ext_key == next_key {
+                        externals.push(Node {
+                            id: ext_id.clone(),
+                            name: call.callee_name.clone(),
+                            qualified_name: ext_label.clone(),
+                            kind: SymbolKind::External,
+                            file: None,
+                            line: 0,
+                            end_line: 0,
+                            col: 0,
+                            signature: ext_label,
+                            is_entry_point: false,
+                            external: true,
+                        });
+                    }
+                    push(ext_key, &ext_id, Confidence::External);
+                } else {
+                    for (target_idx, confidence) in resolved {
+                        push(target_idx, &indexed[target_idx].id, confidence);
+                    }
                 }
             }
+            (edges, externals)
+        })
+        .collect();
+
+    let mut external_nodes: BTreeMap<String, Node> = BTreeMap::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    for (file_edges, file_externals) in per_file {
+        edges.extend(file_edges);
+        for node in file_externals {
+            external_nodes.entry(node.id.clone()).or_insert(node);
         }
     }
 
@@ -705,6 +738,10 @@ struct ResolverCtx<'a> {
     files: &'a [ExtractedFile],
     indexed: &'a [IndexedNode],
     file_nodes: &'a [Vec<usize>],
+    /// Per file: definition name -> node indices, in `file_nodes` order.
+    file_names: &'a [HashMap<&'a str, Vec<usize>>],
+    /// Per file: the (rare) definitions that carry an `inner_self_name`.
+    self_named: &'a [Vec<usize>],
     by_name: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
     by_qualified: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
     by_container_and_name: &'a HashMap<(LanguageFamily, String, String), Vec<usize>>,
@@ -736,6 +773,11 @@ struct ResolverCtx<'a> {
 }
 
 impl<'a> ResolverCtx<'a> {
+    /// Definitions called `name` in file `fidx`, in source order.
+    fn named_in(&self, fidx: usize, name: &str) -> &'a [usize] {
+        self.file_names[fidx].get(name).map_or(&[], Vec::as_slice)
+    }
+
     fn resolve_call(
         &self,
         file_idx: usize,
@@ -794,10 +836,9 @@ impl<'a> ResolverCtx<'a> {
                         }
                         let mut hdr_global = Vec::new();
                         for &other_fidx in &reachable {
-                            for &i in &self.file_nodes[other_fidx] {
+                            for &i in self.named_in(other_fidx, &call.callee_name) {
                                 let info = &self.indexed[i];
-                                if info.name == call.callee_name
-                                    && info.is_exported
+                                if info.is_exported
                                     && info.kind != SymbolKind::Method
                                     && info.lexical_parent_range.is_none()
                                     && info.module_scope.is_empty()
@@ -813,10 +854,9 @@ impl<'a> ResolverCtx<'a> {
                     // Global-scope constructor (`::W(1)` or `new ::W(1)`) in same file / headers.
                     let mut ctor_hits = Vec::new();
                     for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
-                        for &i in &self.file_nodes[fidx] {
+                        for &i in self.named_in(fidx, &call.callee_name) {
                             let info = &self.indexed[i];
-                            if info.name == call.callee_name
-                                && info.kind == SymbolKind::Method
+                            if info.kind == SymbolKind::Method
                                 && info.container.as_deref() == Some(call.callee_name.as_str())
                                 && info.module_scope.is_empty()
                                 && (info.is_exported || fidx == file_idx)
@@ -1217,13 +1257,13 @@ impl<'a> ResolverCtx<'a> {
     ) -> Vec<(usize, Confidence)> {
         if let Some(container) = caller_container {
             // 1a. Same file, same container, SAME module scope -> Exact.
-            let same_scope: Vec<usize> = self.file_nodes[file_idx]
+            let same_scope: Vec<usize> = self
+                .named_in(file_idx, &call.callee_name)
                 .iter()
                 .copied()
                 .filter(|&i| {
                     let info = &self.indexed[i];
-                    info.name == call.callee_name
-                        && (info.kind == SymbolKind::Method || info.is_export_only)
+                    (info.kind == SymbolKind::Method || info.is_export_only)
                         && info.container.as_deref() == Some(container)
                         && info.module_scope == caller_mod_scope
                 })
@@ -1257,13 +1297,13 @@ impl<'a> ResolverCtx<'a> {
                     .get(caller_mod_scope)
                     .is_some_and(|types| types.contains(container));
                 let home_scope = find_rust_type_home_scope(file, caller_mod_scope, container);
-                let same_file_other_scope: Vec<usize> = self.file_nodes[file_idx]
+                let same_file_other_scope: Vec<usize> = self
+                    .named_in(file_idx, &call.callee_name)
                     .iter()
                     .copied()
                     .filter(|&i| {
                         let info = &self.indexed[i];
-                        if info.name != call.callee_name
-                            || info.kind != SymbolKind::Method
+                        if info.kind != SymbolKind::Method
                             || info.container.as_deref() != Some(container)
                             || info.module_scope == caller_mod_scope
                         {
@@ -1334,10 +1374,9 @@ impl<'a> ResolverCtx<'a> {
                         if other_fidx == file_idx {
                             continue;
                         }
-                        for &i in &self.file_nodes[other_fidx] {
+                        for &i in self.named_in(other_fidx, &call.callee_name) {
                             let info = &self.indexed[i];
-                            if info.name == call.callee_name
-                                && info.kind == SymbolKind::Method
+                            if info.kind == SymbolKind::Method
                                 && info.container.as_deref() == Some(container)
                             {
                                 same_pkg.push(i);
@@ -1447,13 +1486,13 @@ impl<'a> ResolverCtx<'a> {
             if !visited.insert((cls_file_idx, cls_name.clone())) {
                 continue;
             }
-            let local: Vec<usize> = self.file_nodes[cls_file_idx]
+            let local: Vec<usize> = self
+                .named_in(cls_file_idx, method_name)
                 .iter()
                 .copied()
                 .filter(|&i| {
                     let info = &self.indexed[i];
-                    info.name == method_name
-                        && info.kind == SymbolKind::Method
+                    info.kind == SymbolKind::Method
                         && info.container.as_deref() == Some(cls_name.as_str())
                 })
                 .collect();
@@ -1710,71 +1749,59 @@ impl<'a> ResolverCtx<'a> {
         call: &RawCall,
         target_mod_scope: &str,
     ) -> Vec<usize> {
-        let mut self_expr_matches: Vec<(usize, usize)> = Vec::new();
-        let mut nested_matches: Vec<(usize, usize)> = Vec::new();
-        let mut top_matches = Vec::new();
+        let covers = |(start, end): (usize, usize)| start <= call.byte && call.byte < end;
+        let innermost = |matches: Vec<(usize, usize)>| {
+            let min_span = matches.iter().map(|&(span, _)| span).min();
+            let narrowest = matches.iter().filter(|&&(span, _)| Some(span) == min_span);
+            narrowest.map(|&(_, i)| i).collect::<Vec<usize>>()
+        };
 
-        for &i in &self.file_nodes[file_idx] {
+        // A named function expression calling itself by its inner name wins over everything.
+        let mut self_expr_matches: Vec<(usize, usize)> = Vec::new();
+        for &i in &self.self_named[file_idx] {
             let info = &self.indexed[i];
-            if info.module_scope != target_mod_scope {
-                continue;
-            }
-            if info.inner_self_name.as_deref() == Some(call.callee_name.as_str())
-                && info.start_byte <= call.byte
-                && call.byte < info.end_byte
+            if info.module_scope == target_mod_scope
+                && info.inner_self_name.as_deref() == Some(call.callee_name.as_str())
+                && covers((info.start_byte, info.end_byte))
             {
                 self_expr_matches.push((info.end_byte - info.start_byte, i));
-                continue;
             }
-            if info.name != call.callee_name
+        }
+        if !self_expr_matches.is_empty() {
+            return innermost(self_expr_matches);
+        }
+
+        let mut nested_matches: Vec<(usize, usize)> = Vec::new();
+        let mut top_matches = Vec::new();
+        for &i in self.named_in(file_idx, &call.callee_name) {
+            let info = &self.indexed[i];
+            if info.module_scope != target_mod_scope
                 || info.kind == SymbolKind::Method
                 || info.is_export_only
             {
                 continue;
             }
             match info.lexical_parent_range {
-                Some((p_start, p_end)) => {
-                    if p_start <= call.byte && call.byte < p_end {
-                        nested_matches.push((p_end - p_start, i));
-                    }
-                }
+                Some(parent) if covers(parent) => nested_matches.push((parent.1 - parent.0, i)),
+                Some(_) => {}
                 None => top_matches.push(i),
             }
         }
-
-        if !self_expr_matches.is_empty() {
-            let min_span = self_expr_matches
-                .iter()
-                .map(|(span, _)| *span)
-                .min()
-                .unwrap();
-            return self_expr_matches
-                .into_iter()
-                .filter(|(span, _)| *span == min_span)
-                .map(|(_, i)| i)
-                .collect();
-        }
-        if !nested_matches.is_empty() {
-            let min_span = nested_matches.iter().map(|(span, _)| *span).min().unwrap();
-            nested_matches
-                .into_iter()
-                .filter(|(span, _)| *span == min_span)
-                .map(|(_, i)| i)
-                .collect()
-        } else {
+        if nested_matches.is_empty() {
             top_matches
+        } else {
+            innermost(nested_matches)
         }
     }
 
     fn same_file_constructor(&self, file_idx: usize, class_name: &str) -> Vec<usize> {
-        let direct: Vec<usize> = self.file_nodes[file_idx]
+        let direct: Vec<usize> = self
+            .named_in(file_idx, "__init__")
             .iter()
             .copied()
             .filter(|&i| {
                 let info = &self.indexed[i];
-                info.name == "__init__"
-                    && info.kind == SymbolKind::Method
-                    && info.container.as_deref() == Some(class_name)
+                info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name)
             })
             .collect();
         if !direct.is_empty() {
@@ -1808,13 +1835,13 @@ impl<'a> ResolverCtx<'a> {
                 return hits;
             }
         }
-        let direct: Vec<usize> = self.file_nodes[file_idx]
+        let direct: Vec<usize> = self
+            .named_in(file_idx, callee_name)
             .iter()
             .copied()
             .filter(|&i| {
                 let info = &self.indexed[i];
-                info.name == callee_name
-                    && info.module_scope == caller_mod_scope
+                info.module_scope == caller_mod_scope
                     && ((info.kind == SymbolKind::Method
                         && info.container.as_deref() == Some(qual))
                         || (info.lexical_parent_range.is_none()
@@ -1831,10 +1858,9 @@ impl<'a> ResolverCtx<'a> {
             for imp in &self.files[file_idx].imports {
                 if imp.is_reexport && imp.source_hint.is_empty() && imp.local_name == alias_key {
                     if let Some(ref target_ident) = imp.imported_name {
-                        for &i in &self.file_nodes[file_idx] {
+                        for &i in self.named_in(file_idx, target_ident) {
                             let info = &self.indexed[i];
-                            if info.name == *target_ident
-                                && info.kind != SymbolKind::Method
+                            if info.kind != SymbolKind::Method
                                 && info.lexical_parent_range.is_none()
                             {
                                 aliased.push(i);
@@ -2340,16 +2366,39 @@ fn module_stem(file_path: &str, family: LanguageFamily) -> String {
     stem.to_string()
 }
 
-fn find_enclosing_def(
-    file_node_indices: &[usize],
-    indexed: &[IndexedNode],
-    byte: usize,
-) -> Option<usize> {
-    file_node_indices
-        .iter()
-        .copied()
-        .filter(|&i| indexed[i].start_byte <= byte && byte < indexed[i].end_byte)
-        .min_by_key(|&i| indexed[i].end_byte - indexed[i].start_byte)
+/// Builds, for one file, a sorted `(byte, innermost definition from that byte on)` table so the
+/// definition enclosing a call is a binary search instead of a scan over every definition.
+/// "Innermost" is the shortest covering range; ties go to the earlier definition.
+fn enclosing_table(nodes: &[usize], indexed: &[IndexedNode]) -> Vec<(usize, Option<usize>)> {
+    let mut events: Vec<(usize, bool, (usize, usize))> = Vec::new();
+    for (pos, &i) in nodes.iter().enumerate() {
+        let (start, end) = (indexed[i].start_byte, indexed[i].end_byte);
+        if start < end {
+            events.push((start, true, (end - start, pos)));
+            events.push((end, false, (end - start, pos)));
+        }
+    }
+    events.sort_unstable();
+    let mut active: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut table: Vec<(usize, Option<usize>)> = Vec::new();
+    for (byte, is_start, key) in events {
+        if is_start {
+            active.insert(key);
+        } else {
+            active.remove(&key);
+        }
+        let innermost = active.first().map(|&(_, pos)| nodes[pos]);
+        match table.last_mut() {
+            Some(last) if last.0 == byte => last.1 = innermost,
+            _ => table.push((byte, innermost)),
+        }
+    }
+    table
+}
+
+fn find_enclosing_def(table: &[(usize, Option<usize>)], byte: usize) -> Option<usize> {
+    let after = table.partition_point(|&(start, _)| start <= byte);
+    table[..after].last().and_then(|&(_, def)| def)
 }
 
 fn make_unique_id(file_path: &str, def: &RawDef, used: &mut HashSet<String>) -> String {

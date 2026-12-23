@@ -6,14 +6,13 @@ impl<'a> ResolverCtx<'a> {
         file_idx: usize,
         class_name: &str,
     ) -> Vec<usize> {
-        let direct: Vec<usize> = self.file_nodes[file_idx]
+        let direct: Vec<usize> = self
+            .named_in(file_idx, "constructor")
             .iter()
             .copied()
             .filter(|&i| {
                 let info = &self.indexed[i];
-                info.name == "constructor"
-                    && info.kind == SymbolKind::Method
-                    && info.container.as_deref() == Some(class_name)
+                info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name)
             })
             .collect();
         if !direct.is_empty() {
@@ -35,14 +34,13 @@ impl<'a> ResolverCtx<'a> {
         file_idx: usize,
         class_name: &str,
     ) -> Vec<usize> {
-        let render: Vec<usize> = self.file_nodes[file_idx]
+        let render: Vec<usize> = self
+            .named_in(file_idx, "render")
             .iter()
             .copied()
             .filter(|&i| {
                 let info = &self.indexed[i];
-                info.name == "render"
-                    && info.kind == SymbolKind::Method
-                    && info.container.as_deref() == Some(class_name)
+                info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name)
             })
             .collect();
         if !render.is_empty() {
@@ -494,9 +492,9 @@ impl<'a> ResolverCtx<'a> {
 
         let mut results = Vec::new();
         let mut wrapper_results = Vec::new();
-        for &idx in &self.file_nodes[file_idx] {
+        for &idx in self.named_in(file_idx, name) {
             let info = &self.indexed[idx];
-            if info.name != name || info.kind == SymbolKind::Method {
+            if info.kind == SymbolKind::Method {
                 continue;
             }
             if info.is_export_only
@@ -811,12 +809,9 @@ impl<'a> ResolverCtx<'a> {
         matches: &mut BTreeSet<usize>,
     ) {
         let mut found = false;
-        for &idx in &self.file_nodes[file_idx] {
+        for &idx in self.named_in(file_idx, method_name) {
             let info = &self.indexed[idx];
-            if info.name == method_name
-                && info.kind == SymbolKind::Method
-                && info.container.as_deref() == Some(class_name)
-            {
+            if info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name) {
                 matches.insert(idx);
                 found = true;
             }

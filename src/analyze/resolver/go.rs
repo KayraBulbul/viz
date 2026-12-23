@@ -21,12 +21,9 @@ impl<'a> ResolverCtx<'a> {
             if other_fidx == file_idx {
                 continue;
             }
-            for &i in &self.file_nodes[other_fidx] {
+            for &i in self.named_in(other_fidx, callee_name) {
                 let info = &self.indexed[i];
-                if info.name == callee_name
-                    && info.kind != SymbolKind::Method
-                    && info.lexical_parent_range.is_none()
-                {
+                if info.kind != SymbolKind::Method && info.lexical_parent_range.is_none() {
                     hits.push(i);
                 }
             }
@@ -136,10 +133,9 @@ impl<'a> ResolverCtx<'a> {
                     continue;
                 }
                 for target_fidx in target_files {
-                    for &i in &self.file_nodes[target_fidx] {
+                    for &i in self.named_in(target_fidx, &call.callee_name) {
                         let info = &self.indexed[i];
-                        if info.name == call.callee_name
-                            && info.is_exported
+                        if info.is_exported
                             && info.kind != SymbolKind::Method
                             && info.lexical_parent_range.is_none()
                         {
@@ -165,10 +161,9 @@ impl<'a> ResolverCtx<'a> {
                 matched_project_import = true;
                 if qual == root_qual {
                     for target_fidx in target_files {
-                        for &i in &self.file_nodes[target_fidx] {
+                        for &i in self.named_in(target_fidx, &call.callee_name) {
                             let info = &self.indexed[i];
-                            if info.name == call.callee_name
-                                && info.is_exported
+                            if info.is_exported
                                 && info.kind != SymbolKind::Method
                                 && info.lexical_parent_range.is_none()
                             {

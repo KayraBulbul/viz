@@ -916,9 +916,6 @@ impl<'a> ResolverCtx<'a> {
         active: &mut HashSet<VisitKey>,
     ) -> Vec<ReexportedModTarget> {
         let key = (fidx, inline_scope.to_string(), mod_name.to_string());
-        if let Some(cached) = self.reexported_mod_cache.borrow().get(&key) {
-            return cached.clone();
-        }
         if depth >= MAX_REEXPORT_DEPTH || !active.insert(key) {
             return Vec::new();
         }
@@ -1404,10 +1401,9 @@ impl<'a> ResolverCtx<'a> {
         }
 
         let mut exact = Vec::new();
-        for &node_idx in &self.file_nodes[fidx] {
+        for &node_idx in self.named_in(fidx, callee_name) {
             let info = &self.indexed[node_idx];
-            if info.name == callee_name
-                && info.kind != SymbolKind::Method
+            if info.kind != SymbolKind::Method
                 && info.module_scope == inline_scope
                 && info.lexical_parent_range.is_none()
             {
@@ -1626,12 +1622,9 @@ impl<'a> ResolverCtx<'a> {
         }
 
         let mut exact = Vec::new();
-        for &node_idx in &self.file_nodes[fidx] {
+        for &node_idx in self.named_in(fidx, callee_name) {
             let info = &self.indexed[node_idx];
-            if info.name == callee_name
-                && info.container.as_deref() == Some(type_name)
-                && info.module_scope == inline_scope
-            {
+            if info.container.as_deref() == Some(type_name) && info.module_scope == inline_scope {
                 exact.push(node_idx);
             }
         }
@@ -2179,10 +2172,9 @@ impl<'a> ResolverCtx<'a> {
         {
             return false;
         }
-        if self.file_nodes[fidx].iter().any(|&node_idx| {
+        if self.named_in(fidx, sym).iter().any(|&node_idx| {
             let info = &self.indexed[node_idx];
-            info.name == sym
-                && info.kind != SymbolKind::Method
+            info.kind != SymbolKind::Method
                 && info.module_scope == scope
                 && info.lexical_parent_range.is_none()
         }) {

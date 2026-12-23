@@ -16,12 +16,9 @@ impl<'a> ResolverCtx<'a> {
         }
 
         let mut results = Vec::new();
-        for &idx in &self.file_nodes[file_idx] {
+        for &idx in self.named_in(file_idx, name) {
             let info = &self.indexed[idx];
-            if info.name == name
-                && info.kind != SymbolKind::Method
-                && info.lexical_parent_range.is_none()
-            {
+            if info.kind != SymbolKind::Method && info.lexical_parent_range.is_none() {
                 results.push(idx);
             }
         }
@@ -138,12 +135,9 @@ impl<'a> ResolverCtx<'a> {
         matches: &mut BTreeSet<usize>,
     ) {
         let mut found = false;
-        for &idx in &self.file_nodes[file_idx] {
+        for &idx in self.named_in(file_idx, method_name) {
             let info = &self.indexed[idx];
-            if info.name == method_name
-                && info.kind == SymbolKind::Method
-                && info.container.as_deref() == Some(class_name)
-            {
+            if info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name) {
                 matches.insert(idx);
                 found = true;
             }

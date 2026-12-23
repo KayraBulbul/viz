@@ -113,10 +113,9 @@ impl<'a> ResolverCtx<'a> {
                 Some(sub) => format!("{tbl}.{sub}"),
                 None => tbl.clone(),
             };
-            for &i in &self.file_nodes[target_fidx] {
+            for &i in self.named_in(target_fidx, member_name) {
                 let info = &self.indexed[i];
-                if info.name == member_name
-                    && info.kind == SymbolKind::Method
+                if info.kind == SymbolKind::Method
                     && info.container.as_deref() == Some(expected_container.as_str())
                 {
                     hits.push(i);
@@ -151,10 +150,9 @@ impl<'a> ResolverCtx<'a> {
                             }
                             if let Some((rhs_prefix, rhs_leaf)) = target_ident.rsplit_once('.') {
                                 // 1. Same-file table method alias (`M.alias = M.f`).
-                                for &i in &self.file_nodes[target_fidx] {
+                                for &i in self.named_in(target_fidx, rhs_leaf) {
                                     let info = &self.indexed[i];
-                                    if info.name == rhs_leaf
-                                        && info.kind == SymbolKind::Method
+                                    if info.kind == SymbolKind::Method
                                         && info.container.as_deref() == Some(rhs_prefix)
                                     {
                                         hits.push(i);
@@ -191,10 +189,9 @@ impl<'a> ResolverCtx<'a> {
                                 continue;
                             }
                             // 1. Local or global function in `target_fidx`.
-                            for &i in &self.file_nodes[target_fidx] {
+                            for &i in self.named_in(target_fidx, target_ident) {
                                 let info = &self.indexed[i];
-                                if info.name == *target_ident
-                                    && info.kind != SymbolKind::Method
+                                if info.kind != SymbolKind::Method
                                     && info.lexical_parent_range.is_none()
                                 {
                                     hits.push(i);
@@ -296,12 +293,9 @@ impl<'a> ResolverCtx<'a> {
         // If the module returns a function directly (`local fn = require("a"); fn()`).
         if sub_path.is_none() && member_name == "default" {
             for tbl in &returned_tables {
-                for &i in &self.file_nodes[target_fidx] {
+                for &i in self.named_in(target_fidx, tbl) {
                     let info = &self.indexed[i];
-                    if info.name == *tbl
-                        && info.kind != SymbolKind::Method
-                        && info.lexical_parent_range.is_none()
-                    {
+                    if info.kind != SymbolKind::Method && info.lexical_parent_range.is_none() {
                         hits.push(i);
                     }
                 }
@@ -327,10 +321,9 @@ impl<'a> ResolverCtx<'a> {
 
         // Fallback: exported top-level global functions in the required file.
         if sub_path.is_none() {
-            for &i in &self.file_nodes[target_fidx] {
+            for &i in self.named_in(target_fidx, member_name) {
                 let info = &self.indexed[i];
-                if info.name == member_name
-                    && info.is_exported
+                if info.is_exported
                     && info.kind != SymbolKind::Method
                     && info.lexical_parent_range.is_none()
                 {

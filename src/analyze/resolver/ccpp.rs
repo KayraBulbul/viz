@@ -8,14 +8,12 @@ impl<'a> ResolverCtx<'a> {
         file_idx: usize,
         class_name: &str,
     ) -> Vec<usize> {
-        self.file_nodes[file_idx]
+        self.named_in(file_idx, class_name)
             .iter()
             .copied()
             .filter(|&i| {
                 let info = &self.indexed[i];
-                info.name == class_name
-                    && info.kind == SymbolKind::Method
-                    && info.container.as_deref() == Some(class_name)
+                info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name)
             })
             .collect()
     }
@@ -27,12 +25,9 @@ impl<'a> ResolverCtx<'a> {
         container: &str,
     ) -> Vec<usize> {
         let mut hits = Vec::new();
-        for &i in &self.file_nodes[file_idx] {
+        for &i in self.named_in(file_idx, callee_name) {
             let info = &self.indexed[i];
-            if info.name == callee_name
-                && info.kind == SymbolKind::Method
-                && info.container.as_deref() == Some(container)
-            {
+            if info.kind == SymbolKind::Method && info.container.as_deref() == Some(container) {
                 hits.push(i);
             }
         }
@@ -43,12 +38,9 @@ impl<'a> ResolverCtx<'a> {
             if other_fidx == file_idx {
                 continue;
             }
-            for &i in &self.file_nodes[other_fidx] {
+            for &i in self.named_in(other_fidx, callee_name) {
                 let info = &self.indexed[i];
-                if info.name == callee_name
-                    && info.kind == SymbolKind::Method
-                    && info.container.as_deref() == Some(container)
-                {
+                if info.kind == SymbolKind::Method && info.container.as_deref() == Some(container) {
                     hits.push(i);
                 }
             }
@@ -270,10 +262,9 @@ impl<'a> ResolverCtx<'a> {
             }
             let mut hdr_hits: BTreeSet<usize> = BTreeSet::new();
             for &fidx in &reachable {
-                for &i in &self.file_nodes[fidx] {
+                for &i in self.named_in(fidx, &call.callee_name) {
                     let info = &self.indexed[i];
-                    if info.name == call.callee_name
-                        && info.is_exported
+                    if info.is_exported
                         && info.kind != SymbolKind::Method
                         && info.lexical_parent_range.is_none()
                         && info.module_scope == *scope
@@ -293,10 +284,9 @@ impl<'a> ResolverCtx<'a> {
         // 3. `using namespace ...;` across same file and included headers.
         if !using_namespaces.is_empty() {
             for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
-                for &i in &self.file_nodes[fidx] {
+                for &i in self.named_in(fidx, &call.callee_name) {
                     let info = &self.indexed[i];
-                    if info.name == call.callee_name
-                        && (info.is_exported || fidx == file_idx)
+                    if (info.is_exported || fidx == file_idx)
                         && info.kind != SymbolKind::Method
                         && info.lexical_parent_range.is_none()
                         && using_namespaces.contains(&info.module_scope.as_str())
@@ -365,10 +355,9 @@ impl<'a> ResolverCtx<'a> {
 
         if call.is_constructor_call {
             for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
-                for &i in &self.file_nodes[fidx] {
+                for &i in self.named_in(fidx, &call.callee_name) {
                     let info = &self.indexed[i];
-                    if info.name == call.callee_name
-                        && info.kind == SymbolKind::Method
+                    if info.kind == SymbolKind::Method
                         && info.container.as_deref() == Some(call.callee_name.as_str())
                     {
                         if let Some(raw_qual) = call.qualifier.as_deref() {
@@ -389,10 +378,9 @@ impl<'a> ResolverCtx<'a> {
             let scopes = ccpp_enclosing_scopes(caller_mod_scope);
             for scope in &scopes {
                 for &fidx in &reachable {
-                    for &i in &self.file_nodes[fidx] {
+                    for &i in self.named_in(fidx, &call.callee_name) {
                         let info = &self.indexed[i];
-                        if info.name == call.callee_name
-                            && info.is_exported
+                        if info.is_exported
                             && info.kind != SymbolKind::Method
                             && info.lexical_parent_range.is_none()
                             && info.module_scope == *scope
@@ -407,10 +395,9 @@ impl<'a> ResolverCtx<'a> {
             }
             if exact_matches.is_empty() && !using_namespaces.is_empty() {
                 for &fidx in &reachable {
-                    for &i in &self.file_nodes[fidx] {
+                    for &i in self.named_in(fidx, &call.callee_name) {
                         let info = &self.indexed[i];
-                        if info.name == call.callee_name
-                            && info.is_exported
+                        if info.is_exported
                             && info.kind != SymbolKind::Method
                             && info.lexical_parent_range.is_none()
                             && using_namespaces.contains(&info.module_scope.as_str())
@@ -423,10 +410,9 @@ impl<'a> ResolverCtx<'a> {
             // Value-style C++ construction without `new` (`Foo(1)`).
             if exact_matches.is_empty() {
                 for &fidx in &reachable {
-                    for &i in &self.file_nodes[fidx] {
+                    for &i in self.named_in(fidx, &call.callee_name) {
                         let info = &self.indexed[i];
-                        if info.name == call.callee_name
-                            && info.kind == SymbolKind::Method
+                        if info.kind == SymbolKind::Method
                             && info.container.as_deref() == Some(call.callee_name.as_str())
                         {
                             let ns_matches = scopes.iter().any(|s| s == &info.module_scope)
@@ -462,10 +448,9 @@ impl<'a> ResolverCtx<'a> {
                 let qual_leaf = qual.rsplit("::").next().unwrap_or(qual);
                 for expected_q in &qual_candidates {
                     for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
-                        for &i in &self.file_nodes[fidx] {
+                        for &i in self.named_in(fidx, &call.callee_name) {
                             let info = &self.indexed[i];
-                            if info.name == call.callee_name
-                                && (info.is_exported || fidx == file_idx)
+                            if (info.is_exported || fidx == file_idx)
                                 && info.qualified_name == *expected_q
                             {
                                 exact_matches.insert(i);
@@ -478,11 +463,9 @@ impl<'a> ResolverCtx<'a> {
                 }
                 if exact_matches.is_empty() {
                     for &fidx in std::iter::once(&file_idx).chain(reachable.iter()) {
-                        for &i in &self.file_nodes[fidx] {
+                        for &i in self.named_in(fidx, &call.callee_name) {
                             let info = &self.indexed[i];
-                            if info.name != call.callee_name
-                                || (!info.is_exported && fidx != file_idx)
-                            {
+                            if !info.is_exported && fidx != file_idx {
                                 continue;
                             }
                             if (info.kind == SymbolKind::Method
