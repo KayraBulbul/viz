@@ -257,7 +257,8 @@ local function pick_best_prepare_item(items, node)
 end
 
 local function external_qualifier(item, fname)
-  if (item.detail or ""):match("^[%w_:%.]+$") then
+  -- `detail` may be JSON null (vim.NIL), which is truthy.
+  if type(item.detail) == "string" and item.detail:match("^[%w_:%.]+$") then
     return item.detail
   end
   local stem = vim.fn.fnamemodify(fname, ":t:r")
@@ -533,7 +534,7 @@ function M.merge_edges(index, source_node, mode, raw_calls)
       end
 
       lsp_targets[target_node.id] = true
-      local ranges = call.fromRanges or {}
+      local ranges = type(call.fromRanges) == "table" and call.fromRanges or {}
       for _, rng in ipairs(ranges) do
         local line = rng.start.line + 1
         local col = rng.start.character + 1
@@ -646,7 +647,7 @@ function M.enrich_node(index, node, mode, callback)
   end)
 
   -- Send one request; `on_result` runs unless the enrichment already finished. Returns false
-  --- (after finishing with nil) when the request could not be sent.
+  -- (after finishing with nil) when the request could not be sent.
   local function send(method, params, on_result)
     local done = false
     local ok, sent, req_id = pcall(client.request, client, method, params, function(err, result)
