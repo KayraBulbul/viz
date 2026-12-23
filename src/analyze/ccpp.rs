@@ -173,58 +173,34 @@ impl<'a> ExtractCtx<'a> {
             return;
         }
         let header = strip_c_quotes(node_text(path_node, self.source));
-        if header.is_empty() {
-            return;
+        if !header.is_empty() {
+            self.imports.push(glob_import(header, 1, String::new()));
         }
-        self.imports.push(RawImport {
-            local_name: "*".to_string(),
-            imported_name: None,
-            source_hint: header,
-            kind: ImportKind::Glob,
-            relative_dots: 1,
-            module_scope: String::new(),
-            is_reexport: false,
-            is_aliased: false,
-        });
     }
 
+    /// Handles both `using namespace foo::bar;` and `using foo::bar;`.
     fn record_using_declaration(&mut self, node: Node<'a>) {
-        // Handles both `using namespace foo::bar;` and `using foo::bar;`.
-        let text = node_text(node, self.source);
-        let is_namespace = {
-            let mut cursor = node.walk();
-            let found = node
-                .children(&mut cursor)
-                .any(|c| !c.is_named() && node_text(c, self.source).trim() == "namespace");
-            found
-        };
-
         let mut cursor = node.walk();
-        let target_node = node.named_children(&mut cursor).find(|c| {
+        let target = node.named_children(&mut cursor).find(|c| {
             matches!(
                 c.kind(),
                 "qualified_identifier" | "identifier" | "nested_namespace_specifier"
             )
         });
-        let Some(target) = target_node else {
+        let scope = self.ns_scopes.join("::");
+        let Some(target) = target else {
             // Fallback parse for `using namespace a::b;` if tree-sitter wraps differently.
-            if let Some(rest) = text.trim().strip_prefix("using namespace") {
-                let ns = rest
-                    .trim()
+            let rest = node_text(node, self.source)
+                .trim()
+                .strip_prefix("using namespace");
+            if let Some(ns) = rest.map(|r| {
+                r.trim()
                     .trim_end_matches(';')
                     .trim()
-                    .trim_start_matches("::");
+                    .trim_start_matches("::")
+            }) {
                 if !ns.is_empty() {
-                    self.imports.push(RawImport {
-                        local_name: "*".to_string(),
-                        imported_name: None,
-                        source_hint: ns.to_string(),
-                        kind: ImportKind::Glob,
-                        relative_dots: 0,
-                        module_scope: self.ns_scopes.join("::"),
-                        is_reexport: false,
-                        is_aliased: false,
-                    });
+                    self.imports.push(glob_import(ns, 0, scope));
                 }
             }
             return;
@@ -234,30 +210,19 @@ impl<'a> ExtractCtx<'a> {
         if path.is_empty() {
             return;
         }
-        let clean_path = path.trim_start_matches("::");
-
+        let path = path.trim_start_matches("::");
+        let is_namespace = node
+            .children(&mut cursor)
+            .any(|c| !c.is_named() && c.kind() == "namespace");
         if is_namespace {
-            self.imports.push(RawImport {
-                local_name: "*".to_string(),
-                imported_name: None,
-                source_hint: clean_path.to_string(),
-                kind: ImportKind::Glob,
-                relative_dots: 0,
-                module_scope: self.ns_scopes.join("::"),
-                is_reexport: false,
-                is_aliased: false,
-            });
-        } else if let Some((prefix, leaf)) = clean_path.rsplit_once("::") {
+            self.imports.push(glob_import(path, 0, scope));
+        } else if let Some((prefix, leaf)) = path.rsplit_once("::") {
             if !prefix.is_empty() && !leaf.is_empty() {
                 self.imports.push(RawImport {
                     local_name: leaf.to_string(),
                     imported_name: Some(leaf.to_string()),
-                    source_hint: prefix.to_string(),
                     kind: ImportKind::Symbol,
-                    relative_dots: 0,
-                    module_scope: self.ns_scopes.join("::"),
-                    is_reexport: false,
-                    is_aliased: false,
+                    ..glob_import(prefix, 0, scope)
                 });
             }
         }
@@ -331,17 +296,13 @@ impl<'a> ExtractCtx<'a> {
             self.push_children(node, stack);
             return;
         };
-        let Some((name_node, saw_fn_decl)) = unwrap_c_declarator_name(decl) else {
-            self.push_children(node, stack);
-            return;
-        };
         // A valid C/C++ function definition always has a `function_declarator` (`name(...)`);
         // error-recovered `class MY_API Widget : public Base { ... }` or `namespace foo { ... }`
         // nodes lack one and must not become phantom functions.
-        if !saw_fn_decl {
+        let Some(name_node) = unwrap_c_declarator_name(decl) else {
             self.push_children(node, stack);
             return;
-        }
+        };
         // If tree-sitter error-recovery merged a preceding `class`/`namespace` block (e.g. Qt
         // `Q_OBJECT`) into this `function_definition` via a direct `ERROR` child before `declarator`,
         // anchor the definition's span and signature at `decl` instead of `class View`.
@@ -638,7 +599,8 @@ impl<'a> ExtractCtx<'a> {
     }
 }
 
-fn unwrap_c_declarator_name(mut node: Node<'_>) -> Option<(Node<'_>, bool)> {
+/// Returns the function's name node, provided the declarator chain contains a `function_declarator`.
+fn unwrap_c_declarator_name(mut node: Node<'_>) -> Option<Node<'_>> {
     let mut saw_fn_decl = false;
     for _ in 0..24 {
         match node.kind() {
@@ -646,36 +608,24 @@ fn unwrap_c_declarator_name(mut node: Node<'_>) -> Option<(Node<'_>, bool)> {
             | "field_identifier"
             | "qualified_identifier"
             | "destructor_name"
-            | "operator_name" => return Some((node, saw_fn_decl)),
-            "function_declarator" => {
-                saw_fn_decl = true;
-                node = node.child_by_field_name("declarator").or_else(|| {
-                    let mut c = node.walk();
-                    let found = node.named_children(&mut c).find(|ch| {
-                        ch.kind() != "parameter_list"
-                            && ch.kind() != "type_qualifier"
-                            && ch.kind() != "attribute_declaration"
-                    });
-                    found
-                })?;
-            }
-            "pointer_declarator"
+            | "operator_name" => return saw_fn_decl.then_some(node),
+            "function_declarator"
+            | "pointer_declarator"
             | "reference_declarator"
             | "attributed_declarator"
             | "init_declarator" => {
+                saw_fn_decl |= node.kind() == "function_declarator";
+                let mut cursor = node.walk();
                 node = node.child_by_field_name("declarator").or_else(|| {
-                    let mut c = node.walk();
-                    let found = node.named_children(&mut c).find(|ch| {
-                        ch.kind() != "parameter_list"
-                            && ch.kind() != "type_qualifier"
-                            && ch.kind() != "attribute_declaration"
-                    });
-                    found
+                    node.named_children(&mut cursor).find(|ch| {
+                        !matches!(
+                            ch.kind(),
+                            "parameter_list" | "type_qualifier" | "attribute_declaration"
+                        )
+                    })
                 })?;
             }
-            "parenthesized_declarator" => {
-                node = node.named_child(0)?;
-            }
+            "parenthesized_declarator" => node = node.named_child(0)?,
             _ => return None,
         }
     }
@@ -684,27 +634,20 @@ fn unwrap_c_declarator_name(mut node: Node<'_>) -> Option<(Node<'_>, bool)> {
 
 fn unwrap_c_callee(mut node: Node<'_>) -> Node<'_> {
     for _ in 0..16 {
-        match node.kind() {
-            "parenthesized_expression" => {
-                if let Some(inner) = node.named_child(0) {
-                    node = inner;
-                    continue;
-                }
-            }
-            "template_function" => {
-                if let Some(inner) = node
-                    .child_by_field_name("name")
-                    .or_else(|| node.named_child(0))
-                {
-                    node = inner;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        break;
+        let inner = match node.kind() {
+            "parenthesized_expression" => node.named_child(0),
+            "template_function" => template_name(node),
+            _ => None,
+        };
+        let Some(inner) = inner else { break };
+        node = inner;
     }
     node
+}
+
+fn template_name(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name("name")
+        .or_else(|| node.named_child(0))
 }
 
 fn extract_c_receiver(mut node: Node<'_>, source: &str) -> Option<String> {
@@ -737,9 +680,7 @@ fn extract_ccpp_qualified_text(node: Node<'_>, source: &str) -> String {
                 }
                 curr = n.child_by_field_name("scope");
             }
-            "template_type" | "template_function" => {
-                curr = n.child_by_field_name("name").or_else(|| n.named_child(0));
-            }
+            "template_type" | "template_function" => curr = template_name(n),
             "nested_namespace_specifier" => {
                 let raw = node_text(n, source)
                     .split("::")
@@ -767,9 +708,7 @@ fn extract_ccpp_qualified_text(node: Node<'_>, source: &str) -> String {
 
 fn extract_ccpp_leaf_text(node: Node<'_>, source: &str) -> String {
     match node.kind() {
-        "template_type" | "template_function" => node
-            .child_by_field_name("name")
-            .or_else(|| node.named_child(0))
+        "template_type" | "template_function" => template_name(node)
             .map(|n| node_text(n, source).trim().to_string())
             .unwrap_or_default(),
         _ => node_text(node, source).trim().to_string(),
@@ -802,27 +741,36 @@ fn extract_cpp_bases(
 
 fn has_c_static_storage(func_node: Node<'_>, source: &str) -> bool {
     let mut cursor = func_node.walk();
-    for child in func_node.named_children(&mut cursor) {
-        if child.kind() == "storage_class_specifier" && node_text(child, source).trim() == "static"
-        {
-            return true;
-        }
-    }
-    false
+    let found = func_node.named_children(&mut cursor).any(|child| {
+        child.kind() == "storage_class_specifier" && node_text(child, source).trim() == "static"
+    });
+    found
 }
 
 fn is_ccpp_header_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.ends_with(".h")
-        || lower.ends_with(".hh")
-        || lower.ends_with(".hpp")
-        || lower.ends_with(".hxx")
+    [".h", ".hh", ".hpp", ".hxx"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
-fn strip_c_quotes(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        return trimmed[1..trimmed.len() - 1].to_string();
+fn glob_import(source_hint: &str, relative_dots: usize, module_scope: String) -> RawImport {
+    RawImport {
+        local_name: "*".to_string(),
+        imported_name: None,
+        source_hint: source_hint.to_string(),
+        kind: ImportKind::Glob,
+        relative_dots,
+        module_scope,
+        is_reexport: false,
+        is_aliased: false,
     }
-    trimmed.to_string()
+}
+
+fn strip_c_quotes(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
 }
