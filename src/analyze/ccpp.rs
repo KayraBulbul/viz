@@ -257,7 +257,7 @@ impl<'a> ExtractCtx<'a> {
                     "type_identifier" | "qualified_identifier" | "template_type"
                 )
             }) {
-                let base = last_segment(base, self.source);
+                let base = last_segment(base, self.source).trim().to_string();
                 if !base.is_empty() && base != name {
                     self.class_bases.entry(name.clone()).or_default().push(base);
                 }
@@ -278,22 +278,28 @@ impl<'a> ExtractCtx<'a> {
         let Some(name_node) = unwrap_c_declarator_name(decl) else {
             return;
         };
-        let full = match name_node.kind() {
-            "qualified_identifier" => extract_ccpp_qualified_text(name_node, self.source),
-            "field_identifier" | "destructor_name" | "operator_name" | "identifier" => {
-                node_text(name_node, self.source).trim().to_string()
+        let (name, prefix_segs) = match name_node.kind() {
+            "qualified_identifier" => {
+                let full = extract_ccpp_qualified_text(name_node, self.source);
+                let mut segs: Vec<String> = full
+                    .trim_start_matches("::")
+                    .split("::")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let Some(name) = segs.pop() else { return };
+                (name, segs)
             }
+            // Operator and destructor names may legitimately contain `::` or comments.
+            "field_identifier" | "destructor_name" | "operator_name" | "identifier" => (
+                node_text(name_node, self.source).trim().to_string(),
+                Vec::new(),
+            ),
             _ => return,
         };
-        let mut prefix_segs: Vec<String> = full
-            .trim_start_matches("::")
-            .split("::")
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        let Some(name) = prefix_segs.pop() else {
+        if name.is_empty() {
             return;
-        };
+        }
         let container = prefix_segs
             .last()
             .cloned()
@@ -585,11 +591,7 @@ fn extract_ccpp_leaf_text(node: Node<'_>, source: &str) -> String {
 /// The last `::` segment of a (possibly qualified or templated) name.
 fn last_segment(node: Node<'_>, source: &str) -> String {
     let full = extract_ccpp_qualified_text(node, source);
-    full.rsplit("::")
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    full.rsplit("::").next().unwrap_or_default().to_string()
 }
 
 fn glob_import(source_hint: &str, relative_dots: usize, module_scope: String) -> RawImport {
