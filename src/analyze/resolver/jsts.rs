@@ -10,6 +10,12 @@ struct Hop<'n> {
     kind: ImportKind,
 }
 
+/// Capitalized callees may be React components, which are classes or functions.
+fn is_upper_callee(call: &RawCall) -> bool {
+    call.callee_name
+        .starts_with(|c: char| c.is_ascii_uppercase())
+}
+
 impl<'a> ResolverCtx<'a> {
     /// Methods called `method` on `class` in this file, or inherited from its bases
     /// when the class declares none.
@@ -59,22 +65,26 @@ impl<'a> ResolverCtx<'a> {
         let mut matched_external_import = false;
         let mut matched_project_import = false;
         let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
-        let is_upper_callee = call
-            .callee_name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_uppercase());
 
-        for imp in &file.imports {
-            if imp.is_reexport {
-                continue;
-            }
-            if call.qualifier.is_none() && !call.is_method_call {
-                if imp.local_name != call.callee_name {
+        for imp in file.imports.iter().filter(|imp| !imp.is_reexport) {
+            if let Some(qual) = call.qualifier.as_deref() {
+                if qual.split('.').next() != Some(imp.local_name.as_str()) {
                     continue;
                 }
-                let target_files = self.files_matching_jsts_import(file_idx, file, imp);
-                if target_files.is_empty() {
+                let targets = self.import_targets(file_idx, file, imp);
+                if targets.is_empty() {
+                    matched_external_import = true;
+                    continue;
+                }
+                matched_project_import = true;
+                let saw_external =
+                    self.resolve_qualified_import(&targets, imp, qual, call, &mut exact_matches);
+                if saw_external && exact_matches.is_empty() {
+                    return ImportLookup::ExternalImport;
+                }
+            } else if !call.is_method_call && imp.local_name == call.callee_name {
+                let targets = self.import_targets(file_idx, file, imp);
+                if targets.is_empty() {
                     matched_external_import = true;
                     continue;
                 }
@@ -85,14 +95,14 @@ impl<'a> ResolverCtx<'a> {
                 };
                 let allow_local = imp.source_hint.is_empty();
                 let mut visited = HashSet::new();
-                let mut saw_external_reexport = false;
-                let mut matched_class_without_ctor = false;
-                for target_fidx in target_files {
+                let mut saw_external = false;
+                let mut class_without_ctor = false;
+                for &target in targets.iter() {
                     match self.resolve_jsts_symbol_in_file(
-                        target_fidx,
+                        target,
                         target_name,
                         call.is_constructor_call,
-                        is_upper_callee,
+                        is_upper_callee(call),
                         allow_local,
                         0,
                         &mut visited,
@@ -101,344 +111,25 @@ impl<'a> ResolverCtx<'a> {
                             matched_project_import = true;
                             exact_matches.extend(hits);
                         }
-                        PyLookup::ExternalReexport => {
-                            saw_external_reexport = true;
-                        }
+                        PyLookup::ExternalReexport => saw_external = true,
                         PyLookup::NotFound => {
                             matched_project_import = true;
-                            if call.is_constructor_call {
-                                let mut cls_visited = HashSet::new();
-                                if !self
+                            class_without_ctor |= call.is_constructor_call
+                                && !self
                                     .resolve_jsts_class_in_file(
-                                        target_fidx,
+                                        target,
                                         target_name,
                                         allow_local,
                                         0,
-                                        &mut cls_visited,
+                                        &mut HashSet::new(),
                                     )
-                                    .is_empty()
-                                {
-                                    matched_class_without_ctor = true;
-                                }
-                            }
+                                    .is_empty();
                         }
                     }
                 }
-                if (saw_external_reexport || matched_class_without_ctor) && exact_matches.is_empty()
-                {
+                if (saw_external || class_without_ctor) && exact_matches.is_empty() {
                     matched_external_import = true;
                     matched_project_import = false;
-                }
-            } else if let Some(qual) = call.qualifier.as_deref() {
-                let root_qual = qual.split('.').next();
-                if root_qual != Some(imp.local_name.as_str()) {
-                    continue;
-                }
-                let target_files = self.files_matching_jsts_import(file_idx, file, imp);
-                if target_files.is_empty() {
-                    matched_external_import = true;
-                    continue;
-                }
-                matched_project_import = true;
-
-                let rest_segs: Vec<&str> = qual.split('.').skip(1).collect();
-                let mut saw_external_reexport = false;
-
-                if imp.kind == ImportKind::Module {
-                    // `import * as ns from './mod'` or `const ns = require('./mod')`
-                    if rest_segs.is_empty() {
-                        // `ns.fn()` or `new ns.Worker()`
-                        let mut visited = HashSet::new();
-                        for &target_fidx in &target_files {
-                            match self.resolve_jsts_symbol_in_file(
-                                target_fidx,
-                                &call.callee_name,
-                                call.is_constructor_call,
-                                is_upper_callee,
-                                false,
-                                0,
-                                &mut visited,
-                            ) {
-                                PyLookup::Found(hits) => exact_matches.extend(hits),
-                                PyLookup::ExternalReexport => saw_external_reexport = true,
-                                PyLookup::NotFound => {}
-                            }
-                        }
-                        // CommonJS default class static method or `export default { get() {} }`:
-                        // `const Base = require('./base'); Base.make();`
-                        if exact_matches.is_empty() && !call.is_constructor_call {
-                            let mut cls_visited = HashSet::new();
-                            for &target_fidx in &target_files {
-                                for (cls_fidx, cls_name) in self.resolve_jsts_class_in_file(
-                                    target_fidx,
-                                    "default",
-                                    false,
-                                    0,
-                                    &mut cls_visited,
-                                ) {
-                                    self.collect_jsts_class_method(
-                                        cls_fidx,
-                                        &cls_name,
-                                        &call.callee_name,
-                                        &mut exact_matches,
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        // `ns.Worker.create()`, `ns.api.users.list()`, `ns.sub.fn()`, `new ns.sub.Worker()`
-                        let mut current_files = target_files.clone();
-                        for (idx, seg) in rest_segs.iter().enumerate() {
-                            let is_last = idx + 1 == rest_segs.len();
-                            let mut next_ns_files = Vec::new();
-                            let mut ns_visited = HashSet::new();
-                            for &cfidx in &current_files {
-                                let (found, ext) = self.resolve_jsts_namespace_in_file(
-                                    cfidx,
-                                    seg,
-                                    false,
-                                    0,
-                                    &mut ns_visited,
-                                );
-                                if ext {
-                                    saw_external_reexport = true;
-                                }
-                                next_ns_files.extend(found);
-                            }
-                            if !next_ns_files.is_empty() {
-                                current_files = next_ns_files;
-                                if is_last {
-                                    let mut visited = HashSet::new();
-                                    for &nfidx in &current_files {
-                                        match self.resolve_jsts_symbol_in_file(
-                                            nfidx,
-                                            &call.callee_name,
-                                            call.is_constructor_call,
-                                            is_upper_callee,
-                                            false,
-                                            0,
-                                            &mut visited,
-                                        ) {
-                                            PyLookup::Found(hits) => exact_matches.extend(hits),
-                                            PyLookup::ExternalReexport => {
-                                                saw_external_reexport = true;
-                                            }
-                                            PyLookup::NotFound => {}
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-                            if !call.is_constructor_call {
-                                // Remaining segments may name a class or nested object container
-                                // (`ns.Worker.create()`, `ns.api.users.list()`, or `default.users.list()`).
-                                let rem_container = rest_segs[idx..].join(".");
-                                let mut cls_visited = HashSet::new();
-                                for &cfidx in &current_files {
-                                    for (cls_fidx, cls_name) in self.resolve_jsts_class_in_file(
-                                        cfidx,
-                                        &rem_container,
-                                        false,
-                                        0,
-                                        &mut cls_visited,
-                                    ) {
-                                        self.collect_jsts_class_method(
-                                            cls_fidx,
-                                            &cls_name,
-                                            &call.callee_name,
-                                            &mut exact_matches,
-                                        );
-                                    }
-                                    if exact_matches.is_empty() && idx == 0 {
-                                        for (cls_fidx, cls_name) in self.resolve_jsts_class_in_file(
-                                            cfidx,
-                                            "default",
-                                            false,
-                                            0,
-                                            &mut cls_visited,
-                                        ) {
-                                            let nested = format!("{cls_name}.{rem_container}");
-                                            self.collect_jsts_class_method(
-                                                cls_fidx,
-                                                &nested,
-                                                &call.callee_name,
-                                                &mut exact_matches,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                    }
-                } else {
-                    // `import { Worker } from './worker'`, `import api from './api'`,
-                    // or `import { sub } from './barrel'` (where barrel has `export * as sub` / `export { sub }`)
-                    let imported_sym = imp.imported_name.as_deref().unwrap_or(&imp.local_name);
-                    let allow_local = imp.source_hint.is_empty();
-                    let mut ns_files = Vec::new();
-                    let mut ns_visited = HashSet::new();
-                    for &target_fidx in &target_files {
-                        let (found, ext) = self.resolve_jsts_namespace_in_file(
-                            target_fidx,
-                            imported_sym,
-                            allow_local,
-                            0,
-                            &mut ns_visited,
-                        );
-                        if ext {
-                            saw_external_reexport = true;
-                        }
-                        ns_files.extend(found);
-                    }
-                    if rest_segs.is_empty() {
-                        if !ns_files.is_empty() {
-                            let mut visited = HashSet::new();
-                            for &nfidx in &ns_files {
-                                match self.resolve_jsts_symbol_in_file(
-                                    nfidx,
-                                    &call.callee_name,
-                                    call.is_constructor_call,
-                                    is_upper_callee,
-                                    false,
-                                    0,
-                                    &mut visited,
-                                ) {
-                                    PyLookup::Found(hits) => exact_matches.extend(hits),
-                                    PyLookup::ExternalReexport => saw_external_reexport = true,
-                                    PyLookup::NotFound => {}
-                                }
-                            }
-                        } else if !call.is_constructor_call {
-                            // Class static method or object property: `Worker.create()` / `api.fetch()`
-                            let mut cls_visited = HashSet::new();
-                            for &target_fidx in &target_files {
-                                for (cls_fidx, cls_name) in self.resolve_jsts_class_in_file(
-                                    target_fidx,
-                                    imported_sym,
-                                    allow_local,
-                                    0,
-                                    &mut cls_visited,
-                                ) {
-                                    self.collect_jsts_class_method(
-                                        cls_fidx,
-                                        &cls_name,
-                                        &call.callee_name,
-                                        &mut exact_matches,
-                                    );
-                                }
-                            }
-                        }
-                    } else if !ns_files.is_empty() {
-                        let mut current_files = ns_files;
-                        for (idx, seg) in rest_segs.iter().enumerate() {
-                            let is_last = idx + 1 == rest_segs.len();
-                            let mut next_ns = Vec::new();
-                            let mut v = HashSet::new();
-                            for &cfidx in &current_files {
-                                let (found, ext) = self
-                                    .resolve_jsts_namespace_in_file(cfidx, seg, false, 0, &mut v);
-                                if ext {
-                                    saw_external_reexport = true;
-                                }
-                                next_ns.extend(found);
-                            }
-                            if !next_ns.is_empty() {
-                                current_files = next_ns;
-                                if is_last {
-                                    let mut visited = HashSet::new();
-                                    for &nfidx in &current_files {
-                                        match self.resolve_jsts_symbol_in_file(
-                                            nfidx,
-                                            &call.callee_name,
-                                            call.is_constructor_call,
-                                            is_upper_callee,
-                                            false,
-                                            0,
-                                            &mut visited,
-                                        ) {
-                                            PyLookup::Found(hits) => exact_matches.extend(hits),
-                                            PyLookup::ExternalReexport => {
-                                                saw_external_reexport = true;
-                                            }
-                                            PyLookup::NotFound => {}
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-                            if !call.is_constructor_call {
-                                let rem_container = rest_segs[idx..].join(".");
-                                let mut cls_visited = HashSet::new();
-                                for &cfidx in &current_files {
-                                    for (cls_fidx, cls_name) in self.resolve_jsts_class_in_file(
-                                        cfidx,
-                                        &rem_container,
-                                        false,
-                                        0,
-                                        &mut cls_visited,
-                                    ) {
-                                        self.collect_jsts_class_method(
-                                            cls_fidx,
-                                            &cls_name,
-                                            &call.callee_name,
-                                            &mut exact_matches,
-                                        );
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                    } else if !call.is_constructor_call {
-                        // Nested object container: `import { api } from './api'; api.users.list()`
-                        // or `import api from './api'; api.users.list()`.
-                        let rest_joined = rest_segs.join(".");
-                        let mut cls_visited = HashSet::new();
-                        for &target_fidx in &target_files {
-                            for (cls_fidx, cls_name) in self.resolve_jsts_class_in_file(
-                                target_fidx,
-                                imported_sym,
-                                false,
-                                0,
-                                &mut cls_visited,
-                            ) {
-                                let nested_container = format!("{cls_name}.{rest_joined}");
-                                self.collect_jsts_class_method(
-                                    cls_fidx,
-                                    &nested_container,
-                                    &call.callee_name,
-                                    &mut exact_matches,
-                                );
-                            }
-                        }
-                    }
-
-                    // Propagate external re-exports on qualified calls (e.g. `export { z } from 'zod';`
-                    // followed by `z.string()`), so they stay External instead of falling through to Step 7.
-                    if exact_matches.is_empty() && !saw_external_reexport {
-                        let mut ext_visited = HashSet::new();
-                        for &target_fidx in &target_files {
-                            if matches!(
-                                self.resolve_jsts_symbol_in_file(
-                                    target_fidx,
-                                    imported_sym,
-                                    false,
-                                    false,
-                                    false,
-                                    0,
-                                    &mut ext_visited,
-                                ),
-                                PyLookup::ExternalReexport
-                            ) {
-                                saw_external_reexport = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if saw_external_reexport && exact_matches.is_empty() {
-                    return ImportLookup::ExternalImport;
                 }
             }
         }
@@ -453,6 +144,216 @@ impl<'a> ResolverCtx<'a> {
         } else {
             ImportLookup::NotImported
         }
+    }
+
+    /// Resolves `qual.callee()` where `qual` starts with the local name of `imp`, whose
+    /// source resolved to `targets`. Adds hits to `exact` and returns whether an external
+    /// re-export was met on the way.
+    fn resolve_qualified_import(
+        &self,
+        targets: &[usize],
+        imp: &RawImport,
+        qual: &str,
+        call: &RawCall,
+        exact: &mut BTreeSet<usize>,
+    ) -> bool {
+        let rest: Vec<&str> = qual.split('.').skip(1).collect();
+        if imp.kind == ImportKind::Module {
+            // `import * as ns from './mod'` or `const ns = require('./mod')`
+            if !rest.is_empty() {
+                return self.walk_namespaces(targets, &rest, call, true, exact);
+            }
+            let saw_external = self.symbols_in(targets, call, exact);
+            // CommonJS default class static method or `export default { get() {} }`:
+            // `const Base = require('./base'); Base.make();`
+            if exact.is_empty() && !call.is_constructor_call {
+                self.class_methods_in(targets, "default", false, "", &call.callee_name, exact);
+            }
+            return saw_external;
+        }
+
+        // `import { Worker } from './worker'`, `import api from './api'`, or
+        // `import { sub } from './barrel'` (where barrel has `export * as sub` / `export { sub }`)
+        let imported = imp.imported_name.as_deref().unwrap_or(&imp.local_name);
+        let allow_local = imp.source_hint.is_empty();
+        let (ns_files, mut saw_external) = self.namespace_files(targets, imported, allow_local);
+        if !ns_files.is_empty() {
+            saw_external |= if rest.is_empty() {
+                self.symbols_in(&ns_files, call, exact)
+            } else {
+                self.walk_namespaces(&ns_files, &rest, call, false, exact)
+            };
+        } else if !call.is_constructor_call {
+            // Class static method or object property (`Worker.create()`, `api.fetch()`),
+            // or a nested object container (`api.users.list()`).
+            let nested = rest.join(".");
+            let allow_local = allow_local && nested.is_empty();
+            self.class_methods_in(
+                targets,
+                imported,
+                allow_local,
+                &nested,
+                &call.callee_name,
+                exact,
+            );
+        }
+
+        // Propagate external re-exports on qualified calls (e.g. `export { z } from 'zod';`
+        // followed by `z.string()`), so they stay External instead of falling through to Step 7.
+        if exact.is_empty() && !saw_external {
+            let mut visited = HashSet::new();
+            saw_external = targets.iter().any(|&target| {
+                let lookup = self.resolve_jsts_symbol_in_file(
+                    target,
+                    imported,
+                    false,
+                    false,
+                    false,
+                    0,
+                    &mut visited,
+                );
+                matches!(lookup, PyLookup::ExternalReexport)
+            });
+        }
+        saw_external
+    }
+
+    /// Symbol lookup for the call's callee in each of `files` (shared visited set).
+    fn symbols_in(&self, files: &[usize], call: &RawCall, exact: &mut BTreeSet<usize>) -> bool {
+        let mut visited = HashSet::new();
+        let mut saw_external = false;
+        for &file in files {
+            match self.resolve_jsts_symbol_in_file(
+                file,
+                &call.callee_name,
+                call.is_constructor_call,
+                is_upper_callee(call),
+                false,
+                0,
+                &mut visited,
+            ) {
+                PyLookup::Found(hits) => exact.extend(hits),
+                PyLookup::ExternalReexport => saw_external = true,
+                PyLookup::NotFound => {}
+            }
+        }
+        saw_external
+    }
+
+    /// Adds `method` of every class `class_name` found in `files` (shared visited set).
+    /// A non-empty `nested` looks inside the object `<class>.<nested>` instead.
+    fn class_methods_in(
+        &self,
+        files: &[usize],
+        class_name: &str,
+        allow_local_imports: bool,
+        nested: &str,
+        method: &str,
+        exact: &mut BTreeSet<usize>,
+    ) {
+        let mut visited = HashSet::new();
+        for &file in files {
+            let classes = self.resolve_jsts_class_in_file(
+                file,
+                class_name,
+                allow_local_imports,
+                0,
+                &mut visited,
+            );
+            for (class_file, class) in classes {
+                let container = if nested.is_empty() {
+                    class
+                } else {
+                    format!("{class}.{nested}")
+                };
+                exact.extend(self.jsts_class_methods(class_file, &container, method));
+            }
+        }
+    }
+
+    /// Namespace lookup of `name` in each of `files` (shared visited set).
+    fn namespace_files(
+        &self,
+        files: &[usize],
+        name: &str,
+        allow_local_imports: bool,
+    ) -> (Vec<usize>, bool) {
+        let mut visited = HashSet::new();
+        let mut found = Vec::new();
+        let mut saw_external = false;
+        for &file in files {
+            let (ns, external) = self.resolve_jsts_namespace_in_file(
+                file,
+                name,
+                allow_local_imports,
+                0,
+                &mut visited,
+            );
+            saw_external |= external;
+            found.extend(ns);
+        }
+        (found, saw_external)
+    }
+
+    /// Follows `segments` of a qualifier (`ns.sub.Worker.create()` after the import name)
+    /// through nested namespaces starting at `start`, then resolves the callee there.
+    /// When a segment is not a namespace the rest may name a class or object container.
+    fn walk_namespaces(
+        &self,
+        start: &[usize],
+        segments: &[&str],
+        call: &RawCall,
+        default_fallback: bool,
+        exact: &mut BTreeSet<usize>,
+    ) -> bool {
+        let mut files = start.to_vec();
+        let mut saw_external = false;
+        for (idx, segment) in segments.iter().enumerate() {
+            let (next, external) = self.namespace_files(&files, segment, false);
+            saw_external |= external;
+            if next.is_empty() {
+                if !call.is_constructor_call {
+                    let container = segments[idx..].join(".");
+                    let mut visited = HashSet::new();
+                    for &file in &files {
+                        let classes = self.resolve_jsts_class_in_file(
+                            file,
+                            &container,
+                            false,
+                            0,
+                            &mut visited,
+                        );
+                        for (class_file, class) in classes {
+                            exact.extend(self.jsts_class_methods(
+                                class_file,
+                                &class,
+                                &call.callee_name,
+                            ));
+                        }
+                        if default_fallback && idx == 0 && exact.is_empty() {
+                            let defaults = self.resolve_jsts_class_in_file(
+                                file,
+                                "default",
+                                false,
+                                0,
+                                &mut visited,
+                            );
+                            for (class_file, class) in defaults {
+                                let nested = format!("{class}.{container}");
+                                exact.extend(self.jsts_class_methods(
+                                    class_file,
+                                    &nested,
+                                    &call.callee_name,
+                                ));
+                            }
+                        }
+                    }
+                }
+                return saw_external;
+            }
+            files = next;
+        }
+        saw_external | self.symbols_in(&files, call, exact)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -675,16 +576,6 @@ impl<'a> ResolverCtx<'a> {
                 visit(hop(Some(target)));
             }
         }
-    }
-
-    pub(super) fn collect_jsts_class_method(
-        &self,
-        file_idx: usize,
-        class_name: &str,
-        method_name: &str,
-        matches: &mut BTreeSet<usize>,
-    ) {
-        matches.extend(self.jsts_class_methods(file_idx, class_name, method_name));
     }
 
     /// Project files an import can refer to; the importing file itself when it has no source.
