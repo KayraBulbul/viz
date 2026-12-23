@@ -67,13 +67,19 @@ pub(crate) fn extract_ccpp(
     }
 }
 
+/// Scope state pushed while entering a node, undone when the walk leaves it.
+#[derive(Default, PartialEq)]
+struct Frame {
+    ns_scopes: usize,
+    scopes: usize,
+    classes: usize,
+    fn_ranges: usize,
+    anon_ns: usize,
+}
+
 enum WalkEvent<'a> {
     Enter(Node<'a>),
-    PopNs(usize),
-    PopAnonNs,
-    PopScope(usize),
-    PopClass,
-    PopFnRange,
+    Exit(Frame),
 }
 
 struct ExtractCtx<'a> {
@@ -92,75 +98,54 @@ struct ExtractCtx<'a> {
 }
 
 impl<'a> ExtractCtx<'a> {
-    fn current_class(&self) -> Option<String> {
-        self.class_stack.last().and_then(|c| c.clone())
-    }
-
     fn walk_iterative(&mut self, root: Node<'a>) {
+        let mut cursor = root.walk();
         let mut stack = vec![WalkEvent::Enter(root)];
         while let Some(event) = stack.pop() {
-            match event {
-                WalkEvent::PopNs(count) => {
-                    let new_len = self.ns_scopes.len().saturating_sub(count);
-                    self.ns_scopes.truncate(new_len);
+            let node = match event {
+                WalkEvent::Enter(node) => node,
+                WalkEvent::Exit(frame) => {
+                    self.ns_scopes
+                        .truncate(self.ns_scopes.len() - frame.ns_scopes);
+                    self.scopes.truncate(self.scopes.len() - frame.scopes);
+                    self.class_stack
+                        .truncate(self.class_stack.len() - frame.classes);
+                    self.fn_ranges
+                        .truncate(self.fn_ranges.len() - frame.fn_ranges);
+                    self.anon_ns_depth -= frame.anon_ns;
+                    continue;
                 }
-                WalkEvent::PopAnonNs => {
-                    self.anon_ns_depth = self.anon_ns_depth.saturating_sub(1);
+            };
+            let mut frame = Frame::default();
+            match node.kind() {
+                "preproc_include" => {
+                    self.record_include(node);
+                    continue;
                 }
-                WalkEvent::PopScope(count) => {
-                    let new_len = self.scopes.len().saturating_sub(count);
-                    self.scopes.truncate(new_len);
+                "using_declaration" => {
+                    self.record_using_declaration(node);
+                    continue;
                 }
-                WalkEvent::PopClass => {
-                    self.class_stack.pop();
+                "namespace_definition" => frame = self.enter_namespace(node),
+                "class_specifier" | "struct_specifier" | "union_specifier" => {
+                    frame = self.enter_class(node);
                 }
-                WalkEvent::PopFnRange => {
-                    self.fn_ranges.pop();
+                "function_definition" => frame = self.enter_function(node).unwrap_or_default(),
+                "lambda_expression" => {
+                    self.fn_ranges.push((node.start_byte(), node.end_byte()));
+                    frame.fn_ranges = 1;
                 }
-                WalkEvent::Enter(node) => self.handle_node(node, &mut stack),
+                "call_expression" => self.record_call_expression(node),
+                "new_expression" => self.record_new_expression(node),
+                _ => {}
             }
-        }
-    }
-
-    fn push_children(&self, node: Node<'a>, stack: &mut Vec<WalkEvent<'a>>) {
-        let mut cursor = node.walk();
-        let children: Vec<Node<'a>> = node.children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
-            stack.push(WalkEvent::Enter(child));
-        }
-    }
-
-    fn handle_node(&mut self, node: Node<'a>, stack: &mut Vec<WalkEvent<'a>>) {
-        match node.kind() {
-            "preproc_include" => {
-                self.record_include(node);
+            if frame != Frame::default() {
+                stack.push(WalkEvent::Exit(frame));
             }
-            "using_declaration" => {
-                self.record_using_declaration(node);
-            }
-            "namespace_definition" => {
-                self.handle_namespace(node, stack);
-            }
-            "class_specifier" | "struct_specifier" | "union_specifier" => {
-                self.handle_class_or_struct(node, stack);
-            }
-            "function_definition" => {
-                self.handle_function_def(node, stack);
-            }
-            "lambda_expression" => {
-                self.fn_ranges.push((node.start_byte(), node.end_byte()));
-                stack.push(WalkEvent::PopFnRange);
-                self.push_children(node, stack);
-            }
-            "call_expression" => {
-                self.record_call_expression(node);
-                self.push_children(node, stack);
-            }
-            "new_expression" => {
-                self.record_new_expression(node);
-                self.push_children(node, stack);
-            }
-            _ => self.push_children(node, stack),
+            // Anonymous tokens never match a kind above and have no children.
+            let first_child = stack.len();
+            stack.extend(node.named_children(&mut cursor).map(WalkEvent::Enter));
+            stack[first_child..].reverse();
         }
     }
 
@@ -228,186 +213,194 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
-    fn handle_namespace(&mut self, node: Node<'a>, stack: &mut Vec<WalkEvent<'a>>) {
-        let mut pushed = 0usize;
-        if let Some(name_node) = node.child_by_field_name("name") {
-            let text = extract_ccpp_qualified_text(name_node, self.source);
-            for seg in text.split("::").filter(|s| !s.is_empty()) {
-                self.ns_scopes.push(seg.to_string());
-                self.scopes.push(seg.to_string());
-                self.defined_types
-                    .entry("__ns__".to_string())
-                    .or_default()
-                    .insert(self.ns_scopes.join("::"));
-                pushed += 1;
-            }
-        }
-        if pushed > 0 {
-            stack.push(WalkEvent::PopScope(pushed));
-            stack.push(WalkEvent::PopNs(pushed));
-        } else {
-            // Anonymous namespace `namespace { ... }` gives internal linkage (translation-unit private).
-            self.anon_ns_depth += 1;
-            stack.push(WalkEvent::PopAnonNs);
-        }
-        self.push_children(node, stack);
-    }
-
-    fn handle_class_or_struct(&mut self, node: Node<'a>, stack: &mut Vec<WalkEvent<'a>>) {
-        // Ignore forward declarations (`class Foo;`) that have no `body`.
-        if node.child_by_field_name("body").is_none() {
-            self.push_children(node, stack);
-            return;
-        }
-        let cls_name = node
+    fn enter_namespace(&mut self, node: Node<'a>) -> Frame {
+        let name = node
             .child_by_field_name("name")
             .map(|n| extract_ccpp_qualified_text(n, self.source))
-            .map(|s| s.rsplit("::").next().unwrap_or(&s).to_string())
-            .filter(|s| !s.is_empty());
-
-        if let Some(cls_name) = cls_name {
-            let scope = self.ns_scopes.join("::");
+            .unwrap_or_default();
+        let before = self.ns_scopes.len();
+        for seg in name.split("::").filter(|s| !s.is_empty()) {
+            self.ns_scopes.push(seg.to_string());
+            self.scopes.push(seg.to_string());
             self.defined_types
-                .entry(scope)
+                .entry("__ns__".to_string())
                 .or_default()
-                .insert(cls_name.clone());
-
-            // Extract C++ base classes (`class Child : public Base, private Mixin { ... }`).
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "base_class_clause" {
-                    extract_cpp_bases(child, self.source, &cls_name, &mut self.class_bases);
-                }
-            }
-
-            self.scopes.push(cls_name.clone());
-            self.class_stack.push(Some(cls_name));
-            stack.push(WalkEvent::PopClass);
-            stack.push(WalkEvent::PopScope(1));
-        } else {
-            self.class_stack.push(None);
-            stack.push(WalkEvent::PopClass);
+                .insert(self.ns_scopes.join("::"));
         }
-        self.push_children(node, stack);
+        let pushed = self.ns_scopes.len() - before;
+        // Anonymous namespace `namespace { ... }` gives internal linkage (translation-unit private).
+        let anon_ns = usize::from(pushed == 0);
+        self.anon_ns_depth += anon_ns;
+        Frame {
+            ns_scopes: pushed,
+            scopes: pushed,
+            anon_ns,
+            ..Frame::default()
+        }
     }
 
-    fn handle_function_def(&mut self, node: Node<'a>, stack: &mut Vec<WalkEvent<'a>>) {
-        let Some(decl) = node.child_by_field_name("declarator") else {
-            self.push_children(node, stack);
-            return;
+    fn enter_class(&mut self, node: Node<'a>) -> Frame {
+        // Ignore forward declarations (`class Foo;`) that have no `body`.
+        if node.child_by_field_name("body").is_none() {
+            return Frame::default();
+        }
+        let name = node
+            .child_by_field_name("name")
+            .map(|n| extract_ccpp_qualified_text(n, self.source))
+            .map(|s| s.rsplit("::").next().unwrap_or_default().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(name) = name else {
+            self.class_stack.push(None);
+            return Frame {
+                classes: 1,
+                ..Frame::default()
+            };
         };
+
+        self.defined_types
+            .entry(self.ns_scopes.join("::"))
+            .or_default()
+            .insert(name.clone());
+
+        // C++ base classes (`class Child : public Base, private Mixin { ... }`).
+        let mut cursor = node.walk();
+        for clause in node
+            .named_children(&mut cursor)
+            .filter(|c| c.kind() == "base_class_clause")
+        {
+            let mut inner = clause.walk();
+            for base in clause.named_children(&mut inner).filter(|c| {
+                matches!(
+                    c.kind(),
+                    "type_identifier" | "qualified_identifier" | "template_type"
+                )
+            }) {
+                let full = extract_ccpp_qualified_text(base, self.source);
+                let base = full.rsplit("::").next().unwrap_or_default().trim();
+                if !base.is_empty() && base != name {
+                    self.class_bases
+                        .entry(name.clone())
+                        .or_default()
+                        .push(base.to_string());
+                }
+            }
+        }
+
+        self.scopes.push(name.clone());
+        self.class_stack.push(Some(name));
+        Frame {
+            scopes: 1,
+            classes: 1,
+            ..Frame::default()
+        }
+    }
+
+    /// Records a function definition and returns the scopes its body runs in, or `None`
+    /// when the node is not a real function definition.
+    fn enter_function(&mut self, node: Node<'a>) -> Option<Frame> {
+        let decl = node.child_by_field_name("declarator")?;
         // A valid C/C++ function definition always has a `function_declarator` (`name(...)`);
         // error-recovered `class MY_API Widget : public Base { ... }` or `namespace foo { ... }`
         // nodes lack one and must not become phantom functions.
-        let Some(name_node) = unwrap_c_declarator_name(decl) else {
-            self.push_children(node, stack);
-            return;
+        let name_node = unwrap_c_declarator_name(decl)?;
+        let (name, prefix_segs) = match name_node.kind() {
+            "qualified_identifier" => {
+                let full = extract_ccpp_qualified_text(name_node, self.source);
+                let mut segs: Vec<String> = full
+                    .trim_start_matches("::")
+                    .split("::")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                (segs.pop()?, segs)
+            }
+            "field_identifier" | "destructor_name" | "operator_name" | "identifier" => (
+                node_text(name_node, self.source).trim().to_string(),
+                Vec::new(),
+            ),
+            _ => return None,
         };
+        if name.is_empty() {
+            return None;
+        }
+        let enclosing_class = self.class_stack.last().cloned().flatten();
+        let container = prefix_segs.last().cloned().or(enclosing_class);
+        let kind = if container.is_some() {
+            SymbolKind::Method
+        } else {
+            SymbolKind::Function
+        };
+
         // If tree-sitter error-recovery merged a preceding `class`/`namespace` block (e.g. Qt
         // `Q_OBJECT`) into this `function_definition` via a direct `ERROR` child before `declarator`,
         // anchor the definition's span and signature at `decl` instead of `class View`.
-        let has_error_before_decl = {
-            let mut c = node.walk();
-            let found = node
-                .children(&mut c)
-                .any(|ch| ch.is_error() && ch.end_byte() <= decl.start_byte());
-            found
-        };
+        let mut cursor = node.walk();
+        let has_error_before_decl = node
+            .children(&mut cursor)
+            .any(|ch| ch.is_error() && ch.end_byte() <= decl.start_byte());
         let span_node = if has_error_before_decl { decl } else { node };
-
         let is_static = has_c_static_storage(node, self.source);
-        let enclosing_class = self.current_class();
-
-        let (name, container, kind, extra_scopes) = match name_node.kind() {
-            "qualified_identifier" => {
-                let full = extract_ccpp_qualified_text(name_node, self.source);
-                let clean = full.trim_start_matches("::");
-                let segs: Vec<&str> = clean.split("::").filter(|s| !s.is_empty()).collect();
-                if segs.is_empty() {
-                    self.push_children(node, stack);
-                    return;
-                }
-                let leaf = segs.last().unwrap().to_string();
-                let prefix_segs: Vec<String> = segs[..segs.len() - 1]
-                    .iter()
-                    .map(|s| (*s).to_string())
-                    .collect();
-                let cont = prefix_segs
-                    .last()
-                    .cloned()
-                    .or_else(|| enclosing_class.clone());
-                let kind = if cont.is_some() {
-                    SymbolKind::Method
-                } else {
-                    SymbolKind::Function
-                };
-                (leaf, cont, kind, prefix_segs)
-            }
-            "field_identifier" | "destructor_name" | "operator_name" => {
-                let leaf = node_text(name_node, self.source).trim().to_string();
-                let kind = if enclosing_class.is_some() {
-                    SymbolKind::Method
-                } else {
-                    SymbolKind::Function
-                };
-                (leaf, enclosing_class.clone(), kind, Vec::new())
-            }
-            "identifier" => {
-                let leaf = node_text(name_node, self.source).trim().to_string();
-                let kind = if enclosing_class.is_some() {
-                    SymbolKind::Method
-                } else {
-                    SymbolKind::Function
-                };
-                (leaf, enclosing_class.clone(), kind, Vec::new())
-            }
-            _ => {
-                self.push_children(node, stack);
-                return;
-            }
-        };
-
-        if name.is_empty() {
-            self.push_children(node, stack);
-            return;
-        }
 
         // In C/C++, `static` free functions and definitions inside anonymous namespaces in `.c`/`.cpp`
         // files have internal linkage (private to that translation unit), whereas `static inline`
         // functions in headers are visible to includers.
-        let is_exported = if self.anon_ns_depth > 0 && !self.is_header {
-            false
-        } else {
-            container.is_some() || !is_static || self.is_header
-        };
-        let is_main = name == "main"
-            && self.ns_scopes.is_empty()
-            && container.is_none()
-            && extra_scopes.is_empty();
+        let is_exported =
+            self.is_header || (self.anon_ns_depth == 0 && (container.is_some() || !is_static));
+        let is_main = name == "main" && self.ns_scopes.is_empty() && container.is_none();
 
-        let pushed_extra = extra_scopes.len();
-        for seg in &extra_scopes {
-            self.scopes.push(seg.clone());
-        }
-        self.push_def(
-            span_node,
-            node,
-            &name,
+        let extra_scopes = prefix_segs.len();
+        self.scopes.extend(prefix_segs);
+        let scope_start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
+        let qualified_name = self.scopes[scope_start..]
+            .iter()
+            .map(String::as_str)
+            .chain([name.as_str()])
+            .collect::<Vec<_>>()
+            .join("::");
+
+        let sig_source = match node.child_by_field_name("body") {
+            Some(body) if body.start_byte() >= span_node.start_byte() => self
+                .source
+                .get(span_node.start_byte()..body.start_byte())
+                .unwrap_or(""),
+            _ => node_text(span_node, self.source),
+        };
+
+        let start = span_node.start_position();
+        let end = node.end_position();
+        self.defs.push(RawDef {
+            name: name.clone(),
+            qualified_name,
+            container: container.clone(),
+            module_scope: self.ns_scopes.join("::"),
+            lexical_parent_range: self.fn_ranges.last().copied(),
             kind,
-            container.clone(),
+            line: start.row + 1,
+            end_line: end.row + 1,
+            col: start.column + 1,
+            signature: format_signature(sig_source, true),
             is_exported,
+            is_export_only: false,
+            inner_self_name: None,
+            in_anon_wrapper: false,
             is_main,
-        );
+            start_byte: span_node.start_byte(),
+            end_byte: node.end_byte(),
+        });
 
         self.scopes.push(name);
         self.fn_ranges.push((node.start_byte(), node.end_byte()));
-        stack.push(WalkEvent::PopFnRange);
-        if container.is_some() && pushed_extra > 0 {
+        // Out-of-line `void Foo::bar() { ... }` bodies run inside `Foo`.
+        let in_class = container.is_some() && extra_scopes > 0;
+        if in_class {
             self.class_stack.push(container);
-            stack.push(WalkEvent::PopClass);
         }
-        stack.push(WalkEvent::PopScope(pushed_extra + 1));
-        self.push_children(node, stack);
+        Some(Frame {
+            scopes: extra_scopes + 1,
+            classes: usize::from(in_class),
+            fn_ranges: 1,
+            ..Frame::default()
+        })
     }
 
     fn record_call_expression(&mut self, node: Node<'a>) {
@@ -460,55 +453,6 @@ impl<'a> ExtractCtx<'a> {
         self.calls.push(RawCall {
             is_constructor_call: true,
             ..new_call(node, ty_node, name, qualifier, raw_target)
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn push_def(
-        &mut self,
-        span_node: Node<'a>,
-        body_node: Node<'a>,
-        name: &str,
-        kind: SymbolKind,
-        container: Option<String>,
-        is_exported: bool,
-        is_main: bool,
-    ) {
-        let qualified_name = if self.scopes.is_empty() {
-            name.to_string()
-        } else {
-            let start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
-            format!("{}::{}", self.scopes[start..].join("::"), name)
-        };
-
-        let sig_source = match body_node.child_by_field_name("body") {
-            Some(body) if body.start_byte() >= span_node.start_byte() => self
-                .source
-                .get(span_node.start_byte()..body.start_byte())
-                .unwrap_or(""),
-            _ => node_text(span_node, self.source),
-        };
-
-        let start = span_node.start_position();
-        let end = body_node.end_position();
-        self.defs.push(RawDef {
-            name: name.to_string(),
-            qualified_name,
-            container,
-            module_scope: self.ns_scopes.join("::"),
-            lexical_parent_range: self.fn_ranges.last().copied(),
-            kind,
-            line: start.row + 1,
-            end_line: end.row + 1,
-            col: start.column + 1,
-            signature: format_signature(sig_source, true),
-            is_exported,
-            is_export_only: false,
-            inner_self_name: None,
-            in_anon_wrapper: false,
-            is_main,
-            start_byte: span_node.start_byte(),
-            end_byte: body_node.end_byte(),
         });
     }
 }
@@ -669,30 +613,6 @@ fn extract_ccpp_leaf_text(node: Node<'_>, source: &str) -> String {
             .map(|n| node_text(n, source).trim().to_string())
             .unwrap_or_default(),
         _ => node_text(node, source).trim().to_string(),
-    }
-}
-
-fn extract_cpp_bases(
-    clause: Node<'_>,
-    source: &str,
-    cls_name: &str,
-    class_bases: &mut HashMap<String, Vec<String>>,
-) {
-    let mut cursor = clause.walk();
-    for child in clause.named_children(&mut cursor) {
-        if matches!(
-            child.kind(),
-            "type_identifier" | "qualified_identifier" | "template_type"
-        ) {
-            let full = extract_ccpp_qualified_text(child, source);
-            let base = full.rsplit("::").next().unwrap_or(&full).trim().to_string();
-            if !base.is_empty() && base != cls_name {
-                class_bases
-                    .entry(cls_name.to_string())
-                    .or_default()
-                    .push(base);
-            }
-        }
     }
 }
 
