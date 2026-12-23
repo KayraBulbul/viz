@@ -155,7 +155,7 @@ impl<'a> ResolverCtx<'a> {
     }
 
     /// Non-method, non-nested functions called `name` in namespaces accepted by `in_namespace`,
-    /// among the definitions of `files` that `file_idx` can see.
+    /// among the definitions `file_idx` can see (see `ccpp_visible`).
     fn ccpp_free_fns(
         &self,
         file_idx: usize,
@@ -314,6 +314,7 @@ fn ccpp_scope_chain(scope: &str) -> impl Iterator<Item = &str> {
     .chain(once(""))
 }
 
+/// Owned form of `ccpp_scope_chain`.
 pub(super) fn ccpp_enclosing_scopes(scope: &str) -> Vec<String> {
     ccpp_scope_chain(scope).map(str::to_string).collect()
 }
