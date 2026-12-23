@@ -144,93 +144,55 @@ pub fn analyze_files(
 /// Discovers Cargo package/`[lib]` names, manifest directories, and a deterministic cache fingerprint.
 pub fn discover_rust_crates(root: &Path, files: &[FileInfo]) -> (RustWorkspaceInfo, String) {
     let mut info = RustWorkspaceInfo::default();
-    let mut checked_manifests: HashSet<String> = HashSet::new();
-    let mut checked_go_mods: HashSet<String> = HashSet::new();
-    let mut fingerprint_entries: BTreeMap<String, String> = BTreeMap::new();
+    let mut fingerprint: BTreeMap<String, String> = BTreeMap::new();
+    // Files in one directory share the same nearest manifest, so walk each directory once.
+    let mut walked: HashSet<(&str, &Path)> = HashSet::new();
+    let mut read: HashSet<(&str, String)> = HashSet::new();
 
     for file in files {
-        if file.language == Language::Go {
-            let mut candidate_dirs: Vec<String> = Vec::new();
-            let mut curr = Path::new(&file.path).parent();
-            while let Some(p) = curr {
-                candidate_dirs.push(p.to_string_lossy().into_owned());
-                curr = p.parent();
-            }
-            if candidate_dirs.is_empty() {
-                candidate_dirs.push(String::new());
-            }
-            for dir in candidate_dirs {
-                let go_mod = if dir.is_empty() {
-                    root.join("go.mod")
-                } else {
-                    root.join(&dir).join("go.mod")
-                };
-                if !go_mod.is_file() {
-                    continue;
-                }
-                if checked_go_mods.insert(dir.clone()) {
-                    if let Ok(content) = fs::read_to_string(&go_mod) {
-                        if let Some(mod_path) = parse_go_module_path(&content) {
-                            fingerprint_entries.insert(format!("go.mod:{dir}"), mod_path.clone());
-                            info.go_modules.push((mod_path, dir.clone()));
-                        }
-                    }
-                }
-                break;
-            }
+        let manifest = match file.language {
+            Language::Go => "go.mod",
+            Language::Rust => "Cargo.toml",
+            _ => continue,
+        };
+        let parent = Path::new(&file.path).parent().unwrap_or(Path::new(""));
+        if !walked.insert((manifest, parent)) {
             continue;
         }
-        if file.language != Language::Rust {
+        let Some(dir) = parent
+            .ancestors()
+            .find(|dir| root.join(dir).join(manifest).is_file())
+        else {
+            continue;
+        };
+        let dir = dir.to_string_lossy().into_owned();
+        if !read.insert((manifest, dir.clone())) {
             continue;
         }
-        let mut candidate_dirs: Vec<String> = Vec::new();
-        let mut curr = Path::new(&file.path).parent();
-        while let Some(p) = curr {
-            candidate_dirs.push(p.to_string_lossy().into_owned());
-            curr = p.parent();
-        }
-        if candidate_dirs.is_empty() {
-            candidate_dirs.push(String::new());
-        }
+        let content = fs::read_to_string(root.join(&dir).join(manifest));
 
-        for dir in candidate_dirs {
-            let cargo_toml = if dir.is_empty() {
-                root.join("Cargo.toml")
-            } else {
-                root.join(&dir).join("Cargo.toml")
-            };
-            if !cargo_toml.is_file() {
-                continue;
+        if file.language == Language::Go {
+            if let Some(module) = content.ok().as_deref().and_then(parse_go_module_path) {
+                fingerprint.insert(format!("go.mod:{dir}"), module.clone());
+                info.go_modules.push((module, dir));
             }
-            if checked_manifests.insert(dir.clone()) {
-                info.manifest_dirs.insert(dir.clone());
-                if let Ok(content) = fs::read_to_string(&cargo_toml) {
-                    let names = parse_cargo_crate_names(&content);
-                    if !names.is_empty() {
-                        let src_dir = if dir.is_empty() {
-                            if root.join("src").is_dir() {
-                                "src".to_string()
-                            } else {
-                                String::new()
-                            }
-                        } else if root.join(&dir).join("src").is_dir() {
-                            format!("{dir}/src")
-                        } else {
-                            dir.clone()
-                        };
-                        let mut norm_names: Vec<String> =
-                            names.into_iter().map(|n| n.replace('-', "_")).collect();
-                        norm_names.sort();
-                        norm_names.dedup();
-                        fingerprint_entries
-                            .insert(dir.clone(), format!("{}={src_dir}", norm_names.join(",")));
-                        for name in norm_names {
-                            info.crate_srcs.insert(name, src_dir.clone());
-                        }
-                    }
-                }
-            }
-            break;
+            continue;
+        }
+        info.manifest_dirs.insert(dir.clone());
+        let names = content
+            .map(|c| parse_cargo_crate_names(&c))
+            .unwrap_or_default();
+        if names.is_empty() {
+            continue;
+        }
+        let src_dir = if root.join(&dir).join("src").is_dir() {
+            join_prefix(&dir, "src")
+        } else {
+            dir.clone()
+        };
+        fingerprint.insert(dir, format!("{}={src_dir}", names.join(",")));
+        for name in names {
+            info.crate_srcs.insert(name, src_dir.clone());
         }
     }
 
@@ -238,15 +200,10 @@ pub fn discover_rust_crates(root: &Path, files: &[FileInfo]) -> (RustWorkspaceIn
         .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
 
     let mut hasher = Sha256::new();
-    for (dir, val) in &fingerprint_entries {
-        hasher.update(dir.as_bytes());
-        hasher.update(b":");
-        hasher.update(val.as_bytes());
-        hasher.update(b"\n");
+    for (dir, val) in &fingerprint {
+        hasher.update(format!("{dir}:{val}\n"));
     }
-    let digest = hasher.finalize();
-    let fp: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    (info, fp)
+    (info, format!("{:x}", hasher.finalize()))
 }
 
 #[derive(Debug, Clone)]
@@ -430,30 +387,25 @@ fn rust_non_root_child_dir(file_path: &str) -> String {
     }
 }
 
+/// Returns the sorted, deduplicated `[package]`/`[lib]` names with `-` normalized to `_`.
 fn parse_cargo_crate_names(content: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut section = "";
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
+    for line in content.lines().map(str::trim) {
         if line.starts_with('[') {
             section = line;
-            continue;
-        }
-        if section != "[package]" && section != "[lib]" {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("name") {
-            let rest = rest.trim();
-            if let Some(val) = rest.strip_prefix('=') {
-                let val = val.trim();
-                if let Some(stripped) = val.strip_prefix('"').and_then(|s| s.split('"').next()) {
-                    if !stripped.is_empty() {
-                        names.push(stripped.to_string());
-                    }
-                }
-            }
+        } else if matches!(section, "[package]" | "[lib]") {
+            let name = line
+                .strip_prefix("name")
+                .and_then(|rest| rest.trim().strip_prefix('='))
+                .and_then(|val| val.trim().strip_prefix('"'))
+                .and_then(|val| val.split('"').next())
+                .filter(|name| !name.is_empty());
+            names.extend(name.map(|name| name.replace('-', "_")));
         }
     }
+    names.sort();
+    names.dedup();
     names
 }
 
@@ -883,18 +835,15 @@ fn count_tree_errors(root: tree_sitter::Node<'_>) -> usize {
 }
 
 fn parse_go_module_path(content: &str) -> Option<String> {
-    for raw_line in content.lines() {
-        let line = raw_line.split("//").next().unwrap_or("").trim();
-        if let Some(rest) = line.strip_prefix("module") {
-            if rest.starts_with(char::is_whitespace) {
-                let mod_path = rest.trim().trim_matches('"').trim_matches('`').trim();
-                if !mod_path.is_empty() {
-                    return Some(mod_path.to_string());
-                }
-            }
+    content.lines().find_map(|line| {
+        let line = line.split("//").next().unwrap_or_default().trim();
+        let rest = line.strip_prefix("module")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
         }
-    }
-    None
+        let path = rest.trim().trim_matches('"').trim_matches('`').trim();
+        (!path.is_empty()).then(|| path.to_string())
+    })
 }
 
 pub(crate) fn node_text<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> &'a str {
