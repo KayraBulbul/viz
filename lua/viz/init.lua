@@ -27,8 +27,11 @@ function M.setup(opts)
   return config.setup(opts)
 end
 
+--- The index currently shown in the modal (an in-place refresh replaces it), else the last scanned.
 function M.get_last_index()
-  return state.last_index
+  local ui = package.loaded["viz.ui"]
+  local session = ui and ui.is_open() and ui.get_session()
+  return session and session.tree.index or state.last_index
 end
 
 function M.cancel_pending()

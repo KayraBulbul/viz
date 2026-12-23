@@ -294,6 +294,22 @@ run_test("init commands :Viz, :VizCursor, :VizRefresh, get_last_index, and cance
   cleanup_dir(tmp)
 end)
 
+run_test("get_last_index follows the modal's index after an in-place refresh", function()
+  local tmp = make_temp_dir("last_index")
+  vim.fn.mkdir(tmp .. "/.git", "p")
+  vim.fn.writefile({ "def a(): pass" }, tmp .. "/a.py")
+  viz.setup({ lsp = false })
+  viz.open({ root = tmp })
+  assert(vim.wait(5000, function() return ui.is_open() end, 15), "modal did not open")
+  local before = viz.get_last_index()
+  ui.refresh()
+  assert(vim.wait(5000, function() return ui.get_session().tree.index ~= before end, 15), "refresh did not replace the index")
+  assert(viz.get_last_index() == ui.get_session().tree.index, "get_last_index returns the refreshed index")
+  ui.close()
+  viz.setup({})
+  cleanup_dir(tmp)
+end)
+
 run_test("cli index_graph sorts per-file nodes eagerly and edge lists lazily on first read", function()
   local function node(file, name, line, col)
     return { id = file .. "::" .. name, name = name, file = file, line = line, col = col }
