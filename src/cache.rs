@@ -8,15 +8,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Hex digest of everything a cached graph depends on.
+/// Length of the hex SHA-256 key that ends every cache file.
+const KEY_LEN: usize = 64;
+
+/// Hex digest of everything a cached graph depends on, including the stored JSON itself.
 ///
 /// A cache file is the compact graph JSON, a newline, then this key. Checking
-/// freshness is therefore one hash plus a string compare, and a hit can be
-/// printed as stored without parsing it.
-fn freshness_key(version: u32, root: &str, files: &[FileInfo], fingerprint: &str) -> String {
+/// freshness is therefore one hash plus a compare, and a hit can be printed as
+/// stored without parsing it; a damaged body no longer matches its key.
+fn freshness_key(
+    version: u32,
+    root: &str,
+    files: &[FileInfo],
+    fingerprint: &str,
+    stored_json: &[u8],
+) -> String {
     let inputs = serde_json::to_vec(&(ANALYZER_VERSION, version, root, fingerprint, files))
         .expect("plain data always serializes");
-    format!("{:x}", Sha256::digest(inputs))
+    let mut hasher = Sha256::new();
+    hasher.update(inputs);
+    hasher.update(stored_json);
+    format!("{:x}", hasher.finalize())
 }
 
 pub fn default_cache_dir() -> Option<PathBuf> {
@@ -49,14 +61,15 @@ pub fn load_json_if_fresh(
         return None;
     }
     let mut raw = fs::read_to_string(cache_path).ok()?;
+    let key_start = raw.len().checked_sub(KEY_LEN)?;
     let key = freshness_key(
         SCHEMA_VERSION,
         expected_root,
         current_files,
         manifest_fingerprint,
+        &raw.as_bytes()[..key_start],
     );
-    let key_start = raw.len().checked_sub(key.len())?;
-    if raw.get(key_start..)? != key {
+    if raw.as_bytes()[key_start..] != *key.as_bytes() {
         return None;
     }
     raw.truncate(key_start);
@@ -91,6 +104,7 @@ pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io:
         &graph.root,
         &graph.files,
         manifest_fingerprint,
+        &contents,
     );
     contents.extend_from_slice(key.as_bytes());
 
@@ -220,6 +234,23 @@ mod tests {
 
         fs::write(&path, "{\"analyzer_version\":").expect("write corrupt");
         assert_eq!(load_if_fresh(&path, "/tmp/project-b", &files, "fp1"), None);
+    }
+
+    #[test]
+    fn damaged_cache_body_is_a_miss() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = cache_path_for(Path::new("/tmp/project-c"), dir.path());
+        let files = sample_files();
+        save(&path, &sample_graph("/tmp/project-c", files.clone()), "fp1").expect("save cache");
+        assert!(load_json_if_fresh(&path, "/tmp/project-c", &files, "fp1").is_some());
+
+        let mut raw = fs::read(&path).expect("read cache");
+        raw[10] ^= 1;
+        fs::write(&path, raw).expect("damage cache");
+        assert_eq!(
+            load_json_if_fresh(&path, "/tmp/project-c", &files, "fp1"),
+            None
+        );
     }
 
     #[cfg(unix)]
