@@ -772,6 +772,38 @@ struct ResolverCtx<'a> {
 }
 
 impl<'a> ResolverCtx<'a> {
+    /// Project-wide definitions called `name`.
+    fn named(&self, family: LanguageFamily, name: &str) -> &'a [usize] {
+        let found = self.by_name.get(&(family, name.to_string()));
+        found.map_or(&[], Vec::as_slice)
+    }
+
+    /// Project-wide top-level definitions with this exact qualified name.
+    fn qualified(&self, family: LanguageFamily, qualified_name: &str) -> &'a [usize] {
+        let found = self.by_qualified.get(&(family, qualified_name.to_string()));
+        found.map_or(&[], Vec::as_slice)
+    }
+
+    /// Project-wide methods called `name` on the type or class `container`.
+    fn methods_named(&self, family: LanguageFamily, container: &str, name: &str) -> &'a [usize] {
+        let key = (family, container.to_string(), name.to_string());
+        self.by_container_and_name
+            .get(&key)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Files whose normalized module path is `module_path`.
+    fn module_files(&self, family: LanguageFamily, module_path: &str) -> &'a [usize] {
+        let found = self.by_module_path.get(&(family, module_path.to_string()));
+        found.map_or(&[], Vec::as_slice)
+    }
+
+    /// Files that declare a class or type called `class_name`.
+    fn class_files(&self, family: LanguageFamily, class_name: &str) -> &'a [usize] {
+        let found = self.by_class_name.get(&(family, class_name.to_string()));
+        found.map_or(&[], Vec::as_slice)
+    }
+
     /// Definitions called `name` in file `fidx`, in source order.
     fn named_in(&self, fidx: usize, name: &str) -> &'a [usize] {
         self.file_names[fidx].get(name).map_or(&[], Vec::as_slice)
@@ -1121,17 +1153,9 @@ impl<'a> ResolverCtx<'a> {
             if !qual.contains("::") && !qual.contains('.') {
                 for sep in ["::", "."] {
                     let key = format!("{qual}{sep}{}", call.callee_name);
-                    if let Some(list) = self.by_qualified.get(&(family, key)) {
-                        qual_matches.extend(list.iter().copied());
-                    }
+                    qual_matches.extend(self.qualified(family, &key));
                 }
-                if let Some(list) = self.by_container_and_name.get(&(
-                    family,
-                    qual.to_string(),
-                    call.callee_name.clone(),
-                )) {
-                    qual_matches.extend(list.iter().copied());
-                }
+                qual_matches.extend(self.methods_named(family, qual, &call.callee_name));
             }
 
             if !call.is_method_call && family != LanguageFamily::Rust {
@@ -1230,20 +1254,19 @@ impl<'a> ResolverCtx<'a> {
         family: LanguageFamily,
         callee_name: &str,
     ) -> Vec<(usize, Confidence)> {
-        if let Some(candidates) = self.by_name.get(&(family, callee_name.to_string())) {
-            let methods: Vec<usize> = candidates
-                .iter()
-                .copied()
-                .filter(|&i| self.indexed[i].kind == SymbolKind::Method)
-                .collect();
-            if !methods.is_empty() && methods.len() <= MAX_HEURISTIC_TARGETS {
-                return methods
-                    .into_iter()
-                    .map(|i| (i, Confidence::Heuristic))
-                    .collect();
-            }
+        let is_method = |&&i: &&usize| self.indexed[i].kind == SymbolKind::Method;
+        let methods: Vec<&usize> = self
+            .named(family, callee_name)
+            .iter()
+            .filter(is_method)
+            .collect();
+        if methods.len() > MAX_HEURISTIC_TARGETS {
+            return Vec::new();
         }
-        Vec::new()
+        methods
+            .into_iter()
+            .map(|&i| (i, Confidence::Heuristic))
+            .collect()
     }
 
     fn resolve_self_call(
@@ -1640,11 +1663,9 @@ impl<'a> ResolverCtx<'a> {
                             }
                         }
                         if !found_import {
-                            if let Some(fidxs) = self.by_class_name.get(&(family, expr.clone())) {
-                                for &fidx in fidxs {
-                                    if !(fidx == src_fidx && expr == class_name) {
-                                        queue.push((fidx, expr.clone()));
-                                    }
+                            for &fidx in self.class_files(family, expr) {
+                                if !(fidx == src_fidx && expr == class_name) {
+                                    queue.push((fidx, expr.clone()));
                                 }
                             }
                         }
@@ -1699,11 +1720,9 @@ impl<'a> ResolverCtx<'a> {
                     }
                     if !found_import {
                         // O(1) lookup via `by_class_name`: avoids scanning all files for `Exception`, `ABC`, etc.
-                        if let Some(fidxs) = self.by_class_name.get(&(family, expr.clone())) {
-                            for &fidx in fidxs {
-                                if !(fidx == src_fidx && expr == class_name) {
-                                    queue.push((fidx, expr.clone()));
-                                }
+                        for &fidx in self.class_files(family, expr) {
+                            if !(fidx == src_fidx && expr == class_name) {
+                                queue.push((fidx, expr.clone()));
                             }
                         }
                     }

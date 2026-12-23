@@ -836,10 +836,9 @@ impl<'a> ResolverCtx<'a> {
             return vec![importing_fidx];
         }
         for candidate in resolve_jsts_specifier(&file.path, &imp.source_hint) {
-            if let Some(files) = self.by_module_path.get(&(LanguageFamily::JsTs, candidate)) {
-                if !files.is_empty() {
-                    return files.clone();
-                }
+            let files = self.module_files(LanguageFamily::JsTs, &candidate);
+            if !files.is_empty() {
+                return files.to_vec();
             }
         }
         Vec::new()
