@@ -104,7 +104,8 @@ local function plugin_root()
   return vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(uv.fs_realpath(src) or vim.fs.normalize(src))))
 end
 
-local function expand_leading_tilde(path)
+--- Expand a leading `~` / `~/` only (no `$VAR`, `~user` or wildcard expansion).
+function M.expand_leading_tilde(path)
   local home = uv.os_homedir()
   if home and home ~= "" and (path == "~" or path:sub(1, 2) == "~/") then
     return home .. path:sub(2)
@@ -118,7 +119,7 @@ function M.resolve_bin(cfg)
     if type(cfg.bin) ~= "string" then
       return nil, "configured viz binary must be a string"
     end
-    local expanded = expand_leading_tilde(cfg.bin)
+    local expanded = M.expand_leading_tilde(cfg.bin)
     local exe = vim.fn.exepath(expanded)
     if exe ~= "" then
       return exe

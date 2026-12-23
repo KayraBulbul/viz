@@ -8,8 +8,10 @@ function M.realpath_or_norm(path)
   if type(path) ~= "string" or path == "" then
     return nil
   end
-  local abs = vim.fs.normalize(vim.fn.fnamemodify(path, ":p"), { expand_env = false })
-  return uv.fs_realpath(abs) or abs
+  local opts = { expand_env = false }
+  -- Expand `~` ourselves: fnamemodify would also expand `$VAR` and `~` after the first character.
+  local abs = vim.fs.normalize(vim.fn.fnamemodify(config.expand_leading_tilde(path), ":p"), opts)
+  return vim.fs.normalize(uv.fs_realpath(abs) or abs, opts)
 end
 
 local function is_dir(path)
