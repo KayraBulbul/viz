@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Mutex;
 
 mod ccpp;
 mod go;
@@ -697,7 +698,7 @@ pub fn resolve_graph(
         .collect();
     let module_ids = defs.add_module_nodes(files, &enclosing);
 
-    // Each worker thread gets its own context so the memo caches need no locking.
+    // One context per pool thread, so each thread's memo caches live across all its files.
     let make_ctx = || ResolverCtx {
         files,
         indexed: &defs.indexed,
@@ -726,11 +727,17 @@ pub fn resolve_graph(
         external_import_cache: RefCell::new(HashMap::new()),
         ccpp_includes_cache: RefCell::new(HashMap::new()),
     };
+    let workers: Vec<Mutex<ResolverCtx>> = (0..rayon::current_num_threads().max(1))
+        .map(|_| Mutex::new(make_ctx()))
+        .collect();
     let per_file: Vec<FileResult> = (0..files.len())
         .into_par_iter()
-        .map_init(make_ctx, |ctx, file_idx| {
+        .map(|file_idx| {
+            // A thread only ever locks its own slot, so this never blocks.
+            let slot = rayon::current_thread_index().unwrap_or(0) % workers.len();
+            let ctx = workers[slot].lock().unwrap();
             let module_id = module_ids[file_idx].as_deref();
-            resolve_file_calls(ctx, file_idx, &enclosing[file_idx], module_id)
+            resolve_file_calls(&ctx, file_idx, &enclosing[file_idx], module_id)
         })
         .collect();
 
