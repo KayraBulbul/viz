@@ -218,7 +218,7 @@ fn extend_unique(out: &mut Vec<SimpleModTarget>, targets: Vec<SimpleModTarget>) 
 }
 
 impl<'a> ResolverCtx<'a> {
-    pub(super) fn is_known_rust_crate_path(&self, qual: &str) -> bool {
+    fn is_known_rust_crate_path(&self, qual: &str) -> bool {
         self.rust_crates.contains_key(crate_name(qual))
     }
 
@@ -348,30 +348,31 @@ impl<'a> ResolverCtx<'a> {
             // Chained `use` in the same scope: `use crate::eng; use eng::Client; Client::new()`.
             if depth < MAX_REEXPORT_DEPTH {
                 let (first_seg, rest_segs) = split_first(clean_qual);
-                for imp in &self.files[file_idx].imports {
-                    if imp.module_scope == caller_mod_scope
+                let chained = self.files[file_idx].imports.iter().filter(|imp| {
+                    imp.module_scope == caller_mod_scope
                         && imp.kind != ImportKind::Glob
                         && imp.local_name == first_seg
                         && !is_rust_stdlib_path(&imp.source_hint)
-                    {
-                        let expanded = if rest_segs.is_empty() {
-                            imp.source_hint.clone()
-                        } else {
-                            format!("{}::{rest_segs}", imp.source_hint)
-                        };
-                        if expanded != clean_qual {
-                            let hits = self.resolve_rust_path(
-                                file_idx,
-                                &expanded,
-                                callee_name,
-                                caller_mod_scope,
-                                depth + 1,
-                                visited,
-                            );
-                            if !hits.0.is_empty() {
-                                return hits;
-                            }
-                        }
+                });
+                for imp in chained {
+                    let expanded = if rest_segs.is_empty() {
+                        imp.source_hint.clone()
+                    } else {
+                        format!("{}::{rest_segs}", imp.source_hint)
+                    };
+                    if expanded == clean_qual {
+                        continue;
+                    }
+                    let hits = self.resolve_rust_path(
+                        file_idx,
+                        &expanded,
+                        callee_name,
+                        caller_mod_scope,
+                        depth + 1,
+                        visited,
+                    );
+                    if !hits.0.is_empty() {
+                        return hits;
                     }
                 }
             }
@@ -446,16 +447,6 @@ impl<'a> ResolverCtx<'a> {
         file_idx: usize,
         path: &str,
         caller_mod_scope: &str,
-    ) -> bool {
-        let mut seen = HashSet::new();
-        self.rust_unprefixed_path_is_local_inner(file_idx, path, caller_mod_scope, &mut seen)
-    }
-
-    fn rust_unprefixed_path_is_local_inner(
-        &self,
-        file_idx: usize,
-        path: &str,
-        caller_mod_scope: &str,
         seen: &mut HashSet<String>,
     ) -> bool {
         let first = split_first(path).0;
@@ -497,7 +488,7 @@ impl<'a> ResolverCtx<'a> {
                 && !is_rust_stdlib_path(&imp.source_hint)
                 && (is_rust_relative_or_crate_path(&imp.source_hint)
                     || self.is_known_rust_crate_path(&imp.source_hint)
-                    || self.rust_unprefixed_path_is_local_inner(
+                    || self.rust_unprefixed_path_is_local(
                         file_idx,
                         &imp.source_hint,
                         caller_mod_scope,
@@ -520,121 +511,105 @@ impl<'a> ResolverCtx<'a> {
         let Some(rctx) = self.rust_contexts[file_idx].as_ref() else {
             return nothing();
         };
+        let explicit_root = rctx.explicit_root_file.as_deref();
 
-        if let Some(rest) = strip_keyword(qual, "self") {
-            let found = self.resolve_in_file_scope(
-                file_idx,
-                caller_mod_scope,
-                rest,
-                callee_name,
-                depth,
-                visited,
-            );
-            if let Some(found) = found {
-                return found;
-            }
-            if rest.is_empty() {
-                return nothing();
-            }
-            return self.resolve_below(
-                &join_path(&rctx.child_mod_dir, caller_mod_scope),
-                rest,
-                callee_name,
-                rctx.explicit_root_file.as_deref(),
-                depth,
-                visited,
-            );
-        }
-
-        let (super_count, rest) = count_leading_supers(qual);
-        if super_count > 0 {
+        // `self::` and `super::` that stay inside this file's modules: look in `scope` first.
+        let (super_count, super_rest) = count_leading_supers(qual);
+        let (scope, rest, is_super) = if let Some(rest) = strip_keyword(qual, "self") {
+            (Cow::Borrowed(caller_mod_scope), rest, false)
+        } else if super_count > 0 {
             let inline_parts: Vec<&str> = caller_mod_scope
                 .split("::")
                 .filter(|s| !s.is_empty())
                 .collect();
-
-            if super_count <= inline_parts.len() {
-                let parent_scope = inline_parts[..inline_parts.len() - super_count].join("::");
-                let found = self.resolve_in_file_scope(
-                    file_idx,
-                    &parent_scope,
-                    rest,
-                    callee_name,
-                    depth,
-                    visited,
-                );
-                if let Some(found) = found {
-                    return found;
-                }
-                if rest.is_empty() && !parent_scope.is_empty() {
-                    return nothing();
-                }
-                let exp_root = if parent_scope.is_empty() {
-                    rctx.explicit_root_file.as_deref()
-                } else {
-                    None
-                };
+            if super_count > inline_parts.len() {
+                let base_dir = module_dir_above(&file.path, super_count - inline_parts.len());
                 return self.resolve_below(
-                    &join_path(&rctx.child_mod_dir, &parent_scope),
-                    rest,
+                    &base_dir,
+                    super_rest,
                     callee_name,
-                    exp_root,
+                    explicit_root,
                     depth,
                     visited,
                 );
             }
-
-            let base_dir = module_dir_above(&file.path, super_count - inline_parts.len());
-            return self.resolve_below(
-                &base_dir,
-                rest,
+            let parent_parts = &inline_parts[..inline_parts.len() - super_count];
+            (Cow::Owned(parent_parts.join("::")), super_rest, true)
+        } else if let Some(after_crate) = strip_keyword(qual, "crate") {
+            return self.resolve_from_crate_root(rctx, after_crate, callee_name, depth, visited);
+        } else {
+            return self.resolve_rust_unprefixed_path(
+                file_idx,
+                qual,
                 callee_name,
-                rctx.explicit_root_file.as_deref(),
+                caller_mod_scope,
                 depth,
                 visited,
             );
-        }
+        };
 
-        if let Some(after_crate) = strip_keyword(qual, "crate") {
-            if let Some(root_file_path) = rctx.explicit_root_file.as_deref() {
-                if let Some(&root_fidx) = self.by_file_path.get(root_file_path) {
-                    let root_has_path_attr = self
-                        .rust_path_attr_entry(root_fidx, "", split_first(after_crate).0)
-                        .is_some();
-                    if !root_has_path_attr {
-                        let in_root = self.find_in_same_file_rust_scope(
-                            root_fidx,
-                            "",
-                            after_crate,
-                            callee_name,
-                            depth,
-                            visited,
-                        );
-                        if !in_root.0.is_empty() {
-                            return in_root;
-                        }
+        let found = self.resolve_in_file_scope(file_idx, &scope, rest, callee_name, depth, visited);
+        if let Some(found) = found {
+            return found;
+        }
+        // A bare `super` out of the top level of a file still names that file's module.
+        let is_file_root = is_super && scope.is_empty();
+        if rest.is_empty() && !is_file_root {
+            return nothing();
+        }
+        let exp_root = if is_super && !scope.is_empty() {
+            None
+        } else {
+            explicit_root
+        };
+        self.resolve_below(
+            &join_path(&rctx.child_mod_dir, &scope),
+            rest,
+            callee_name,
+            exp_root,
+            depth,
+            visited,
+        )
+    }
+
+    /// Resolves `crate::after_crate`, looking in the crate's explicit root file first.
+    fn resolve_from_crate_root(
+        &self,
+        rctx: &RustCrateContext,
+        after_crate: &str,
+        callee_name: &str,
+        depth: usize,
+        visited: &mut HashSet<VisitKey>,
+    ) -> Resolved {
+        let explicit_root = rctx.explicit_root_file.as_deref();
+        if let Some(root_path) = explicit_root {
+            if let Some(&root_fidx) = self.by_file_path.get(root_path) {
+                let has_path_attr = self
+                    .rust_path_attr_entry(root_fidx, "", split_first(after_crate).0)
+                    .is_some();
+                if !has_path_attr {
+                    let in_root = self.find_in_same_file_rust_scope(
+                        root_fidx,
+                        "",
+                        after_crate,
+                        callee_name,
+                        depth,
+                        visited,
+                    );
+                    if !in_root.0.is_empty() {
+                        return in_root;
                     }
                 }
-                if after_crate.is_empty() {
-                    return nothing();
-                }
             }
-
-            return self.resolve_below(
-                &rctx.crate_dir,
-                after_crate,
-                callee_name,
-                rctx.explicit_root_file.as_deref(),
-                depth,
-                visited,
-            );
+            if after_crate.is_empty() {
+                return nothing();
+            }
         }
-
-        self.resolve_rust_unprefixed_path(
-            file_idx,
-            qual,
+        self.resolve_below(
+            &rctx.crate_dir,
+            after_crate,
             callee_name,
-            caller_mod_scope,
+            explicit_root,
             depth,
             visited,
         )
@@ -1379,7 +1354,7 @@ impl<'a> ResolverCtx<'a> {
     /// Whether `path` names something in the project rather than an external crate.
     fn is_in_project_path(&self, fidx: usize, path: &str, scope: &str) -> bool {
         is_rust_relative_or_crate_path(path)
-            || self.rust_unprefixed_path_is_local(fidx, path, scope)
+            || self.rust_unprefixed_path_is_local(fidx, path, scope, &mut HashSet::new())
             || self.is_known_rust_crate_path(path)
     }
 
@@ -1738,27 +1713,19 @@ pub(super) fn find_rust_type_home_scope(
     caller_mod_scope: &str,
     container: &str,
 ) -> Option<String> {
-    let mut parts: Vec<&str> = caller_mod_scope
-        .split("::")
-        .filter(|s| !s.is_empty())
-        .collect();
-    loop {
-        let scope = parts.join("::");
-        if file
-            .defined_types
-            .get(&scope)
+    // The innermost enclosing scope (`a::b`, `a`, then the file root) that defines `container`.
+    std::iter::successors(Some(caller_mod_scope), |scope| {
+        (!scope.is_empty()).then(|| scope.rsplit_once("::").map_or("", |(parent, _)| parent))
+    })
+    .find(|&scope| {
+        file.defined_types
+            .get(scope)
             .is_some_and(|types| types.contains(container))
-        {
-            return Some(scope);
-        }
-        if parts.is_empty() {
-            return None;
-        }
-        parts.pop();
-    }
+    })
+    .map(str::to_string)
 }
 
-pub(super) fn skip_other_crate_root(
+fn skip_other_crate_root(
     candidate_path: &str,
     candidate_ctx: Option<&RustCrateContext>,
     explicit_root_file: Option<&str>,
@@ -1795,7 +1762,7 @@ pub(super) fn is_rust_stdlib_path(path: &str) -> bool {
         || path.starts_with("alloc::")
 }
 
-pub(super) fn is_rust_proc_macro_crate(crate_name: &str) -> bool {
+fn is_rust_proc_macro_crate(crate_name: &str) -> bool {
     crate_name.ends_with("_derive")
         || crate_name.ends_with("_macro")
         || crate_name.ends_with("_macros")
@@ -1804,22 +1771,18 @@ pub(super) fn is_rust_proc_macro_crate(crate_name: &str) -> bool {
 }
 
 pub(super) fn resolve_relative_rust_path_attr(base_dir: &str, attr_path: &str) -> String {
-    let mut segs: Vec<String> = base_dir
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    for part in attr_path.replace('\\', "/").split('/') {
+    let mut segs: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let attr_path = attr_path.replace('\\', "/");
+    for part in attr_path.split('/') {
         match part {
             "" | "." => {}
             ".." => {
                 segs.pop();
             }
-            other => segs.push(other.to_string()),
+            other => segs.push(other),
         }
     }
-    let joined = segs.join("/");
-    normalize_module_path(&joined, LanguageFamily::Rust)
+    normalize_module_path(&segs.join("/"), LanguageFamily::Rust)
 }
 
 pub(super) fn is_rust_relative_or_crate_path(path: &str) -> bool {
@@ -1864,7 +1827,7 @@ impl AttrSplit {
     }
 }
 
-pub(super) fn split_mod_and_type(path: &str) -> (&str, &str) {
+fn split_mod_and_type(path: &str) -> (&str, &str) {
     match path.rsplit_once("::") {
         Some((m, t)) => (m, t),
         None => ("", path),
