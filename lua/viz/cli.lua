@@ -122,7 +122,7 @@ local function each_sliced(list, fn)
 end
 
 --- Return a table that sorts and caches `raw[key]` the first time `key` is read, so only the
---- edge lists a user actually opens get sorted.
+--- lists that are read get sorted (`pairs` over it sees only those).
 local function lazily_sorted(raw, less)
   return setmetatable({}, {
     __index = function(t, key)

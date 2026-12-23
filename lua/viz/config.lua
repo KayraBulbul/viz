@@ -57,10 +57,9 @@ local function positive(v)
   return type(v) == "number" and v > 0
 end
 
---- A key string or a non-empty list of key strings.
+--- A key string or a list of them; `false`, `""` and `{}` disable the key.
 local function keys(v)
-  v = type(v) == "table" and v or { v }
-  return #v > 0 and vim.islist(v) and vim.iter(v):all(function(k) return type(k) == "string" and k ~= "" end)
+  return v == false or type(v) == "string" or (type(v) == "table" and vim.islist(v) and vim.iter(v):all(is("string")))
 end
 
 -- Every accepted option and its validator; nested tables mirror `defaults`. Unknown or invalid

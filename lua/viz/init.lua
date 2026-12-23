@@ -8,6 +8,8 @@ local state = {
   pending = nil,
   scan_seq = 0,
   last_index = nil,
+  -- The session `ui.open` returned for `last_index`; its tree follows in-place refreshes.
+  session = nil,
 }
 
 local function notify(msg, level)
@@ -41,7 +43,7 @@ local function saved_line(bufnr, line)
     if line < first then
       break
     elseif line < first + cb then
-      return ca == cb and sa + line - sb or math.max(sa, 1), ca == cb
+      return math.max(math.min(sa + line - sb, sa + math.max(ca, 1) - 1), 1), ca == cb
     end
     delta = delta + ca - cb
   end
@@ -52,11 +54,9 @@ function M.setup(opts)
   return config.setup(opts)
 end
 
---- The index currently shown in the modal (an in-place refresh replaces it), else the last scanned.
+--- The index last scanned, or the one the modal shows now (an in-place refresh replaces it).
 function M.get_last_index()
-  local ui = package.loaded["viz.ui"]
-  local session = ui and ui.is_open() and ui.get_session()
-  return session and session.tree.index or state.last_index
+  return state.session and state.session.tree.index or state.last_index
 end
 
 function M.cancel_pending()
@@ -129,7 +129,7 @@ function M.open(opts)
       return
     end
 
-    state.last_index = index
+    state.last_index, state.session = index, nil
 
     local root_node_ids, focus_node
     if opts.cursor then
@@ -149,7 +149,7 @@ function M.open(opts)
     if ui then
       local valid_win = vim.api.nvim_win_is_valid(origin_win) and origin_win or vim.api.nvim_get_current_win()
       local valid_buf = vim.api.nvim_buf_is_valid(origin_buf) and origin_buf or vim.api.nvim_win_get_buf(valid_win)
-      ui.open(index, {
+      state.session = ui.open(index, {
         origin_win = valid_win,
         origin_buf = valid_buf,
         root_node_ids = root_node_ids,

@@ -325,8 +325,59 @@ run_test(":VizCursor maps the cursor through unsaved buffer changes to the saved
   assert_eq(root_at(7, msgs), "second", "cursor on an added line uses the nearest saved line")
   assert_eq(#msgs, 1, "added lines warn: " .. vim.inspect(msgs))
 
+  -- a longer multi-line edit: replace lines 3-6 so the new `def third(a):` sits inside the hunk
+  vim.cmd("edit!")
+  vim.api.nvim_buf_set_lines(0, 2, 6, false, { "def second(a):", "    return 2 + a", "def third(a):", "    return 3 + a", "    # x" })
+  msgs = {}
+  assert_eq(root_at(5, msgs), "third", "cursor inside a hunk stays within the saved hunk lines")
+
   vim.cmd("enew!")
   viz.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("scan indexes a large graph over several event-loop ticks and honours cancel mid-index", function()
+  local tmp = make_temp_dir("slices")
+  local nodes = {}
+  for i = 1, 45000 do
+    nodes[i] = { id = "f" .. math.floor(i / 100) .. ".py::fn" .. i, name = "fn" .. i, file = "f" .. math.floor(i / 100) .. ".py", line = i % 100 + 1, col = 1 }
+  end
+  vim.fn.writefile({ vim.json.encode({ version = 1, root = tmp, nodes = nodes, edges = {}, entry_points = {} }) }, tmp .. "/graph.json")
+  vim.fn.writefile({ "#!/bin/sh", "cat '" .. tmp .. "/graph.json'" }, tmp .. "/fakeviz")
+  vim.fn.setfperm(tmp .. "/fakeviz", "rwxr-xr-x")
+
+  -- count the event-loop ticks the indexing asks for after the JSON has been decoded
+  local ticks, decoded = 0, false
+  local schedule, decode = vim.schedule, vim.json.decode
+  vim.schedule = function(fn)
+    ticks = ticks + (decoded and 1 or 0)
+    return schedule(fn)
+  end
+  local on_decoded
+  vim.json.decode = function(...)
+    local r = decode(...)
+    decoded = true
+    if on_decoded then on_decoded() end
+    return r
+  end
+  local function scan(cb) return cli.scan({ root = tmp, bin = tmp .. "/fakeviz", no_cache = true }, cb) end
+
+  local idx
+  scan(function(err, index)
+    assert(not err, err)
+    idx = index
+  end)
+  assert(vim.wait(10000, function() return idx end, 10), "large scan did not finish")
+  assert(ticks >= 2, "indexing must yield to the event loop, saw " .. ticks .. " ticks")
+  assert_eq(#idx.all_project_nodes, 45000, "all nodes indexed")
+
+  local fired, handle = false, nil
+  on_decoded = function() vim.schedule(function() handle:cancel() end) end
+  handle = scan(function() fired = true end)
+  vim.wait(1500, function() return fired end, 10)
+  assert(not fired, "cancel during indexing must suppress the callback")
+
+  vim.schedule, vim.json.decode = schedule, decode
   cleanup_dir(tmp)
 end)
 
@@ -335,7 +386,7 @@ run_test("config setup warns once per unknown or invalid option and uses the def
   vim.notify = function(msg) warnings[#warnings + 1] = msg end
   local cfg = config.setup({
     cache = "no",
-    keymaps = { close = 5, jump = { "<CR>", "o" }, jumpp = "x" },
+    keymaps = { close = 5, jump = { "<CR>", "o" }, jumpp = "x", refresh = false, filter = {} },
     lsp_timout_ms = 3,
     window = { width = -5, border = "bold", tree_ratio = 0.5 },
     root_markers = { 1, ".git" },
@@ -344,6 +395,7 @@ run_test("config setup warns once per unknown or invalid option and uses the def
   assert_eq(cfg.cache, true, "invalid boolean falls back")
   assert_eq(cfg.keymaps.close, config.defaults.keymaps.close, "invalid keymap falls back")
   assert_eq(cfg.keymaps.jump, { "<CR>", "o" }, "valid key list is kept")
+  assert_eq({ cfg.keymaps.refresh, cfg.keymaps.filter }, { false, {} }, "keys can be disabled")
   assert_eq(cfg.window.tree_ratio, 0.5, "valid nested option is kept")
   assert_eq(cfg.window.border, "bold", "border is left to the UI")
   assert_eq(cfg.root_markers, { ".git" }, "bad markers dropped")
@@ -371,6 +423,17 @@ run_test("get_last_index follows the modal's index after an in-place refresh", f
   ui.refresh()
   assert(vim.wait(5000, function() return ui.get_session().tree.index ~= before end, 15), "refresh did not replace the index")
   assert(viz.get_last_index() == ui.get_session().tree.index, "get_last_index returns the refreshed index")
+  local refreshed = viz.get_last_index()
+  ui.close()
+  assert(viz.get_last_index() == refreshed, "the refreshed index survives closing the modal")
+
+  -- while a new scan is handed to on_ready, the open modal's index is already superseded
+  viz.open({ root = tmp })
+  assert(vim.wait(5000, ui.is_open, 15), "modal did not reopen")
+  local seen
+  viz.open({ root = tmp, on_ready = function(index) seen = { index, viz.get_last_index() } end })
+  assert(vim.wait(5000, function() return seen end, 15), "on_ready did not run")
+  assert(seen[1] == seen[2], "get_last_index is the new index inside on_ready")
   ui.close()
   viz.setup({})
   cleanup_dir(tmp)
