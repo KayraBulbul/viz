@@ -316,13 +316,21 @@ fn parse_cargo_crate_names(content: &str) -> Vec<String> {
     let mut section = "";
     for line in content.lines().map(str::trim) {
         if line.starts_with('[') {
-            section = line;
-        } else if matches!(section, "[package]" | "[lib]") {
+            let header = line.split('#').next().unwrap_or_default();
+            section = header
+                .trim_end()
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .map_or("", str::trim);
+        } else if matches!(section, "package" | "lib") {
             let name = line
                 .strip_prefix("name")
-                .and_then(|rest| rest.trim().strip_prefix('='))
-                .and_then(|val| val.trim().strip_prefix('"'))
-                .and_then(|val| val.split('"').next())
+                .and_then(|rest| rest.trim_start().strip_prefix('='))
+                .map(str::trim_start)
+                .and_then(|val| {
+                    let quote = val.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+                    val[1..].split(quote).next()
+                })
                 .filter(|name| !name.is_empty());
             names.extend(name.map(|name| name.replace('-', "_")));
         }
@@ -704,4 +712,28 @@ pub(crate) fn line_count(source: &str) -> usize {
 
 fn warn(msg: impl std::fmt::Display) {
     let _ = writeln!(io::stderr(), "viz: warning: {msg}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargo_names_accept_valid_toml_spellings() {
+        for text in [
+            "[package]\nname = \"my-core\"\n",
+            "[package]\nname = 'my-core'\n",
+            "[package] # the crate\nname = \"my-core\" # trailing\n",
+            "  [ package ]\n\tname\t=\t'my-core'\n",
+            "[package]\nname=\"my-core\"\n",
+        ] {
+            assert_eq!(parse_cargo_crate_names(text), ["my_core"], "{text:?}");
+        }
+        assert_eq!(
+            parse_cargo_crate_names(
+                "[lib]\nname = 'b'\n[[bin]]\nname = 'c'\n[package.metadata]\nname = 'd'\n"
+            ),
+            ["b"]
+        );
+    }
 }
