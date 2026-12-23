@@ -478,70 +478,26 @@ impl<'a> IncludeIndex<'a> {
     }
 }
 
+/// C standard library functions that are never project definitions (sorted for binary search).
+#[rustfmt::skip]
+const C_STDLIB_FNS: &[&str] = &[
+    "abort", "assert", "atexit", "atof", "atoi", "atol", "bsearch", "calloc", "exit", "fclose",
+    "fflush", "fgets", "fopen", "fprintf", "fputs", "fread", "free", "fscanf", "fseek", "ftell",
+    "fwrite", "getchar", "getenv", "malloc", "memchr", "memcmp", "memcpy", "memmove", "memset",
+    "offsetof", "perror", "printf", "putchar", "puts", "qsort", "realloc", "scanf", "sizeof",
+    "snprintf", "sprintf", "sscanf", "strcat", "strchr", "strcmp", "strcpy", "strdup", "strlen",
+    "strncat", "strncmp", "strncpy", "strnlen", "strrchr", "strstr", "strtod", "strtok",
+    "strtol", "strtoul", "system", "vfprintf", "vprintf", "vsnprintf", "vsprintf",
+];
+
 pub(super) fn is_c_stdlib_fn(name: &str) -> bool {
-    matches!(
-        name,
-        "printf"
-            | "fprintf"
-            | "sprintf"
-            | "snprintf"
-            | "vprintf"
-            | "vfprintf"
-            | "vsprintf"
-            | "vsnprintf"
-            | "scanf"
-            | "sscanf"
-            | "fscanf"
-            | "puts"
-            | "fputs"
-            | "putchar"
-            | "getchar"
-            | "fgets"
-            | "fopen"
-            | "fclose"
-            | "fread"
-            | "fwrite"
-            | "fseek"
-            | "ftell"
-            | "fflush"
-            | "perror"
-            | "malloc"
-            | "calloc"
-            | "realloc"
-            | "free"
-            | "memcpy"
-            | "memmove"
-            | "memset"
-            | "memcmp"
-            | "memchr"
-            | "strlen"
-            | "strnlen"
-            | "strcmp"
-            | "strncmp"
-            | "strcpy"
-            | "strncpy"
-            | "strcat"
-            | "strncat"
-            | "strchr"
-            | "strrchr"
-            | "strstr"
-            | "strdup"
-            | "strtok"
-            | "atoi"
-            | "atol"
-            | "atof"
-            | "strtol"
-            | "strtoul"
-            | "strtod"
-            | "qsort"
-            | "bsearch"
-            | "exit"
-            | "abort"
-            | "atexit"
-            | "getenv"
-            | "system"
-            | "assert"
-            | "sizeof"
-            | "offsetof"
-    )
+    C_STDLIB_FNS.binary_search(&name).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn c_stdlib_table_is_sorted() {
+        assert!(super::C_STDLIB_FNS.windows(2).all(|w| w[0] < w[1]));
+    }
 }
