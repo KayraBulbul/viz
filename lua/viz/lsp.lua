@@ -45,7 +45,7 @@ end
 
 local function client_matches_filetype(client, ft)
   local filetypes = (client.config or {}).filetypes
-  return ft == "" or not filetypes or #filetypes == 0 or vim.tbl_contains(filetypes, ft)
+  return ft == "" or type(filetypes) ~= "table" or #filetypes == 0 or vim.tbl_contains(filetypes, ft)
 end
 
 --- Pick an attached (or workspace-matching) alive LSP client supporting call hierarchy.
