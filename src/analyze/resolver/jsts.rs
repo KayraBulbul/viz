@@ -167,7 +167,7 @@ impl<'a> ResolverCtx<'a> {
             // CommonJS default class static method or `export default { get() {} }`:
             // `const Base = require('./base'); Base.make();`
             if exact.is_empty() && !call.is_constructor_call {
-                self.class_methods_in(targets, "default", false, "", &call.callee_name, exact);
+                self.class_methods_in(targets, "default", false, &call.callee_name, exact);
             }
             return saw_external;
         }
@@ -188,14 +188,12 @@ impl<'a> ResolverCtx<'a> {
             // or a nested object container (`api.users.list()`).
             let nested = rest.join(".");
             let allow_local = allow_local && nested.is_empty();
-            self.class_methods_in(
-                targets,
-                imported,
-                allow_local,
-                &nested,
-                &call.callee_name,
-                exact,
-            );
+            let mut visited = HashSet::new();
+            for &file in targets {
+                let classes =
+                    self.resolve_jsts_class_in_file(file, imported, allow_local, 0, &mut visited);
+                self.add_class_methods(classes, &nested, &call.callee_name, exact);
+            }
         }
 
         // Propagate external re-exports on qualified calls (e.g. `export { z } from 'zod';`
@@ -241,13 +239,11 @@ impl<'a> ResolverCtx<'a> {
     }
 
     /// Adds `method` of every class `class_name` found in `files` (shared visited set).
-    /// A non-empty `nested` looks inside the object `<class>.<nested>` instead.
     fn class_methods_in(
         &self,
         files: &[usize],
         class_name: &str,
         allow_local_imports: bool,
-        nested: &str,
         method: &str,
         exact: &mut BTreeSet<usize>,
     ) {
@@ -260,14 +256,26 @@ impl<'a> ResolverCtx<'a> {
                 0,
                 &mut visited,
             );
-            for (class_file, class) in classes {
-                let container = if nested.is_empty() {
-                    class
-                } else {
-                    format!("{class}.{nested}")
-                };
-                exact.extend(self.jsts_class_methods(class_file, &container, method));
-            }
+            self.add_class_methods(classes, "", method, exact);
+        }
+    }
+
+    /// Adds `method` of each class in `classes`, or of its object `<class>.<nested>` when
+    /// `nested` is not empty.
+    fn add_class_methods(
+        &self,
+        classes: Vec<(usize, String)>,
+        nested: &str,
+        method: &str,
+        exact: &mut BTreeSet<usize>,
+    ) {
+        for (class_file, class) in classes {
+            let container = if nested.is_empty() {
+                class
+            } else {
+                format!("{class}.{nested}")
+            };
+            exact.extend(self.jsts_class_methods(class_file, &container, method));
         }
     }
 
@@ -314,6 +322,7 @@ impl<'a> ResolverCtx<'a> {
             if next.is_empty() {
                 if !call.is_constructor_call {
                     let container = segments[idx..].join(".");
+                    let method = &call.callee_name;
                     let mut visited = HashSet::new();
                     for &file in &files {
                         let classes = self.resolve_jsts_class_in_file(
@@ -323,29 +332,16 @@ impl<'a> ResolverCtx<'a> {
                             0,
                             &mut visited,
                         );
-                        for (class_file, class) in classes {
-                            exact.extend(self.jsts_class_methods(
-                                class_file,
-                                &class,
-                                &call.callee_name,
-                            ));
-                        }
+                        self.add_class_methods(classes, "", method, exact);
                         if default_fallback && idx == 0 && exact.is_empty() {
-                            let defaults = self.resolve_jsts_class_in_file(
+                            let classes = self.resolve_jsts_class_in_file(
                                 file,
                                 "default",
                                 false,
                                 0,
                                 &mut visited,
                             );
-                            for (class_file, class) in defaults {
-                                let nested = format!("{class}.{container}");
-                                exact.extend(self.jsts_class_methods(
-                                    class_file,
-                                    &nested,
-                                    &call.callee_name,
-                                ));
-                            }
+                            self.add_class_methods(classes, &container, method, exact);
                         }
                     }
                 }
