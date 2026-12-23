@@ -330,8 +330,7 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
         return None;
     }
 
-    let full_path = root.join(&file.path);
-    let source = match fs::read_to_string(&full_path) {
+    let source = match fs::read_to_string(root.join(&file.path)) {
         Ok(src) => src,
         Err(err) => {
             warn(format!("cannot read '{}': {err}", file.path));
@@ -339,22 +338,19 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
         }
     };
 
+    let mut parser = Parser::new();
+    let is_cpp = file.language == Language::Cpp;
     let is_dot_h = file.language == Language::C && file.path.to_ascii_lowercase().ends_with(".h");
-    if is_dot_h && looks_like_cpp_header(&source) {
-        let mut cpp_parser = Parser::new();
-        if cpp_parser
-            .set_language(&ccpp::CppExtractor.ts_language())
-            .is_ok()
-        {
-            if let Some((_, ext)) =
-                extract_cpp_best(&file.path, &source, Language::C, &mut cpp_parser)
-            {
-                return Some(ext);
-            }
+    if is_cpp || (is_dot_h && looks_like_cpp_header(&source)) {
+        if let Some((_, ext)) = extract_cpp_best(&file.path, &source, file.language, &mut parser) {
+            return Some(ext);
+        }
+        if is_cpp {
+            warn(format!("tree-sitter failed to parse '{}'", file.path));
+            return None;
         }
     }
 
-    let mut parser = Parser::new();
     if let Err(err) = parser.set_language(&extractor.ts_language()) {
         warn(format!(
             "cannot load {} grammar for '{}': {err}",
@@ -363,15 +359,6 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
         ));
         return None;
     }
-
-    if file.language == Language::Cpp {
-        if let Some((_, ext)) = extract_cpp_best(&file.path, &source, Language::Cpp, &mut parser) {
-            return Some(ext);
-        }
-        warn(format!("tree-sitter failed to parse '{}'", file.path));
-        return None;
-    }
-
     let Some(tree) = parser.parse(&source, None) else {
         warn(format!("tree-sitter failed to parse '{}'", file.path));
         return None;
@@ -380,19 +367,14 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
     // `.h` headers that didn't trip the C++ heuristic may still fail C parsing (e.g. macros,
     // templates, or C++ syntax); fall back to C++ when C++ parses with fewer errors.
     if is_dot_h && tree.root_node().has_error() {
-        let mut cpp_parser = Parser::new();
-        if cpp_parser
-            .set_language(&ccpp::CppExtractor.ts_language())
-            .is_ok()
+        if let Some((cpp_tree, cpp_ext)) =
+            extract_cpp_best(&file.path, &source, Language::C, &mut parser)
         {
-            if let Some((cpp_tree, cpp_ext)) =
-                extract_cpp_best(&file.path, &source, Language::C, &mut cpp_parser)
+            let cpp_root = cpp_tree.root_node();
+            if !cpp_root.has_error()
+                || count_tree_errors(cpp_root) < count_tree_errors(tree.root_node())
             {
-                if !cpp_tree.root_node().has_error()
-                    || count_tree_errors(cpp_tree.root_node()) < count_tree_errors(tree.root_node())
-                {
-                    return Some(cpp_ext);
-                }
+                return Some(cpp_ext);
             }
         }
     }
@@ -409,34 +391,27 @@ fn extract_cpp_best(
     lang_for_output: Language,
     parser: &mut Parser,
 ) -> Option<(tree_sitter::Tree, ExtractedFile)> {
-    if let Some(sanitized) = sanitize_cpp_macros(source) {
-        let san_pair = parser.parse(&sanitized, None).map(|tree| {
-            let ext = ccpp::extract_ccpp(path, source, &tree, lang_for_output);
-            (tree, ext)
-        });
-        let raw_pair = parser.parse(source, None).map(|tree| {
-            let ext = ccpp::extract_ccpp(path, source, &tree, lang_for_output);
-            (tree, ext)
-        });
-        return match (san_pair, raw_pair) {
-            (Some(san), Some(raw)) => {
-                let san_methods = san.1.defs.iter().filter(|d| d.container.is_some()).count();
-                let raw_methods = raw.1.defs.iter().filter(|d| d.container.is_some()).count();
-                if raw.1.defs.len() > san.1.defs.len() && raw_methods >= san_methods {
-                    Some(raw)
-                } else {
-                    Some(san)
-                }
-            }
-            (Some(san), None) => Some(san),
-            (None, Some(raw)) => Some(raw),
-            (None, None) => None,
-        };
+    parser
+        .set_language(&ccpp::CppExtractor.ts_language())
+        .ok()?;
+    let mut parse = |text: &str| {
+        let tree = parser.parse(text, None)?;
+        let ext = ccpp::extract_ccpp(path, source, &tree, lang_for_output);
+        Some((tree, ext))
+    };
+    let Some(sanitized) = sanitize_cpp_macros(source) else {
+        return parse(source);
+    };
+    match (parse(&sanitized), parse(source)) {
+        (Some(san), Some(raw)) => {
+            let methods =
+                |ext: &ExtractedFile| ext.defs.iter().filter(|d| d.container.is_some()).count();
+            let raw_wins =
+                raw.1.defs.len() > san.1.defs.len() && methods(&raw.1) >= methods(&san.1);
+            Some(if raw_wins { raw } else { san })
+        }
+        (san, raw) => san.or(raw),
     }
-
-    let tree = parser.parse(source, None)?;
-    let ext = ccpp::extract_ccpp(path, source, &tree, lang_for_output);
-    Some((tree, ext))
 }
 
 /// Blanks out C++ export macros (`class MY_API Name`, `struct MY_API Name`) and bare Qt
@@ -725,21 +700,16 @@ fn looks_like_cpp_header(source: &str) -> bool {
     false
 }
 
+/// Counts `ERROR`/`MISSING` nodes iteratively (deeply nested generated code would overflow
+/// the stack if this recursed).
 fn count_tree_errors(root: tree_sitter::Node<'_>) -> usize {
-    let mut errors = 0usize;
+    let mut errors = 0;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.is_error() || node.is_missing() {
             errors += 1;
-            continue;
-        }
-        if node.has_error() {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.has_error() || child.is_error() || child.is_missing() {
-                    stack.push(child);
-                }
-            }
+        } else if node.has_error() {
+            stack.extend(node.children(&mut node.walk()).filter(|c| c.has_error()));
         }
     }
     errors
