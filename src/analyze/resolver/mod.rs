@@ -594,12 +594,14 @@ pub fn resolve_graph(
         ccpp_includes_cache: RefCell::new(HashMap::new()),
     };
 
-    let per_file: Vec<(Vec<Edge>, Vec<Node>)> = files
+    let per_file: Vec<(Vec<Edge>, Vec<Node>, Vec<usize>)> = files
         .par_iter()
         .enumerate()
         .map_init(make_ctx, |ctx, (file_idx, file)| {
             let mut edges: Vec<Edge> = Vec::new();
             let mut externals: Vec<Node> = Vec::new();
+            // Project nodes called by a different node (used for entry-point detection).
+            let mut called: Vec<usize> = Vec::new();
             let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::new();
             let mut seen_external: HashMap<String, usize> = HashMap::new();
             for call in &file.calls {
@@ -622,6 +624,9 @@ pub fn resolve_graph(
                     ctx.resolve_call(file_idx, file, call, caller_container, caller_mod_scope);
                 let mut push = |callee_key: usize, callee_id: &str, confidence| {
                     if seen_edges.insert((caller_key, callee_key, call.line, call.col)) {
+                        if callee_key != caller_key && callee_key < indexed.len() {
+                            called.push(callee_key);
+                        }
                         edges.push(Edge {
                             caller_id: caller_id.clone(),
                             callee_id: callee_id.to_string(),
@@ -661,39 +666,33 @@ pub fn resolve_graph(
                     }
                 }
             }
-            (edges, externals)
+            (edges, externals, called)
         })
         .collect();
 
     let mut external_nodes: BTreeMap<String, Node> = BTreeMap::new();
     let mut edges: Vec<Edge> = Vec::new();
-    for (file_edges, file_externals) in per_file {
+    let mut has_incoming = vec![false; indexed.len()];
+    for (file_edges, file_externals, called) in per_file {
         edges.extend(file_edges);
+        for idx in called {
+            has_incoming[idx] = true;
+        }
         for node in file_externals {
             external_nodes.entry(node.id.clone()).or_insert(node);
         }
     }
 
-    edges.sort_by(|a, b| {
-        a.caller_id
-            .cmp(&b.caller_id)
-            .then_with(|| a.file.cmp(&b.file))
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.col.cmp(&b.col))
-            .then_with(|| a.callee_id.cmp(&b.callee_id))
-    });
+    // Sort keys are unique (edges are deduplicated per caller), so an unstable sort is exact.
+    fn sort_key(e: &Edge) -> (&str, &str, usize, usize, &str) {
+        (&e.caller_id, &e.file, e.line, e.col, &e.callee_id)
+    }
+    edges.par_sort_unstable_by(|a, b| sort_key(a).cmp(&sort_key(b)));
 
     // Entry-point detection over non-external project nodes.
-    let mut has_incoming: HashSet<&str> = HashSet::new();
-    for edge in &edges {
-        if edge.caller_id != edge.callee_id {
-            has_incoming.insert(edge.callee_id.as_str());
-        }
-    }
-
     let mut entry_indices: Vec<usize> = Vec::new();
     for (idx, info) in indexed.iter().enumerate() {
-        if info.is_main || !has_incoming.contains(info.id.as_str()) {
+        if info.is_main || !has_incoming[idx] {
             entry_indices.push(idx);
         }
     }
