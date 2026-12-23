@@ -57,6 +57,52 @@ fn strip_keyword<'p>(path: &'p str, keyword: &str) -> Option<&'p str> {
     (rest.is_empty() || rest.starts_with("::")).then(|| rest.trim_start_matches("::"))
 }
 
+impl SimpleModTarget {
+    /// A module path that needs no further `#[path]` expansion.
+    fn leaf(mod_path: String, exp_root: Option<String>) -> Self {
+        Self {
+            min_attr_seg: seg_count(&mod_path),
+            mod_path,
+            exp_root,
+            has_inline_variant: false,
+        }
+    }
+}
+
+impl ReexportedModTarget {
+    fn at(mod_path: String) -> Self {
+        Self {
+            min_attr_seg: seg_count(&mod_path),
+            mod_path,
+            exp_root: None,
+        }
+    }
+}
+
+impl From<SimpleModTarget> for ReexportedModTarget {
+    fn from(t: SimpleModTarget) -> Self {
+        Self {
+            mod_path: t.mod_path,
+            exp_root: t.exp_root,
+            min_attr_seg: t.min_attr_seg,
+        }
+    }
+}
+
+fn push_unique(out: &mut Vec<ReexportedModTarget>, target: ReexportedModTarget) {
+    if !out.iter().any(|x| x.mod_path == target.mod_path) {
+        out.push(target);
+    }
+}
+
+fn extend_unique(out: &mut Vec<SimpleModTarget>, targets: Vec<SimpleModTarget>) {
+    for target in targets {
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+}
+
 impl<'a> ResolverCtx<'a> {
     pub(super) fn is_known_rust_crate_path(&self, qual: &str) -> bool {
         let stripped = qual.strip_prefix("::").unwrap_or(qual);
@@ -756,7 +802,7 @@ impl<'a> ResolverCtx<'a> {
     /// Memoized resolver for a Rust module segment `mod_name` visible inside `(fidx, inline_scope)`
     /// via `#[path]` attributes, a direct child file, a named `use`, or chained glob imports.
     /// Returns all candidate module targets (multiple when cfg-gated `#[path]` variants exist).
-    pub(super) fn resolve_rust_reexported_module(
+    fn resolve_rust_reexported_module(
         &self,
         fidx: usize,
         inline_scope: &str,
@@ -780,7 +826,7 @@ impl<'a> ResolverCtx<'a> {
         result
     }
 
-    pub(super) fn resolve_rust_reexported_module_uncached(
+    fn resolve_rust_reexported_module_uncached(
         &self,
         fidx: usize,
         inline_scope: &str,
@@ -795,7 +841,7 @@ impl<'a> ResolverCtx<'a> {
 
         // Direct child module of this file (in top-level or inline `mod` scope).
         if let Some(rctx) = self.rust_contexts[fidx].as_ref() {
-            let scope_dir = join_slash(&rctx.child_mod_dir, &inline_scope.replace("::", "/"));
+            let scope_dir = join_path(&rctx.child_mod_dir, inline_scope);
             if let Some(entry) = self.rust_path_attr_entry(fidx, inline_scope, mod_name) {
                 if entry.has_inline_variant {
                     return vec![ReexportedModTarget {
@@ -807,50 +853,35 @@ impl<'a> ResolverCtx<'a> {
                 return entry
                     .file_variants
                     .iter()
-                    .map(|m| ReexportedModTarget {
-                        min_attr_seg: seg_count(m),
-                        mod_path: m.clone(),
-                        exp_root: None,
-                    })
+                    .map(|m| ReexportedModTarget::at(m.clone()))
                     .collect();
             }
             let child = join_slash(&scope_dir, mod_name);
             if self.rust_module_exists(&child) {
-                return vec![ReexportedModTarget {
-                    min_attr_seg: seg_count(&child),
-                    mod_path: child,
-                    exp_root: None,
-                }];
+                return vec![ReexportedModTarget::at(child)];
             }
         }
 
-        let target_file = &self.files[fidx];
+        let imports = &self.files[fidx].imports;
+        let in_scope = |imp: &&RawImport| imp.module_scope == inline_scope;
 
         // Pass 1: named import of a module in `(fidx, inline_scope)`.
-        for imp in &target_file.imports {
-            if imp.module_scope != inline_scope
-                || imp.kind == ImportKind::Glob
-                || imp.local_name != mod_name
-            {
-                continue;
-            }
+        let named = imports.iter().find(|imp| {
+            in_scope(imp) && imp.kind != ImportKind::Glob && imp.local_name == mod_name
+        });
+        if let Some(imp) = named {
+            let mut out = Vec::new();
             if is_rust_stdlib_path(&imp.source_hint) {
-                return Vec::new();
+                return out;
             }
-            let mut out: Vec<ReexportedModTarget> = Vec::new();
-            let mut ts = self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
-            if ts.iter().any(|t| t.has_inline_variant) {
-                ts.retain(|t| t.has_inline_variant);
+            let mut targets =
+                self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
+            if targets.iter().any(|t| t.has_inline_variant) {
+                targets.retain(|t| t.has_inline_variant);
             }
-            for t in ts {
-                if (t.has_inline_variant || self.rust_module_exists(&t.mod_path))
-                    && !out.iter().any(|x| x.mod_path == t.mod_path)
-                {
-                    out.push(ReexportedModTarget {
-                        mod_path: t.mod_path,
-                        exp_root: t.exp_root,
-                        min_attr_seg: t.min_attr_seg,
-                    });
+            for t in targets {
+                if t.has_inline_variant || self.rust_module_exists(&t.mod_path) {
+                    push_unique(&mut out, t.into());
                 }
             }
             return out;
@@ -858,217 +889,131 @@ impl<'a> ResolverCtx<'a> {
 
         // Pass 2: glob imports in `(fidx, inline_scope)`.
         let mut out: Vec<ReexportedModTarget> = Vec::new();
-        for imp in &target_file.imports {
-            if imp.module_scope != inline_scope
-                || imp.kind != ImportKind::Glob
-                || is_rust_stdlib_path(&imp.source_hint)
-            {
+        for imp in imports.iter().filter(in_scope) {
+            if imp.kind != ImportKind::Glob || is_rust_stdlib_path(&imp.source_hint) {
                 continue;
             }
-            let ts = self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
-            let hybrid = ts.iter().find(|t| t.has_inline_variant).cloned();
-            for t in ts {
-                if t.has_inline_variant {
-                    continue;
-                }
+            let targets =
+                self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
+            let hybrid = targets.iter().find(|t| t.has_inline_variant).cloned();
+            let in_hybrid = |h: &SimpleModTarget| ReexportedModTarget {
+                mod_path: join_slash(&h.mod_path, mod_name),
+                exp_root: h.exp_root.clone(),
+                min_attr_seg: h.min_attr_seg,
+            };
+            for t in targets.iter().filter(|t| !t.has_inline_variant) {
                 let direct_child = join_slash(&t.mod_path, mod_name);
-                if let Some(h) = hybrid
-                    .as_ref()
-                    .filter(|_| self.rust_module_exists(&direct_child))
-                {
-                    let hp = join_slash(&h.mod_path, mod_name);
-                    if !out.iter().any(|x| x.mod_path == hp) {
-                        out.push(ReexportedModTarget {
-                            mod_path: hp,
-                            exp_root: h.exp_root.clone(),
-                            min_attr_seg: h.min_attr_seg,
-                        });
-                    }
+                let child_exists = self.rust_module_exists(&direct_child);
+                if let Some(h) = hybrid.as_ref().filter(|_| child_exists) {
+                    push_unique(&mut out, in_hybrid(h));
                     continue;
                 }
-                if self.rust_module_exists(&direct_child)
-                    && !out.iter().any(|x| x.mod_path == direct_child)
-                {
-                    out.push(ReexportedModTarget {
-                        min_attr_seg: seg_count(&direct_child),
-                        mod_path: direct_child,
-                        exp_root: None,
-                    });
+                if child_exists {
+                    push_unique(&mut out, ReexportedModTarget::at(direct_child));
                 }
-                if let Some(glob_fidxs) = self
-                    .by_module_path
-                    .get(&(LanguageFamily::Rust, t.mod_path.clone()))
-                {
-                    for &gfidx in glob_fidxs {
-                        if skip_other_crate_root(
-                            &self.files[gfidx].path,
-                            self.rust_contexts[gfidx].as_ref(),
-                            t.exp_root.as_deref(),
-                        ) {
-                            continue;
-                        }
-                        for found in self.resolve_rust_reexported_module_uncached(
-                            gfidx,
-                            "",
-                            mod_name,
-                            depth + 1,
-                            active,
-                        ) {
-                            let found = match hybrid.as_ref() {
-                                Some(h) => ReexportedModTarget {
-                                    mod_path: join_slash(&h.mod_path, mod_name),
-                                    exp_root: h.exp_root.clone(),
-                                    min_attr_seg: h.min_attr_seg,
-                                },
-                                None => found,
-                            };
-                            if !out.iter().any(|x| x.mod_path == found.mod_path) {
-                                out.push(found);
-                            }
-                        }
+                for gfidx in self.rust_files_in(&t.mod_path, t.exp_root.as_deref()) {
+                    let found = self.resolve_rust_reexported_module_uncached(
+                        gfidx,
+                        "",
+                        mod_name,
+                        depth + 1,
+                        active,
+                    );
+                    for found in found {
+                        push_unique(&mut out, hybrid.as_ref().map_or(found, in_hybrid));
                     }
                 }
             }
         }
-
         out
     }
 
     /// Expands a normalized Rust module path (such as `"src/sys"`) through any `#[path]` /
     /// `#[cfg_attr(..., path = "...")]` declarations on its segments at or after `min_attr_seg`,
     /// so glob fast paths see all platform variants without re-expanding already-expanded prefixes.
-    pub(super) fn expand_rust_path_attr_targets(
+    fn expand_rust_path_attr_targets(
         &self,
         mod_path: String,
         exp_root: Option<String>,
         min_attr_seg: usize,
         depth: usize,
     ) -> Vec<SimpleModTarget> {
-        let leaf_min = seg_count(&mod_path);
-        if self.rust_path_attr_names.is_empty() || depth >= MAX_REEXPORT_DEPTH {
-            return vec![SimpleModTarget {
-                mod_path,
-                exp_root,
-                min_attr_seg: leaf_min,
-                has_inline_variant: false,
-            }];
-        }
         let segs: Vec<&str> = mod_path.split('/').filter(|s| !s.is_empty()).collect();
-        if min_attr_seg >= segs.len() {
-            return vec![SimpleModTarget {
-                mod_path,
-                exp_root,
-                min_attr_seg: leaf_min,
-                has_inline_variant: false,
-            }];
-        }
-        for sym_idx in min_attr_seg..segs.len() {
-            let next_sym = segs[sym_idx];
-            if !self.rust_path_attr_names.contains(next_sym) {
-                continue;
-            }
-            let tail = &segs[sym_idx + 1..];
-            let default_here = segs[..=sym_idx].join("/");
-            for file_split in (0..=sym_idx).rev() {
-                let file_mod = segs[..file_split].join("/");
-                let inline_scope = segs[file_split..sym_idx].join("::");
-                let fidxs = self.candidate_rust_fidxs_for_mod(&file_mod, exp_root.as_deref());
-                if fidxs.is_empty() {
+        if !self.rust_path_attr_names.is_empty()
+            && depth < MAX_REEXPORT_DEPTH
+            && min_attr_seg < segs.len()
+        {
+            for sym_idx in min_attr_seg..segs.len() {
+                let next_sym = segs[sym_idx];
+                if !self.rust_path_attr_names.contains(next_sym) {
                     continue;
                 }
-                let mut all_file_variants: Vec<String> = Vec::new();
-                let mut saw_attr = false;
-                let mut any_inline = false;
-                let mut has_plain_other_root = false;
-                for &fidx in &fidxs {
-                    if let Some(entry) = self.rust_path_attr_map.get(&(
-                        fidx,
-                        inline_scope.clone(),
-                        next_sym.to_string(),
-                    )) {
-                        saw_attr = true;
-                        if entry.has_inline_variant {
-                            any_inline = true;
-                        }
-                        for v in &entry.file_variants {
-                            if !all_file_variants.contains(v) {
-                                all_file_variants.push(v.clone());
-                            }
-                        }
-                    } else if self.rust_module_exists(&default_here) {
-                        has_plain_other_root = true;
+                let tail = segs[sym_idx + 1..].join("/");
+                let default_here = segs[..=sym_idx].join("/");
+                for (file_mod, inline_scope) in mod_splits(&segs[..sym_idx]) {
+                    let Some(mut split) = self.attr_split(
+                        &file_mod,
+                        &inline_scope,
+                        next_sym,
+                        &default_here,
+                        exp_root.as_deref(),
+                    ) else {
+                        continue;
+                    };
+                    let has_inline = !split.inline_fidxs.is_empty();
+                    let mut out = Vec::new();
+                    if has_inline {
+                        // Preserve the unexpanded path with `min_attr_seg = sym_idx` and
+                        // `has_inline_variant = true` alongside the expanded file variants so
+                        // Pass 2 module re-exports and external-import checks see the file variants
+                        // while hybrid dispatches keep both file and inline variants.
+                        out.push(SimpleModTarget {
+                            mod_path: mod_path.clone(),
+                            exp_root: exp_root.clone(),
+                            min_attr_seg: sym_idx,
+                            has_inline_variant: true,
+                        });
+                    } else {
+                        split.add_default_variant(&default_here);
                     }
-                }
-                if !saw_attr {
-                    continue;
-                }
-                if any_inline {
-                    // Preserve the unexpanded path with `min_attr_seg = sym_idx` and
-                    // `has_inline_variant = true` alongside the expanded file variants so
-                    // Pass 2 module re-exports and external-import checks see the file variants
-                    // while hybrid dispatches keep both file and inline variants.
-                    let mut out = vec![SimpleModTarget {
-                        mod_path: mod_path.clone(),
-                        exp_root,
-                        min_attr_seg: sym_idx,
-                        has_inline_variant: true,
-                    }];
-                    for v in all_file_variants {
-                        let vs = seg_count(&v);
-                        for sub in self.expand_rust_path_attr_targets(
-                            join_slash(&v, &tail.join("/")),
-                            None,
-                            vs,
+                    for variant in &split.file_variants {
+                        let full = join_slash(variant, &tail);
+                        let sub_exp = if full == mod_path && !has_inline {
+                            exp_root.clone()
+                        } else {
+                            None
+                        };
+                        let subs = self.expand_rust_path_attr_targets(
+                            full,
+                            sub_exp,
+                            seg_count(variant),
                             depth + 1,
-                        ) {
-                            if !out.contains(&sub) {
-                                out.push(sub);
-                            }
-                        }
+                        );
+                        extend_unique(&mut out, subs);
                     }
-                    return out;
-                }
-                if has_plain_other_root && !all_file_variants.contains(&default_here) {
-                    all_file_variants.push(default_here.clone());
-                }
-                let mut expanded = Vec::new();
-                for variant in all_file_variants {
-                    let var_segs = seg_count(&variant);
-                    let full = if tail.is_empty() {
-                        variant
-                    } else {
-                        join_slash(&variant, &tail.join("/"))
-                    };
-                    let sub_exp = if full == mod_path {
-                        exp_root.clone()
-                    } else {
-                        None
-                    };
-                    for sub in
-                        self.expand_rust_path_attr_targets(full, sub_exp, var_segs, depth + 1)
-                    {
-                        if !expanded.contains(&sub) {
-                            expanded.push(sub);
-                        }
+                    if !out.is_empty() {
+                        return out;
                     }
-                }
-                if !expanded.is_empty() {
-                    return expanded;
                 }
             }
         }
-        vec![SimpleModTarget {
-            mod_path,
-            exp_root,
-            min_attr_seg: leaf_min,
-            has_inline_variant: false,
-        }]
+        vec![SimpleModTarget::leaf(mod_path, exp_root)]
+    }
+
+    /// `expand_rust_path_attr_targets` for the `::` path `rest` below the module directory `dir`.
+    fn expand_below(
+        &self,
+        dir: &str,
+        rest: &str,
+        exp_root: Option<String>,
+    ) -> Vec<SimpleModTarget> {
+        self.expand_rust_path_attr_targets(join_path(dir, rest), exp_root, seg_count(dir), 0)
     }
 
     /// Resolves a Rust glob import prefix (like `inner`, `crate::inner`, `super`, `mycrate`)
     /// directly to all `SimpleModTarget` candidates without recursion, returning multiple entries
     /// when cfg-gated `#[path]` variants exist.
-    pub(super) fn resolve_rust_simple_mod_targets(
+    fn resolve_rust_simple_mod_targets(
         &self,
         file_idx: usize,
         hint: &str,
@@ -1077,127 +1022,60 @@ impl<'a> ResolverCtx<'a> {
         let Some(rctx) = self.rust_contexts[file_idx].as_ref() else {
             return Vec::new();
         };
-        if hint == "crate" || hint.starts_with("crate::") {
-            let rest = hint
-                .strip_prefix("crate")
-                .unwrap_or("")
-                .trim_start_matches("::");
-            let path = join_slash(&rctx.crate_dir, &rest.replace("::", "/"));
-            return self.expand_rust_path_attr_targets(
-                path,
-                rctx.explicit_root_file.clone(),
-                seg_count(&rctx.crate_dir),
-                0,
-            );
+        let root = rctx.explicit_root_file.clone();
+        if let Some(rest) = strip_keyword(hint, "crate") {
+            return self.expand_below(&rctx.crate_dir, rest, root);
         }
-        if hint == "self" || hint.starts_with("self::") {
+        if let Some(rest) = strip_keyword(hint, "self") {
             // Inside an inline module, `self::` refers to a child inline module, not a top-level file.
             if !inline_scope.is_empty() {
                 return Vec::new();
             }
-            let rest = hint
-                .strip_prefix("self")
-                .unwrap_or("")
-                .trim_start_matches("::");
-            let path = join_slash(&rctx.child_mod_dir, &rest.replace("::", "/"));
-            return self.expand_rust_path_attr_targets(
-                path,
-                rctx.explicit_root_file.clone(),
-                seg_count(&rctx.child_mod_dir),
-                0,
-            );
+            return self.expand_below(&rctx.child_mod_dir, rest, root);
         }
-        if hint == "super" || hint.starts_with("super::") {
-            let (super_count, rest) = count_leading_supers(hint);
-            let inline_parts: Vec<&str> =
-                inline_scope.split("::").filter(|s| !s.is_empty()).collect();
-            if super_count <= inline_parts.len() {
+        let (super_count, rest) = count_leading_supers(hint);
+        if super_count > 0 {
+            let inline_depth = inline_scope.split("::").filter(|s| !s.is_empty()).count();
+            if super_count <= inline_depth {
                 return Vec::new();
             }
-            let dir_ups = super_count - inline_parts.len();
-            let norm_path = normalize_module_path(&self.files[file_idx].path, LanguageFamily::Rust);
-            let mut dir_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
-            for _ in 0..dir_ups {
-                dir_segs.pop();
-            }
-            let base_dir = dir_segs.join("/");
-            let path = join_slash(&base_dir, &rest.replace("::", "/"));
-            return self.expand_rust_path_attr_targets(
-                path,
-                rctx.explicit_root_file.clone(),
-                seg_count(&base_dir),
-                0,
-            );
+            let base_dir = module_dir_above(&self.files[file_idx].path, super_count - inline_depth);
+            return self.expand_below(&base_dir, rest, root);
         }
         let clean_hint = hint.strip_prefix("::").unwrap_or(hint);
-        if !hint.starts_with("::") {
-            let (first_seg, rest_segs) = match clean_hint.split_once("::") {
-                Some((f, r)) => (f, r),
-                None => (clean_hint, ""),
-            };
-            let scope_dir = join_slash(&rctx.child_mod_dir, &inline_scope.replace("::", "/"));
+        if clean_hint == hint {
+            let (first_seg, rest_segs) = split_first(clean_hint);
+            let scope_dir = join_path(&rctx.child_mod_dir, inline_scope);
             if let Some(entry) = self.rust_path_attr_entry(file_idx, inline_scope, first_seg) {
+                let mut out = Vec::new();
                 if entry.has_inline_variant {
-                    let mut out = vec![SimpleModTarget {
-                        mod_path: join_slash(&scope_dir, &clean_hint.replace("::", "/")),
-                        exp_root: rctx.explicit_root_file.clone(),
+                    out.push(SimpleModTarget {
+                        mod_path: join_path(&scope_dir, clean_hint),
+                        exp_root: root,
                         min_attr_seg: seg_count(&scope_dir),
                         has_inline_variant: true,
-                    }];
-                    let tail = rest_segs.replace("::", "/");
-                    for v in &entry.file_variants {
-                        for sub in self.expand_rust_path_attr_targets(
-                            join_slash(v, &tail),
-                            None,
-                            seg_count(v),
-                            1,
-                        ) {
-                            if !out.contains(&sub) {
-                                out.push(sub);
-                            }
-                        }
-                    }
-                    return out;
+                    });
                 }
-                let tail = rest_segs.replace("::", "/");
-                let mut out = Vec::new();
-                for m in &entry.file_variants {
-                    let var_segs = seg_count(m);
-                    for sub in
-                        self.expand_rust_path_attr_targets(join_slash(m, &tail), None, var_segs, 1)
-                    {
-                        if !out.contains(&sub) {
-                            out.push(sub);
-                        }
-                    }
+                for variant in &entry.file_variants {
+                    let path = join_path(variant, rest_segs);
+                    let subs =
+                        self.expand_rust_path_attr_targets(path, None, seg_count(variant), 1);
+                    extend_unique(&mut out, subs);
                 }
                 return out;
             }
-            let local = join_slash(&scope_dir, &clean_hint.replace("::", "/"));
+            let local = join_path(&scope_dir, clean_hint);
             if self.rust_module_exists(&local) {
-                return self.expand_rust_path_attr_targets(
-                    local,
-                    rctx.explicit_root_file.clone(),
-                    seg_count(&scope_dir),
-                    0,
-                );
+                return self.expand_rust_path_attr_targets(local, root, seg_count(&scope_dir), 0);
             }
         }
-        let (first, rest) = match clean_hint.split_once("::") {
-            Some((f, r)) => (f, r),
-            None => (clean_hint, ""),
-        };
-        let Some(mapped_src) = self.rust_crates.get(first) else {
-            return Vec::new();
-        };
-        let lib_root = join_slash(mapped_src, "lib.rs");
-        let explicit_lib = if self.by_file_path.contains_key(&lib_root) {
-            Some(lib_root)
-        } else {
-            None
-        };
-        let path = join_slash(mapped_src, &rest.replace("::", "/"));
-        self.expand_rust_path_attr_targets(path, explicit_lib, seg_count(mapped_src), 0)
+        let (first, rest) = split_first(clean_hint);
+        match self.rust_crates.get(first) {
+            Some(mapped_src) => {
+                self.expand_below(mapped_src, rest, self.crate_lib_root(mapped_src))
+            }
+            None => Vec::new(),
+        }
     }
 
     pub(super) fn find_fn_or_binding_in_rust_mod(
