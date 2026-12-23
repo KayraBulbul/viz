@@ -4831,7 +4831,11 @@ fn long_method_chains_do_not_copy_the_receiver_into_every_call() {
         (0..links).fold(String::new(), |s, i| s + &format!("\n  .add('k{i}', {i})"))
     );
     let py = extract(Language::Python, &py);
-    assert!(call_text_len(&py) < 100_000, "{}", call_text_len(&py));
+    assert!(
+        call_text_len(&py) <= py.calls.len() * 512,
+        "{}",
+        call_text_len(&py)
+    );
     let find = |name: &str| py.calls.iter().find(|c| c.callee_name == name).unwrap();
     assert_eq!(find("strip").qualifier.as_deref(), Some("os.path.join(x)"));
     assert_eq!(find("c").qualifier.as_deref(), Some("a.b"));
@@ -4842,7 +4846,11 @@ fn long_method_chains_do_not_copy_the_receiver_into_every_call() {
         (0..links).fold(String::new(), |s, i| s + &format!(".add(\"k{i}\", {i})"))
     );
     let rs = extract(Language::Rust, &rs);
-    assert!(call_text_len(&rs) < 100_000, "{}", call_text_len(&rs));
+    assert!(
+        call_text_len(&rs) <= rs.calls.len() * 512,
+        "{}",
+        call_text_len(&rs)
+    );
     let find = |name: &str| rs.calls.iter().find(|c| c.callee_name == name).unwrap();
     assert_eq!(find("y").raw_target, "self.x.y");
     assert_eq!(find("bar").raw_target, "foo().bar");
@@ -4873,4 +4881,28 @@ fn deeply_nested_functions_cap_the_qualified_name() {
     assert!(longest < 100, "qualified name of {longest} bytes");
     let ids: std::collections::HashSet<_> = graph.nodes.iter().map(|n| &n.id).collect();
     assert_eq!(ids.len(), graph.nodes.len(), "node ids must stay unique");
+}
+
+#[test]
+fn python_long_receiver_keeps_its_import_root_for_resolution() {
+    let dir = TempDir::new().expect("temp dir");
+    let args = (0..20).fold(String::new(), |s, i| s + &format!("'column_{i}': [{i}], "));
+    fs::write(
+        dir.path().join("a.py"),
+        format!(
+            "import pandas as pd\n\nclass Exporter:\n    def to_csv(self): pass\n\n\
+             def long():\n    pd.DataFrame({{{args}}}).to_csv()\n    pd.DataFrame({{}}).to_csv()\n"
+        ),
+    )
+    .expect("write a.py");
+
+    let graph = scan_no_cache(&dir);
+    let long = find_node(&graph, "a.py", "long");
+    let method = find_node(&graph, "a.py", "Exporter.to_csv");
+    assert!(
+        !edges_from(&graph, &long.id)
+            .iter()
+            .any(|(id, _)| *id == method.id),
+        "calls on an external import must not resolve to a project method"
+    );
 }

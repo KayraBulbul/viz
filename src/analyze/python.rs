@@ -9,7 +9,7 @@ use tree_sitter::{Node, Tree};
 /// Enclosing scopes kept in a qualified name, so deep nesting does not make output quadratic.
 const MAX_QUALIFIED_SCOPES: usize = 12;
 
-/// Receiver/target text longer than this is not copied into a call, so long method chains stay linear.
+/// Receiver/target text is cut to this length in a call, so long method chains stay linear.
 const MAX_TARGET_LEN: usize = 256;
 
 pub struct PythonExtractor;
@@ -230,7 +230,8 @@ impl<'a> ExtractCtx<'a> {
                         text(obj, source)
                     }
                 });
-                let qualifier = qualifier.filter(|q| q.len() <= MAX_TARGET_LEN);
+                // Truncate rather than drop: the resolver matches the qualifier's root against imports.
+                let qualifier = qualifier.map(|q| &q[..q.floor_char_boundary(MAX_TARGET_LEN)]);
                 (qualifier, attribute, true)
             }
             _ => return,
