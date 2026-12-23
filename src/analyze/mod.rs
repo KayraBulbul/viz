@@ -197,9 +197,6 @@ pub fn discover_rust_crates(root: &Path, files: &[FileInfo]) -> (RustWorkspaceIn
         let names = content
             .map(|c| parse_cargo_crate_names(&c))
             .unwrap_or_default();
-        if names.is_empty() {
-            continue;
-        }
         let src_dir = if root.join(&dir).join("src").is_dir() {
             join_prefix(&dir, "src")
         } else {

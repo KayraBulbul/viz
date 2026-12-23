@@ -269,6 +269,37 @@ mod tests {
     }
 
     #[test]
+    fn nameless_cargo_toml_invalidates_cache() {
+        let project = TempDir::new().expect("project dir");
+        let cache_dir = TempDir::new().expect("cache dir");
+        let write = |path: &str, text: &str| {
+            let path = project.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).expect("create dir");
+            fs::write(path, text).expect("write file");
+        };
+        write("Cargo.toml", "[package]\nname = \"root\"\n");
+        write("src/lib.rs", "pub fn h() {}\n");
+        write(
+            "tools/src/lib.rs",
+            "pub fn h() {}\nfn m() { crate::h(); }\n",
+        );
+        let opts = ScanOptions {
+            use_cache: true,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+        };
+
+        let first = scan_project(project.path(), &opts).expect("first scan");
+        assert!(first.edges.iter().any(|e| e.callee_id == "ext::crate::h"));
+
+        write("tools/Cargo.toml", "[workspace]\n");
+        let second = scan_project(project.path(), &opts).expect("second scan");
+        assert!(second
+            .edges
+            .iter()
+            .any(|e| e.callee_id == "tools/src/lib.rs::h:1"));
+    }
+
+    #[test]
     fn no_cache_does_not_create_cache_file() {
         let project = TempDir::new().expect("project dir");
         let cache_dir = TempDir::new().expect("cache dir");
