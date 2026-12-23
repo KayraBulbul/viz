@@ -76,277 +76,204 @@ enum PyLookup {
 
 type VisitKey = (usize, String, String);
 
-pub fn resolve_graph(
-    files: &[ExtractedFile],
-    rust_ws: &RustWorkspaceInfo,
-) -> (Vec<Node>, Vec<Edge>, Vec<String>) {
-    let mut nodes: Vec<Node> = Vec::new();
-    let mut indexed: Vec<IndexedNode> = Vec::new();
-    let mut file_nodes: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
-    let mut by_name: HashMap<(LanguageFamily, String), Vec<usize>> = HashMap::new();
-    let mut by_qualified: HashMap<(LanguageFamily, String), Vec<usize>> = HashMap::new();
-    let mut by_container_and_name: HashMap<(LanguageFamily, String, String), Vec<usize>> =
-        HashMap::new();
-    let mut by_module_path: HashMap<(LanguageFamily, String), Vec<usize>> = HashMap::new();
-    let mut by_file_path: HashMap<String, usize> = HashMap::with_capacity(files.len());
-    let mut by_class_name: HashMap<(LanguageFamily, String), Vec<usize>> = HashMap::new();
-    let mut python_packages: HashSet<String> = HashSet::new();
-    let mut go_packages: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    let mut go_dir_files: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut ccpp_by_stem: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut ccpp_by_basename_stem: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut ccpp_by_filename: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut ccpp_known_namespaces: HashSet<String> = HashSet::new();
-    let mut rust_contexts: Vec<Option<RustCrateContext>> = Vec::with_capacity(files.len());
-    let mut rust_aliased_names: HashSet<String> = HashSet::new();
-    let mut used_ids: HashSet<String> = HashSet::new();
+type FileResult = (Vec<Edge>, Vec<Node>, Vec<usize>);
+type EnclosingTable = [(usize, Option<usize>)];
 
-    for (file_idx, file) in files.iter().enumerate() {
-        by_file_path.insert(file.path.clone(), file_idx);
-        let family = file.language.family();
-        if family == LanguageFamily::Rust {
-            for imp in &file.imports {
-                if imp.is_aliased {
-                    rust_aliased_names.insert(imp.local_name.clone());
-                }
-            }
-        } else if family == LanguageFamily::CCpp {
-            let full_stem = strip_extension(&file.path).to_string();
-            ccpp_by_stem.entry(full_stem).or_default().push(file_idx);
-            if let Some(base_stem) = Path::new(&file.path).file_stem().and_then(|s| s.to_str()) {
-                ccpp_by_basename_stem
-                    .entry(base_stem.to_string())
-                    .or_default()
-                    .push(file_idx);
-            }
-            if let Some(fname) = Path::new(&file.path).file_name().and_then(|s| s.to_str()) {
-                ccpp_by_filename
-                    .entry(fname.to_string())
-                    .or_default()
-                    .push(file_idx);
-            }
-            if let Some(namespaces) = file.defined_types.get("__ns__") {
-                for ns in namespaces {
-                    ccpp_known_namespaces.insert(ns.clone());
-                }
-            }
-        }
-    }
+/// Lookup tables that depend only on file paths and file-level facts, not on definitions.
+#[derive(Default)]
+struct PathIndexes {
+    by_file_path: HashMap<String, usize>,
+    by_module_path: HashMap<(LanguageFamily, String), Vec<usize>>,
+    python_packages: HashSet<String>,
+    go_packages: HashMap<(String, String), Vec<usize>>,
+    go_dir_files: HashMap<String, Vec<usize>>,
+    ccpp_by_stem: HashMap<String, Vec<usize>>,
+    ccpp_by_basename_stem: HashMap<String, Vec<usize>>,
+    ccpp_by_filename: HashMap<String, Vec<usize>>,
+    ccpp_known_namespaces: HashSet<String>,
+    rust_contexts: Vec<Option<RustCrateContext>>,
+    rust_aliased_names: HashSet<String>,
+}
 
-    for (file_idx, file) in files.iter().enumerate() {
-        let family = file.language.family();
-
-        if family == LanguageFamily::Python
-            && (file.path == "__init__.py" || file.path.ends_with("/__init__.py"))
-        {
-            let pkg_dir = file
-                .path
-                .strip_suffix("/__init__.py")
-                .unwrap_or("")
-                .to_string();
-            python_packages.insert(pkg_dir);
-        }
-
-        if family == LanguageFamily::Go {
-            let dir = parent_dir(&file.path).to_string();
-            let pkg = file.package_name.clone().unwrap_or_default();
-            go_packages
-                .entry((dir.clone(), pkg))
+impl PathIndexes {
+    fn build(files: &[ExtractedFile], rust_ws: &RustWorkspaceInfo) -> Self {
+        let mut ix = PathIndexes {
+            by_file_path: (files.iter().enumerate())
+                .map(|(i, file)| (file.path.clone(), i))
+                .collect(),
+            ..Default::default()
+        };
+        for (file_idx, file) in files.iter().enumerate() {
+            let path = file.path.as_str();
+            let family = file.language.family();
+            let norm_mod = normalize_module_path(path, family);
+            ix.by_module_path
+                .entry((family, norm_mod))
                 .or_default()
                 .push(file_idx);
-            if !file.path.ends_with("_test.go") && file.package_name.as_deref() != Some("main") {
-                go_dir_files.entry(dir).or_default().push(file_idx);
-            }
-        }
-
-        let rust_ctx = if family == LanguageFamily::Rust {
-            Some(rust_crate_context(
-                &file.path,
-                &rust_ws.manifest_dirs,
-                &by_file_path,
-            ))
-        } else {
-            None
-        };
-        rust_contexts.push(rust_ctx);
-
-        let norm_mod = normalize_module_path(&file.path, family);
-        by_module_path
-            .entry((family, norm_mod))
-            .or_default()
-            .push(file_idx);
-
-        let mut classes_in_file: HashSet<String> = HashSet::new();
-        for cls in file.class_bases.keys() {
-            classes_in_file.insert(cls.clone());
-        }
-
-        let stem = module_stem(&file.path, family);
-        for def in &file.defs {
-            // Reclassify C++ out-of-line namespace functions (`void app::outer() {}`) ONLY when
-            // the full qualified prefix is a known declared `namespace` (and not a class declared
-            // in the same file). Otherwise keep `Method` so macro-decorated classes keep their container.
-            let mut def_kind = def.kind;
-            let mut def_container = def.container.clone();
-            let mut def_mod_scope = def.module_scope.clone();
-            if family == LanguageFamily::CCpp && def_kind == SymbolKind::Method {
-                if let Some(ref cont) = def_container {
-                    let qual_prefix = def
-                        .qualified_name
-                        .rsplit_once("::")
-                        .map(|(p, _)| p)
-                        .unwrap_or("");
-                    let expected_class_scope = qual_prefix
-                        .rsplit_once("::")
-                        .map(|(ns, _)| ns)
-                        .unwrap_or("");
-                    let is_local_or_included_class = ccpp_file_or_headers_declare_class(
-                        file_idx,
-                        expected_class_scope,
-                        cont,
-                        files,
-                        &by_file_path,
-                        &ccpp_by_stem,
-                        &ccpp_by_basename_stem,
-                        &ccpp_by_filename,
-                    );
-                    if !qual_prefix.is_empty()
-                        && ccpp_known_namespaces.contains(qual_prefix)
-                        && !is_local_or_included_class
-                        && def.name != *cont
-                        && def.name != format!("~{cont}")
-                    {
-                        def_kind = SymbolKind::Function;
-                        def_container = None;
-                        def_mod_scope = qual_prefix.to_string();
-                    } else if let Some(ns_cand) = qual_prefix.strip_suffix(&format!("::{cont}")) {
-                        // Out-of-line method `void app::Widget::draw()` inherits its enclosing
-                        // namespace (`app`) for unqualified lookups inside the method body.
-                        let mut cur = ns_cand;
-                        while !cur.is_empty() {
-                            if ccpp_known_namespaces.contains(cur) {
-                                if cur.len() > def_mod_scope.len() {
-                                    def_mod_scope = cur.to_string();
-                                }
-                                break;
-                            }
-                            cur = cur.rsplit_once("::").map(|(p, _)| p).unwrap_or("");
-                        }
+            let mut rust_ctx = None;
+            match family {
+                LanguageFamily::Rust => {
+                    let manifests = &rust_ws.manifest_dirs;
+                    rust_ctx = Some(rust_crate_context(path, manifests, &ix.by_file_path));
+                    let aliased = file.imports.iter().filter(|imp| imp.is_aliased);
+                    ix.rust_aliased_names
+                        .extend(aliased.map(|imp| imp.local_name.clone()));
+                }
+                LanguageFamily::Python => {
+                    if path.rsplit('/').next() == Some("__init__.py") {
+                        ix.python_packages.insert(parent_dir(path).to_string());
                     }
                 }
-            }
-
-            let id = make_unique_id(&file.path, def, &mut used_ids);
-            let idx = indexed.len();
-            nodes.push(Node {
-                id: id.clone(),
-                name: def.name.clone(),
-                qualified_name: def.qualified_name.clone(),
-                kind: def_kind,
-                file: Some(file.path.clone()),
-                line: def.line,
-                end_line: def.end_line,
-                col: def.col,
-                signature: def.signature.clone(),
-                is_entry_point: false,
-                external: false,
-            });
-            indexed.push(IndexedNode {
-                id,
-                file_path: file.path.clone(),
-                file_stem: stem.clone(),
-                qualified_name: def.qualified_name.clone(),
-                container: def_container.clone(),
-                module_scope: def_mod_scope,
-                lexical_parent_range: def.lexical_parent_range,
-                kind: def_kind,
-                line: def.line,
-                col: def.col,
-                is_exported: def.is_exported,
-                is_export_only: def.is_export_only,
-                inner_self_name: def.inner_self_name.clone(),
-                in_anon_wrapper: def.in_anon_wrapper,
-                is_main: def.is_main,
-                start_byte: def.start_byte,
-                end_byte: def.end_byte,
-            });
-            file_nodes[file_idx].push(idx);
-            by_name
-                .entry((family, def.name.clone()))
-                .or_default()
-                .push(idx);
-            if def.lexical_parent_range.is_none() {
-                by_qualified
-                    .entry((family, def.qualified_name.clone()))
-                    .or_default()
-                    .push(idx);
-            }
-            if let Some(ref container) = def_container {
-                if def_kind == SymbolKind::Method {
-                    classes_in_file.insert(container.clone());
-                    by_container_and_name
-                        .entry((family, container.clone(), def.name.clone()))
+                LanguageFamily::Go => {
+                    let dir = parent_dir(path);
+                    ix.go_packages
+                        .entry(go_package_key(file))
                         .or_default()
-                        .push(idx);
+                        .push(file_idx);
+                    if !path.ends_with("_test.go") && file.package_name.as_deref() != Some("main") {
+                        ix.go_dir_files
+                            .entry(dir.to_string())
+                            .or_default()
+                            .push(file_idx);
+                    }
                 }
+                LanguageFamily::CCpp => {
+                    let p = Path::new(path);
+                    let stem = p.file_stem().and_then(|s| s.to_str());
+                    let name = p.file_name().and_then(|s| s.to_str());
+                    for (map, key) in [
+                        (&mut ix.ccpp_by_stem, Some(strip_extension(path))),
+                        (&mut ix.ccpp_by_basename_stem, stem),
+                        (&mut ix.ccpp_by_filename, name),
+                    ] {
+                        if let Some(key) = key {
+                            map.entry(key.to_string()).or_default().push(file_idx);
+                        }
+                    }
+                    let namespaces = file.defined_types.get("__ns__");
+                    ix.ccpp_known_namespaces
+                        .extend(namespaces.into_iter().flatten().cloned());
+                }
+                _ => {}
             }
+            ix.rust_contexts.push(rust_ctx);
         }
+        ix
+    }
+}
 
-        if let Some(top_types) = file.defined_types.get("") {
-            for ty in top_types {
-                if ty != "default" {
-                    classes_in_file.insert(ty.clone());
+fn go_package_key(file: &ExtractedFile) -> (String, String) {
+    let package = file.package_name.clone().unwrap_or_default();
+    (parent_dir(&file.path).to_string(), package)
+}
+
+/// Nodes plus the definition-level indexes built while creating them.
+#[derive(Default)]
+struct DefIndexes {
+    nodes: Vec<Node>,
+    indexed: Vec<IndexedNode>,
+    file_nodes: Vec<Vec<usize>>,
+    by_name: HashMap<(LanguageFamily, String), Vec<usize>>,
+    by_qualified: HashMap<(LanguageFamily, String), Vec<usize>>,
+    by_container_and_name: HashMap<(LanguageFamily, String, String), Vec<usize>>,
+    by_class_name: HashMap<(LanguageFamily, String), Vec<usize>>,
+}
+
+impl DefIndexes {
+    fn build(files: &[ExtractedFile], paths: &PathIndexes) -> Self {
+        let mut ix = DefIndexes {
+            file_nodes: vec![Vec::new(); files.len()],
+            ..Default::default()
+        };
+        let mut used_ids: HashSet<String> = HashSet::new();
+        for (file_idx, file) in files.iter().enumerate() {
+            let family = file.language.family();
+            let stem = module_stem(&file.path, family);
+            let mut classes: HashSet<&str> = file.class_bases.keys().map(String::as_str).collect();
+            for def in &file.defs {
+                let (kind, container, module_scope) = if family == LanguageFamily::CCpp {
+                    reclassify_ccpp_def(def, file_idx, files, paths)
+                } else {
+                    (def.kind, def.container.as_deref(), def.module_scope.clone())
+                };
+                let id = make_unique_id(&file.path, def, &mut used_ids);
+                let idx = ix.indexed.len();
+                ix.nodes.push(Node {
+                    id: id.clone(),
+                    name: def.name.clone(),
+                    qualified_name: def.qualified_name.clone(),
+                    kind,
+                    file: Some(file.path.clone()),
+                    line: def.line,
+                    end_line: def.end_line,
+                    col: def.col,
+                    signature: def.signature.clone(),
+                    is_entry_point: false,
+                    external: false,
+                });
+                ix.indexed.push(IndexedNode {
+                    id,
+                    file_path: file.path.clone(),
+                    file_stem: stem.clone(),
+                    qualified_name: def.qualified_name.clone(),
+                    container: container.map(str::to_string),
+                    module_scope,
+                    lexical_parent_range: def.lexical_parent_range,
+                    kind,
+                    line: def.line,
+                    col: def.col,
+                    is_exported: def.is_exported,
+                    is_export_only: def.is_export_only,
+                    inner_self_name: def.inner_self_name.clone(),
+                    in_anon_wrapper: def.in_anon_wrapper,
+                    is_main: def.is_main,
+                    start_byte: def.start_byte,
+                    end_byte: def.end_byte,
+                });
+                ix.file_nodes[file_idx].push(idx);
+                let name_key = (family, def.name.clone());
+                ix.by_name.entry(name_key).or_default().push(idx);
+                if def.lexical_parent_range.is_none() {
+                    let key = (family, def.qualified_name.clone());
+                    ix.by_qualified.entry(key).or_default().push(idx);
+                }
+                if let (Some(container), SymbolKind::Method) = (container, kind) {
+                    classes.insert(container);
+                    let key = (family, container.to_string(), def.name.clone());
+                    ix.by_container_and_name.entry(key).or_default().push(idx);
                 }
             }
+            let top_types = file.defined_types.get("").into_iter().flatten();
+            classes.extend(top_types.filter(|ty| *ty != "default").map(String::as_str));
+            for class in classes {
+                let key = (family, class.to_string());
+                ix.by_class_name.entry(key).or_default().push(file_idx);
+            }
         }
-        for cls in classes_in_file {
-            by_class_name
-                .entry((family, cls))
-                .or_default()
-                .push(file_idx);
-        }
+        ix
     }
 
-    let file_names: Vec<HashMap<&str, Vec<usize>>> = files
-        .par_iter()
-        .zip(&file_nodes)
-        .map(|(file, nodes)| {
-            let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
-            for (def, &i) in file.defs.iter().zip(nodes) {
-                names.entry(def.name.as_str()).or_default().push(i);
+    /// Adds a synthetic `<module>` entry node to each scripting file with top-level calls.
+    /// Returns the node id per file.
+    fn add_module_nodes(
+        &mut self,
+        files: &[ExtractedFile],
+        enclosing: &[Vec<(usize, Option<usize>)>],
+    ) -> Vec<Option<String>> {
+        let mut ids = vec![None; files.len()];
+        for (file_idx, file) in files.iter().enumerate() {
+            let enclosed =
+                |call: &RawCall| find_enclosing_def(&enclosing[file_idx], call.byte).is_some();
+            if !file.allow_module_entry || file.calls.iter().all(enclosed) {
+                continue;
             }
-            names
-        })
-        .collect();
-    let self_named: Vec<Vec<usize>> = file_nodes
-        .iter()
-        .map(|nodes| {
-            let has_self_name = |&&i: &&usize| indexed[i].inner_self_name.is_some();
-            nodes.iter().filter(has_self_name).copied().collect()
-        })
-        .collect();
-    let enclosing: Vec<Vec<(usize, Option<usize>)>> = file_nodes
-        .par_iter()
-        .map(|nodes| enclosing_table(nodes, &indexed))
-        .collect();
-
-    // Synthetic module entry nodes for scripting languages with top-level calls.
-    let mut module_node_ids: Vec<Option<String>> = vec![None; files.len()];
-    for (file_idx, file) in files.iter().enumerate() {
-        if !file.allow_module_entry {
-            continue;
-        }
-        let has_top_level_call = file
-            .calls
-            .iter()
-            .any(|call| find_enclosing_def(&enclosing[file_idx], call.byte).is_none());
-        if has_top_level_call {
             let id = format!("{}::<module>:1", file.path);
-            let family = file.language.family();
-            nodes.push(Node {
+            let qualified_name = format!("{}::<module>", file.path);
+            self.nodes.push(Node {
                 id: id.clone(),
                 name: "<module>".to_string(),
-                qualified_name: format!("{}::<module>", file.path),
+                qualified_name: qualified_name.clone(),
                 kind: SymbolKind::Function,
                 file: Some(file.path.clone()),
                 line: 1,
@@ -356,11 +283,11 @@ pub fn resolve_graph(
                 is_entry_point: false,
                 external: false,
             });
-            indexed.push(IndexedNode {
+            self.indexed.push(IndexedNode {
                 id: id.clone(),
                 file_path: file.path.clone(),
-                file_stem: module_stem(&file.path, family),
-                qualified_name: format!("{}::<module>", file.path),
+                file_stem: module_stem(&file.path, file.language.family()),
+                qualified_name,
                 container: None,
                 module_scope: String::new(),
                 lexical_parent_range: None,
@@ -375,14 +302,113 @@ pub fn resolve_graph(
                 start_byte: 0,
                 end_byte: usize::MAX,
             });
-            module_node_ids[file_idx] = Some(id);
+            ids[file_idx] = Some(id);
+        }
+        ids
+    }
+}
+
+/// Reclassifies a C++ out-of-line namespace function (`void app::outer() {}`) as a free function
+/// ONLY when the full qualified prefix is a known declared `namespace` (and not a class declared
+/// in the same file). Otherwise it stays a `Method` so macro-decorated classes keep their container.
+fn reclassify_ccpp_def<'a>(
+    def: &'a RawDef,
+    file_idx: usize,
+    files: &[ExtractedFile],
+    paths: &PathIndexes,
+) -> (SymbolKind, Option<&'a str>, String) {
+    let unchanged = (def.kind, def.container.as_deref(), def.module_scope.clone());
+    let (SymbolKind::Method, Some(class)) = (def.kind, def.container.as_deref()) else {
+        return unchanged;
+    };
+    let known = &paths.ccpp_known_namespaces;
+    let qual_prefix = def.qualified_name.rsplit_once("::").map_or("", |(p, _)| p);
+    let is_ctor_or_dtor = def.name == class || def.name.strip_prefix('~') == Some(class);
+    if !qual_prefix.is_empty() && known.contains(qual_prefix) && !is_ctor_or_dtor {
+        let class_scope = qual_prefix.rsplit_once("::").map_or("", |(ns, _)| ns);
+        let declared_here = ccpp_file_or_headers_declare_class(
+            file_idx,
+            class_scope,
+            class,
+            files,
+            &paths.by_file_path,
+            &paths.ccpp_by_stem,
+            &paths.ccpp_by_basename_stem,
+            &paths.ccpp_by_filename,
+        );
+        if !declared_here {
+            return (SymbolKind::Function, None, qual_prefix.to_string());
         }
     }
+    // Out-of-line method `void app::Widget::draw()` inherits its enclosing namespace (`app`)
+    // for unqualified lookups inside the method body.
+    let mut scope = unchanged.2;
+    let mut cur = qual_prefix
+        .strip_suffix(class)
+        .and_then(|p| p.strip_suffix("::"));
+    while let Some(ns) = cur.filter(|ns| !ns.is_empty()) {
+        if known.contains(ns) {
+            if ns.len() > scope.len() {
+                scope = ns.to_string();
+            }
+            break;
+        }
+        cur = Some(ns.rsplit_once("::").map_or("", |(p, _)| p));
+    }
+    (def.kind, def.container.as_deref(), scope)
+}
 
-    // Infer `explicit_root_file` for Rust submodules when both `<crate_dir>/lib.rs` and
-    // `<crate_dir>/main.rs` exist: if a top-level module name is declared exclusively in one
-    // crate root, bind its submodules to that root so `main.rs`'s `#[path]` or items never leak
-    // into `lib.rs` modules (and vice versa).
+/// `a == target` or `a` lies below the directory `target`.
+fn path_covers(norm: &str, target: &str) -> bool {
+    norm.strip_prefix(target)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether a `#[path = ".."]` target relative to the crate root's module directory leads to the
+/// module `norm_file_mod`, either directly or through a nested declaration inside the target dir.
+fn rust_path_attr_owns_file(
+    files: &[ExtractedFile],
+    by_module_path: &HashMap<(LanguageFamily, String), Vec<usize>>,
+    root_dir: &str,
+    attr_path: &str,
+    norm_file_mod: &str,
+) -> bool {
+    let target = resolve_relative_rust_path_attr(root_dir, attr_path);
+    if path_covers(norm_file_mod, &target) {
+        return true;
+    }
+    let Some((parent, _)) = target.rsplit_once('/') else {
+        return false;
+    };
+    let below_root = root_dir.is_empty() || parent.starts_with(&format!("{root_dir}/"));
+    if parent == root_dir || !below_root {
+        return false;
+    }
+    let Some(child) = (norm_file_mod.strip_prefix(parent)).and_then(|r| r.strip_prefix('/')) else {
+        return false;
+    };
+    let child = child.split('/').next().unwrap_or("");
+    let target_files = by_module_path.get(&(LanguageFamily::Rust, target.clone()));
+    target_files.is_some_and(|fs| {
+        let declared = fs.iter().flat_map(|&f| &files[f].declared_mods);
+        declared.filter(|d| d.module_scope.is_empty()).any(|d| {
+            d.name == child
+                || d.path_attrs.iter().any(|a| {
+                    path_covers(norm_file_mod, &resolve_relative_rust_path_attr(parent, a))
+                })
+        })
+    })
+}
+
+/// When a crate directory holds both `lib.rs` and `main.rs`, binds each submodule file to the
+/// root that exclusively declares its top-level module so `main.rs`'s `#[path]` or items never
+/// leak into `lib.rs` modules (and vice versa).
+fn infer_rust_explicit_roots(
+    files: &[ExtractedFile],
+    rust_contexts: &mut [Option<RustCrateContext>],
+    by_file_path: &HashMap<String, usize>,
+    by_module_path: &HashMap<(LanguageFamily, String), Vec<usize>>,
+) {
     for (file_idx, file) in files.iter().enumerate() {
         let Some(rctx) = rust_contexts[file_idx].as_ref() else {
             continue;
@@ -397,195 +423,302 @@ pub fn resolve_graph(
         else {
             continue;
         };
-        let rel = if rctx.crate_dir.is_empty() {
-            file.path.as_str()
-        } else if let Some(stripped) = file.path.strip_prefix(&format!("{}/", rctx.crate_dir)) {
-            stripped
-        } else {
-            continue;
+        let rel = match rctx.crate_dir.as_str() {
+            "" => Some(file.path.as_str()),
+            dir => (file.path.strip_prefix(dir)).and_then(|r| r.strip_prefix('/')),
         };
-        let top_seg = rel.split('/').next().unwrap_or("");
+        let top_seg = rel.and_then(|r| r.split('/').next()).unwrap_or("");
         let top_mod = top_seg.strip_suffix(".rs").unwrap_or(top_seg);
-        if top_mod.is_empty() {
+        if rel.is_none() || top_mod.is_empty() {
             continue;
         }
         let norm_file_mod = normalize_module_path(&file.path, LanguageFamily::Rust);
         let root_owns_file = |root_fidx: usize| -> bool {
-            let root_dir = rust_contexts[root_fidx]
-                .as_ref()
-                .map(|c| c.child_mod_dir.as_str())
-                .unwrap_or("");
-            files[root_fidx].declared_mods.iter().any(|dm| {
-                if !dm.module_scope.is_empty() {
-                    return false;
-                }
-                if dm.name == top_mod && !dm.has_unconditional_path_attr {
-                    return true;
-                }
-                dm.path_attrs.iter().any(|attr_path| {
-                    let target = resolve_relative_rust_path_attr(root_dir, attr_path);
-                    norm_file_mod == target
-                        || norm_file_mod.starts_with(&format!("{target}/"))
-                        || target.rsplit_once('/').is_some_and(|(p, _)| {
-                            p != root_dir
-                                && (root_dir.is_empty() || p.starts_with(&format!("{root_dir}/")))
-                                && norm_file_mod
-                                    .strip_prefix(&format!("{p}/"))
-                                    .and_then(|r| r.split('/').next())
-                                    .is_some_and(|child| {
-                                        by_module_path
-                                            .get(&(LanguageFamily::Rust, target.clone()))
-                                            .is_some_and(|fs| {
-                                                fs.iter().any(|&f| {
-                                                    files[f].declared_mods.iter().any(|d| {
-                                                        d.module_scope.is_empty()
-                                                            && (d.name == child
-                                                                || d.path_attrs.iter().any(|a| {
-                                                                    let t =
-                                                                        resolve_relative_rust_path_attr(
-                                                                            p, a,
-                                                                        );
-                                                                    norm_file_mod == t
-                                                                        || norm_file_mod
-                                                                            .starts_with(&format!(
-                                                                                "{t}/"
-                                                                            ))
-                                                                }))
-                                                    })
-                                                })
-                                            })
-                                    })
-                        })
-                })
+            let root = rust_contexts[root_fidx].as_ref();
+            let root_dir = root.map_or("", |c| c.child_mod_dir.as_str());
+            let declared = files[root_fidx].declared_mods.iter();
+            let mut declares = declared.filter(|dm| dm.module_scope.is_empty());
+            declares.any(|dm| {
+                (dm.name == top_mod && !dm.has_unconditional_path_attr)
+                    || dm.path_attrs.iter().any(|attr| {
+                        rust_path_attr_owns_file(
+                            files,
+                            by_module_path,
+                            root_dir,
+                            attr,
+                            &norm_file_mod,
+                        )
+                    })
             })
         };
-        let in_lib = root_owns_file(lib_fidx);
-        let in_main = root_owns_file(main_fidx);
-        if in_lib && !in_main {
-            if let Some(rc) = rust_contexts[file_idx].as_mut() {
-                rc.explicit_root_file = Some(lib_path);
-            }
-        } else if in_main && !in_lib {
-            if let Some(rc) = rust_contexts[file_idx].as_mut() {
-                rc.explicit_root_file = Some(main_path);
+        let root = match (root_owns_file(lib_fidx), root_owns_file(main_fidx)) {
+            (true, false) => lib_path,
+            (false, true) => main_path,
+            _ => continue,
+        };
+        if let Some(rc) = rust_contexts[file_idx].as_mut() {
+            rc.explicit_root_file = Some(root);
+        }
+    }
+}
+
+/// Resolves the `#[path]` / `#[cfg_attr(..., path = "...")]` variants of one `mod` declaration
+/// (`mod_scope`, `mod_name`) in `file` to existing module paths.
+fn rust_path_attr_entry(
+    file: &ExtractedFile,
+    rctx: &RustCrateContext,
+    mod_scope: &str,
+    mod_name: &str,
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<RustPathAttrEntry> {
+    let file_parent = parent_dir(&file.path);
+    let scope_dir = join_slash(&rctx.child_mod_dir, &mod_scope.replace("::", "/"));
+    let (primary_dir, secondary_dir) = if file_parent == scope_dir {
+        (scope_dir.as_str(), None)
+    } else if mod_scope.is_empty() {
+        (file_parent, Some(scope_dir.as_str()))
+    } else {
+        (scope_dir.as_str(), Some(file_parent))
+    };
+
+    let mut variants: Vec<String> = Vec::new();
+    let mut saw_any_path_attr = false;
+    let mut include_default_fallback = false;
+    let mut has_inline_variant = false;
+    let decls = (file.declared_mods.iter())
+        .filter(|dm| dm.module_scope == mod_scope && dm.name == mod_name);
+    for dm in decls {
+        if dm.is_inline {
+            has_inline_variant = true;
+        } else if dm.path_attrs.is_empty() {
+            include_default_fallback |= saw_any_path_attr || dm.is_cfg_gated;
+        } else {
+            saw_any_path_attr = true;
+            include_default_fallback |= !dm.has_unconditional_path_attr;
+            for attr_path in &dm.path_attrs {
+                let dirs = std::iter::once(primary_dir).chain(secondary_dir);
+                let found = dirs
+                    .map(|dir| resolve_relative_rust_path_attr(dir, attr_path))
+                    .find(|candidate| exists(candidate));
+                if let Some(candidate) = found.filter(|c| !variants.contains(c)) {
+                    variants.push(candidate);
+                }
             }
         }
     }
+    if saw_any_path_attr && include_default_fallback {
+        let default_mod = join_slash(&scope_dir, mod_name);
+        if exists(&default_mod) && !variants.contains(&default_mod) {
+            variants.push(default_mod);
+        }
+    }
+    (!variants.is_empty() || has_inline_variant).then_some(RustPathAttrEntry {
+        file_variants: variants,
+        has_inline_variant,
+    })
+}
 
-    // Precompute all `#[path]` / `#[cfg_attr(..., path = "...")]` module declarations so lookups
-    // in `resolve_rust_absolute_path` and `resolve_rust_simple_mod_targets` are O(1).
-    let mut rust_path_attr_map: HashMap<VisitKey, RustPathAttrEntry> = HashMap::new();
-    let mut rust_path_attr_names: HashSet<String> = HashSet::new();
+/// Precomputes all `mod` declarations carrying path attributes so lookups in
+/// `resolve_rust_absolute_path` and `resolve_rust_simple_mod_targets` are O(1).
+fn build_rust_path_attrs(
+    files: &[ExtractedFile],
+    paths: &PathIndexes,
+) -> (HashMap<VisitKey, RustPathAttrEntry>, HashSet<String>) {
+    let exists = |module_path: &str| {
+        rust_mod_exists_in(&paths.by_module_path, &paths.by_file_path, module_path)
+    };
+    let mut map = HashMap::new();
+    let mut names = HashSet::new();
     for (file_idx, file) in files.iter().enumerate() {
-        let Some(rctx) = rust_contexts[file_idx].as_ref() else {
+        let Some(rctx) = paths.rust_contexts[file_idx].as_ref() else {
             continue;
         };
-        if file.declared_mods.iter().all(|dm| dm.path_attrs.is_empty()) {
-            continue;
-        }
-        let file_parent = Path::new(&file.path)
-            .parent()
-            .and_then(|p| p.to_str())
-            .unwrap_or("");
-        let mut mod_keys: HashSet<(String, String)> = HashSet::new();
-        for dm in &file.declared_mods {
-            if !dm.path_attrs.is_empty() {
-                mod_keys.insert((dm.module_scope.clone(), dm.name.clone()));
-            }
-        }
-        for (mod_scope, mod_name) in mod_keys {
-            let scope_dir = join_slash(&rctx.child_mod_dir, &mod_scope.replace("::", "/"));
-            let (primary_dir, secondary_dir) = if mod_scope.is_empty() && file_parent != scope_dir {
-                (file_parent, Some(scope_dir.as_str()))
-            } else if file_parent != scope_dir {
-                (scope_dir.as_str(), Some(file_parent))
-            } else {
-                (scope_dir.as_str(), None)
-            };
-
-            let mut results = Vec::new();
-            let mut saw_any_path_attr = false;
-            let mut include_default_fallback = false;
-            let mut has_inline_variant = false;
-            for dm in &file.declared_mods {
-                if dm.module_scope != mod_scope || dm.name != mod_name {
-                    continue;
-                }
-                if dm.is_inline {
-                    has_inline_variant = true;
-                    continue;
-                }
-                if dm.path_attrs.is_empty() {
-                    if saw_any_path_attr || dm.is_cfg_gated {
-                        include_default_fallback = true;
-                    }
-                    continue;
-                }
-                saw_any_path_attr = true;
-                if !dm.has_unconditional_path_attr {
-                    include_default_fallback = true;
-                }
-                for attr_path in &dm.path_attrs {
-                    let cand1 = resolve_relative_rust_path_attr(primary_dir, attr_path);
-                    if rust_mod_exists_in(&by_module_path, &by_file_path, &cand1) {
-                        if !results.contains(&cand1) {
-                            results.push(cand1);
-                        }
-                        continue;
-                    }
-                    if let Some(sec) = secondary_dir {
-                        let cand2 = resolve_relative_rust_path_attr(sec, attr_path);
-                        if rust_mod_exists_in(&by_module_path, &by_file_path, &cand2)
-                            && !results.contains(&cand2)
-                        {
-                            results.push(cand2);
-                        }
-                    }
-                }
-            }
-            if saw_any_path_attr && include_default_fallback {
-                let default_mod = join_slash(&scope_dir, &mod_name);
-                if rust_mod_exists_in(&by_module_path, &by_file_path, &default_mod)
-                    && !results.contains(&default_mod)
-                {
-                    results.push(default_mod);
-                }
-            }
-            if !results.is_empty() || has_inline_variant {
-                rust_path_attr_names.insert(mod_name.clone());
-                rust_path_attr_map.insert(
-                    (file_idx, mod_scope, mod_name),
-                    RustPathAttrEntry {
-                        file_variants: results,
-                        has_inline_variant,
-                    },
+        let with_attrs = file
+            .declared_mods
+            .iter()
+            .filter(|dm| !dm.path_attrs.is_empty());
+        let keys: HashSet<(&str, &str)> = with_attrs
+            .map(|dm| (dm.module_scope.as_str(), dm.name.as_str()))
+            .collect();
+        for (mod_scope, mod_name) in keys {
+            if let Some(entry) = rust_path_attr_entry(file, rctx, mod_scope, mod_name, &exists) {
+                names.insert(mod_name.to_string());
+                map.insert(
+                    (file_idx, mod_scope.to_string(), mod_name.to_string()),
+                    entry,
                 );
             }
         }
     }
+    (map, names)
+}
+
+fn external_node(call: &RawCall, id: String, label: String) -> Node {
+    Node {
+        id,
+        name: call.callee_name.clone(),
+        qualified_name: label.clone(),
+        kind: SymbolKind::External,
+        file: None,
+        line: 0,
+        end_line: 0,
+        col: 0,
+        signature: label,
+        is_entry_point: false,
+        external: true,
+    }
+}
+
+/// Resolves every call of one file into deduplicated edges, the external nodes they need, and
+/// the project nodes that were called by a different node (for entry-point detection).
+fn resolve_file_calls(
+    ctx: &ResolverCtx,
+    file_idx: usize,
+    enclosing: &EnclosingTable,
+    module_id: Option<&str>,
+) -> FileResult {
+    let file = &ctx.files[file_idx];
+    let indexed = ctx.indexed;
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut externals: Vec<Node> = Vec::new();
+    let mut called: Vec<usize> = Vec::new();
+    let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::new();
+    let mut seen_external: HashMap<String, usize> = HashMap::new();
+    for call in &file.calls {
+        let (caller_key, caller_id, caller_container, caller_mod_scope) =
+            match find_enclosing_def(enclosing, call.byte) {
+                Some(idx) => {
+                    let info = &indexed[idx];
+                    let container = info.container.as_deref();
+                    (idx, info.id.as_str(), container, info.module_scope.as_str())
+                }
+                None => match module_id {
+                    Some(id) => (usize::MAX, id, None, ""),
+                    None => continue,
+                },
+            };
+
+        let (resolved, known_external_import) =
+            ctx.resolve_call(file_idx, file, call, caller_container, caller_mod_scope);
+        let mut push = |callee_key: usize, callee_id: &str, confidence| {
+            if seen_edges.insert((caller_key, callee_key, call.line, call.col)) {
+                if callee_key != caller_key && callee_key < indexed.len() {
+                    called.push(callee_key);
+                }
+                edges.push(Edge {
+                    caller_id: caller_id.to_string(),
+                    callee_id: callee_id.to_string(),
+                    file: file.path.clone(),
+                    line: call.line,
+                    col: call.col,
+                    confidence,
+                });
+            }
+        };
+
+        if resolved.is_empty() {
+            let label = format_external_label(call, known_external_import);
+            let ext_id = format!("ext::{label}");
+            // Externals are keyed past the project nodes so they never collide with them.
+            let ext_key = *seen_external.entry(ext_id.clone()).or_insert_with(|| {
+                externals.push(external_node(call, ext_id.clone(), label));
+                indexed.len() + externals.len() - 1
+            });
+            push(ext_key, &ext_id, Confidence::External);
+        } else {
+            for (target_idx, confidence) in resolved {
+                push(target_idx, &indexed[target_idx].id, confidence);
+            }
+        }
+    }
+    (edges, externals, called)
+}
+
+/// Nodes called by nothing (or `main`), falling back to exported nodes, then to all of them;
+/// ordered `main` first, then exported, then by position.
+fn entry_point_indices(indexed: &[IndexedNode], has_incoming: &[bool]) -> Vec<usize> {
+    let all = 0..indexed.len();
+    let mut entries: Vec<usize> = (all.clone())
+        .filter(|&i| indexed[i].is_main || !has_incoming[i])
+        .collect();
+    if entries.is_empty() {
+        entries = all.clone().filter(|&i| indexed[i].is_exported).collect();
+    }
+    if entries.is_empty() {
+        entries = all.collect();
+    }
+    entries.sort_by(|&a, &b| {
+        let (ia, ib) = (&indexed[a], &indexed[b]);
+        ib.is_main
+            .cmp(&ia.is_main)
+            .then_with(|| ib.is_exported.cmp(&ia.is_exported))
+            .then_with(|| ia.file_path.cmp(&ib.file_path))
+            .then_with(|| ia.line.cmp(&ib.line))
+            .then_with(|| ia.col.cmp(&ib.col))
+    });
+    entries
+}
+
+pub fn resolve_graph(
+    files: &[ExtractedFile],
+    rust_ws: &RustWorkspaceInfo,
+) -> (Vec<Node>, Vec<Edge>, Vec<String>) {
+    let mut paths = PathIndexes::build(files, rust_ws);
+    infer_rust_explicit_roots(
+        files,
+        &mut paths.rust_contexts,
+        &paths.by_file_path,
+        &paths.by_module_path,
+    );
+    let (rust_path_attr_map, rust_path_attr_names) = build_rust_path_attrs(files, &paths);
+    let mut defs = DefIndexes::build(files, &paths);
+
+    let file_names: Vec<HashMap<&str, Vec<usize>>> = files
+        .par_iter()
+        .zip(&defs.file_nodes)
+        .map(|(file, nodes)| {
+            let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (def, &i) in file.defs.iter().zip(nodes) {
+                names.entry(def.name.as_str()).or_default().push(i);
+            }
+            names
+        })
+        .collect();
+    let self_named: Vec<Vec<usize>> = (defs.file_nodes.iter())
+        .map(|nodes| {
+            let has_self_name = |&&i: &&usize| defs.indexed[i].inner_self_name.is_some();
+            nodes.iter().filter(has_self_name).copied().collect()
+        })
+        .collect();
+    let enclosing: Vec<Vec<(usize, Option<usize>)>> = defs
+        .file_nodes
+        .par_iter()
+        .map(|nodes| enclosing_table(nodes, &defs.indexed))
+        .collect();
+    let module_ids = defs.add_module_nodes(files, &enclosing);
 
     // Each worker thread gets its own context so the memo caches need no locking.
     let make_ctx = || ResolverCtx {
         files,
-        indexed: &indexed,
-        file_nodes: &file_nodes,
+        indexed: &defs.indexed,
+        file_nodes: &defs.file_nodes,
         file_names: &file_names,
         self_named: &self_named,
-        by_name: &by_name,
-        by_qualified: &by_qualified,
-        by_container_and_name: &by_container_and_name,
-        by_module_path: &by_module_path,
-        by_file_path: &by_file_path,
-        by_class_name: &by_class_name,
-        python_packages: &python_packages,
-        go_packages: &go_packages,
-        go_dir_files: &go_dir_files,
+        by_name: &defs.by_name,
+        by_qualified: &defs.by_qualified,
+        by_container_and_name: &defs.by_container_and_name,
+        by_module_path: &paths.by_module_path,
+        by_file_path: &paths.by_file_path,
+        by_class_name: &defs.by_class_name,
+        python_packages: &paths.python_packages,
+        go_packages: &paths.go_packages,
+        go_dir_files: &paths.go_dir_files,
         go_modules: &rust_ws.go_modules,
-        ccpp_by_stem: &ccpp_by_stem,
-        ccpp_by_basename_stem: &ccpp_by_basename_stem,
-        ccpp_by_filename: &ccpp_by_filename,
-        rust_contexts: &rust_contexts,
-        rust_aliased_names: &rust_aliased_names,
+        ccpp_by_stem: &paths.ccpp_by_stem,
+        ccpp_by_basename_stem: &paths.ccpp_by_basename_stem,
+        ccpp_by_filename: &paths.ccpp_by_filename,
+        rust_contexts: &paths.rust_contexts,
+        rust_aliased_names: &paths.rust_aliased_names,
         rust_crates: &rust_ws.crate_srcs,
         rust_path_attr_map: &rust_path_attr_map,
         rust_path_attr_names: &rust_path_attr_names,
@@ -593,86 +726,17 @@ pub fn resolve_graph(
         external_import_cache: RefCell::new(HashMap::new()),
         ccpp_includes_cache: RefCell::new(HashMap::new()),
     };
-
-    let per_file: Vec<(Vec<Edge>, Vec<Node>, Vec<usize>)> = files
-        .par_iter()
-        .enumerate()
-        .map_init(make_ctx, |ctx, (file_idx, file)| {
-            let mut edges: Vec<Edge> = Vec::new();
-            let mut externals: Vec<Node> = Vec::new();
-            // Project nodes called by a different node (used for entry-point detection).
-            let mut called: Vec<usize> = Vec::new();
-            let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::new();
-            let mut seen_external: HashMap<String, usize> = HashMap::new();
-            for call in &file.calls {
-                let enclosing_idx = find_enclosing_def(&enclosing[file_idx], call.byte);
-                let (caller_key, caller_id, caller_container, caller_mod_scope) =
-                    match enclosing_idx {
-                        Some(idx) => (
-                            idx,
-                            &indexed[idx].id,
-                            indexed[idx].container.as_deref(),
-                            indexed[idx].module_scope.as_str(),
-                        ),
-                        None => match &module_node_ids[file_idx] {
-                            Some(mod_id) => (usize::MAX, mod_id, None, ""),
-                            None => continue,
-                        },
-                    };
-
-                let (resolved, known_external_import) =
-                    ctx.resolve_call(file_idx, file, call, caller_container, caller_mod_scope);
-                let mut push = |callee_key: usize, callee_id: &str, confidence| {
-                    if seen_edges.insert((caller_key, callee_key, call.line, call.col)) {
-                        if callee_key != caller_key && callee_key < indexed.len() {
-                            called.push(callee_key);
-                        }
-                        edges.push(Edge {
-                            caller_id: caller_id.clone(),
-                            callee_id: callee_id.to_string(),
-                            file: file.path.clone(),
-                            line: call.line,
-                            col: call.col,
-                            confidence,
-                        });
-                    }
-                };
-
-                if resolved.is_empty() {
-                    let ext_label = format_external_label(call, known_external_import);
-                    let ext_id = format!("ext::{ext_label}");
-                    // Externals are keyed past the project nodes so they never collide with them.
-                    let next_key = indexed.len() + externals.len();
-                    let ext_key = *seen_external.entry(ext_id.clone()).or_insert(next_key);
-                    if ext_key == next_key {
-                        externals.push(Node {
-                            id: ext_id.clone(),
-                            name: call.callee_name.clone(),
-                            qualified_name: ext_label.clone(),
-                            kind: SymbolKind::External,
-                            file: None,
-                            line: 0,
-                            end_line: 0,
-                            col: 0,
-                            signature: ext_label,
-                            is_entry_point: false,
-                            external: true,
-                        });
-                    }
-                    push(ext_key, &ext_id, Confidence::External);
-                } else {
-                    for (target_idx, confidence) in resolved {
-                        push(target_idx, &indexed[target_idx].id, confidence);
-                    }
-                }
-            }
-            (edges, externals, called)
+    let per_file: Vec<FileResult> = (0..files.len())
+        .into_par_iter()
+        .map_init(make_ctx, |ctx, file_idx| {
+            let module_id = module_ids[file_idx].as_deref();
+            resolve_file_calls(ctx, file_idx, &enclosing[file_idx], module_id)
         })
         .collect();
 
     let mut external_nodes: BTreeMap<String, Node> = BTreeMap::new();
     let mut edges: Vec<Edge> = Vec::new();
-    let mut has_incoming = vec![false; indexed.len()];
+    let mut has_incoming = vec![false; defs.indexed.len()];
     for (file_edges, file_externals, called) in per_file {
         edges.extend(file_edges);
         for idx in called {
@@ -689,47 +753,13 @@ pub fn resolve_graph(
     }
     edges.par_sort_unstable_by(|a, b| sort_key(a).cmp(&sort_key(b)));
 
-    // Entry-point detection over non-external project nodes.
-    let mut entry_indices: Vec<usize> = Vec::new();
-    for (idx, info) in indexed.iter().enumerate() {
-        if info.is_main || !has_incoming[idx] {
-            entry_indices.push(idx);
-        }
-    }
-
-    if entry_indices.is_empty() && !indexed.is_empty() {
-        let exported: Vec<usize> = indexed
-            .iter()
-            .enumerate()
-            .filter(|(_, info)| info.is_exported)
-            .map(|(i, _)| i)
-            .collect();
-        if !exported.is_empty() {
-            entry_indices = exported;
-        } else {
-            entry_indices = (0..indexed.len()).collect();
-        }
-    }
-
-    entry_indices.sort_by(|&a, &b| {
-        let ia = &indexed[a];
-        let ib = &indexed[b];
-        ib.is_main
-            .cmp(&ia.is_main)
-            .then_with(|| ib.is_exported.cmp(&ia.is_exported))
-            .then_with(|| ia.file_path.cmp(&ib.file_path))
-            .then_with(|| ia.line.cmp(&ib.line))
-            .then_with(|| ia.col.cmp(&ib.col))
-    });
-
-    let mut entry_points: Vec<String> = Vec::with_capacity(entry_indices.len());
-    for idx in entry_indices {
+    let mut nodes = std::mem::take(&mut defs.nodes);
+    let mut entry_points = Vec::new();
+    for idx in entry_point_indices(&defs.indexed, &has_incoming) {
         nodes[idx].is_entry_point = true;
         entry_points.push(nodes[idx].id.clone());
     }
-
     nodes.extend(external_nodes.into_values());
-
     (nodes, edges, entry_points)
 }
 
