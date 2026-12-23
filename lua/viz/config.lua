@@ -44,99 +44,65 @@ local function clamp(val, lo, hi, fallback)
   if type(val) ~= "number" or val ~= val then
     return fallback
   end
-  if val < lo then
-    return lo
-  end
-  if val > hi then
-    return hi
-  end
-  return val
+  return math.min(math.max(val, lo), hi)
+end
+
+local function positive_or(val, fallback)
+  return type(val) == "number" and val > 0 and val or fallback
 end
 
 local function sanitize(cfg)
-  if type(cfg.cache) ~= "boolean" then
-    cfg.cache = M.defaults.cache
+  local d = M.defaults
+  for _, key in ipairs({ "cache", "show_external", "lsp" }) do
+    if type(cfg[key]) ~= "boolean" then
+      cfg[key] = d[key]
+    end
   end
-  if type(cfg.show_external) ~= "boolean" then
-    cfg.show_external = M.defaults.show_external
-  end
-  if type(cfg.lsp) ~= "boolean" then
-    cfg.lsp = M.defaults.lsp
-  end
-  cfg.lsp_timeout_ms = clamp(cfg.lsp_timeout_ms, 50, 30000, M.defaults.lsp_timeout_ms)
-  cfg.scan_timeout_ms = clamp(cfg.scan_timeout_ms, 500, 300000, M.defaults.scan_timeout_ms)
+  cfg.lsp_timeout_ms = clamp(cfg.lsp_timeout_ms, 50, 30000, d.lsp_timeout_ms)
+  cfg.scan_timeout_ms = clamp(cfg.scan_timeout_ms, 500, 300000, d.scan_timeout_ms)
 
-  if type(cfg.root_markers) ~= "table" then
-    cfg.root_markers = vim.deepcopy(M.defaults.root_markers)
-  else
-    local valid_markers = {}
-    for _, m in ipairs(cfg.root_markers) do
-      if type(m) == "string" and m ~= "" then
-        valid_markers[#valid_markers + 1] = m
-      end
-    end
-    if #valid_markers == 0 then
-      cfg.root_markers = vim.deepcopy(M.defaults.root_markers)
-    else
-      cfg.root_markers = valid_markers
+  local markers = {}
+  for _, m in ipairs(type(cfg.root_markers) == "table" and cfg.root_markers or {}) do
+    if type(m) == "string" and m ~= "" then
+      markers[#markers + 1] = m
     end
   end
+  cfg.root_markers = #markers > 0 and markers or vim.deepcopy(d.root_markers)
 
   if type(cfg.window) ~= "table" then
-    cfg.window = vim.deepcopy(M.defaults.window)
+    cfg.window = vim.deepcopy(d.window)
   end
-  if type(cfg.window.width) ~= "number" or cfg.window.width <= 0 or cfg.window.width ~= cfg.window.width then
-    cfg.window.width = M.defaults.window.width
-  end
-  if type(cfg.window.height) ~= "number" or cfg.window.height <= 0 or cfg.window.height ~= cfg.window.height then
-    cfg.window.height = M.defaults.window.height
-  end
-  cfg.window.tree_ratio = clamp(cfg.window.tree_ratio, 0.15, 0.85, M.defaults.window.tree_ratio)
+  cfg.window.width = positive_or(cfg.window.width, d.window.width)
+  cfg.window.height = positive_or(cfg.window.height, d.window.height)
+  cfg.window.tree_ratio = clamp(cfg.window.tree_ratio, 0.15, 0.85, d.window.tree_ratio)
 
   if type(cfg.keymaps) ~= "table" then
-    cfg.keymaps = vim.deepcopy(M.defaults.keymaps)
+    cfg.keymaps = vim.deepcopy(d.keymaps)
   end
-
   return cfg
 end
 
 function M.setup(opts)
   local user_opts = type(opts) == "table" and opts or {}
-  local merged = vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), user_opts)
-  active = sanitize(merged)
+  active = sanitize(vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), user_opts))
   return active
 end
 
 function M.get()
-  if not active then
-    active = vim.deepcopy(M.defaults)
-  end
+  active = active or vim.deepcopy(M.defaults)
   return active
 end
 
-function M.plugin_root()
-  local info = debug.getinfo(1, "S")
-  local src = info and info.source or ""
-  if src:sub(1, 1) == "@" then
-    src = src:sub(2)
-  end
-  if src == "" then
-    return nil
-  end
-  local real = uv.fs_realpath(src) or vim.fs.normalize(vim.fn.fnamemodify(src, ":p"))
-  -- <plugin_root>/lua/viz/config.lua -> <plugin_root>
-  local dir = vim.fs.dirname(real)
-  dir = vim.fs.dirname(dir)
-  dir = vim.fs.dirname(dir)
-  return dir
+-- <plugin_root>/lua/viz/config.lua -> <plugin_root>
+local function plugin_root()
+  local src = debug.getinfo(1, "S").source:gsub("^@", "")
+  return vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(uv.fs_realpath(src) or vim.fs.normalize(src))))
 end
 
 local function expand_leading_tilde(path)
-  if path == "~" or path:sub(1, 2) == "~/" then
-    local home = uv.os_homedir()
-    if home and home ~= "" then
-      return home .. path:sub(2)
-    end
+  local home = uv.os_homedir()
+  if home and home ~= "" and (path == "~" or path:sub(1, 2) == "~/") then
+    return home .. path:sub(2)
   end
   return path
 end
@@ -148,31 +114,22 @@ function M.resolve_bin(cfg)
       return nil, "configured viz binary must be a string"
     end
     local expanded = expand_leading_tilde(cfg.bin)
-    if vim.fn.executable(expanded) == 1 then
-      local exe = vim.fn.exepath(expanded)
-      return (exe ~= "" and exe) or expanded, nil
+    local exe = vim.fn.exepath(expanded)
+    if exe ~= "" then
+      return exe
     end
     return nil, "configured viz binary is not executable: " .. expanded
   end
 
-  if vim.fn.executable("viz") == 1 then
-    local exe = vim.fn.exepath("viz")
-    if exe ~= "" then
-      return exe, nil
-    end
-    return "viz", nil
+  local exe = vim.fn.exepath("viz")
+  if exe ~= "" then
+    return exe
   end
 
-  local root = M.plugin_root()
-  if root then
-    local candidates = {
-      root .. "/target/release/viz",
-      root .. "/target/debug/viz",
-    }
-    for _, path in ipairs(candidates) do
-      if vim.fn.executable(path) == 1 then
-        return path, nil
-      end
+  local root = plugin_root()
+  for _, path in ipairs({ root .. "/target/release/viz", root .. "/target/debug/viz" }) do
+    if vim.fn.executable(path) == 1 then
+      return path
     end
   end
 
