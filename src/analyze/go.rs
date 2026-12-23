@@ -10,28 +10,11 @@ pub struct GoExtractor;
 
 const MAX_QUALIFIED_SCOPES: usize = 12;
 
+#[rustfmt::skip]
 const PRIMITIVE_TYPES: [&str; 21] = [
-    "bool",
-    "byte",
-    "complex64",
-    "complex128",
-    "error",
-    "float32",
-    "float64",
-    "int",
-    "int8",
-    "int16",
-    "int32",
-    "int64",
-    "rune",
-    "string",
-    "uint",
-    "uint8",
-    "uint16",
-    "uint32",
-    "uint64",
-    "uintptr",
-    "any",
+    "bool", "byte", "complex64", "complex128", "error", "float32", "float64", "int", "int8",
+    "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64",
+    "uintptr", "any",
 ];
 
 /// `(receiver_var_name, receiver_type_name)` of a method declaration.
@@ -68,14 +51,14 @@ impl LanguageExtractor for GoExtractor {
         while let Some(event) = ctx.stack.pop() {
             match event {
                 Walk::Enter(node) => ctx.handle_node(node),
-                Walk::Leave { scope, recv } => {
-                    ctx.fn_ranges.pop();
-                    if scope {
-                        ctx.scopes.pop();
-                    }
-                    if recv {
-                        ctx.recv_stack.pop();
-                    }
+                Walk::Leave {
+                    scopes,
+                    recvs,
+                    fn_ranges,
+                } => {
+                    ctx.scopes.truncate(scopes);
+                    ctx.recv_stack.truncate(recvs);
+                    ctx.fn_ranges.truncate(fn_ranges);
                 }
             }
         }
@@ -85,10 +68,11 @@ impl LanguageExtractor for GoExtractor {
 
 enum Walk<'a> {
     Enter(Node<'a>),
-    /// Closes a function frame opened by `enter_fn`.
+    /// Closes a function frame opened by `enter_fn`: restores the stack lengths recorded then.
     Leave {
-        scope: bool,
-        recv: bool,
+        scopes: usize,
+        recvs: usize,
+        fn_ranges: usize,
     },
 }
 
@@ -116,25 +100,23 @@ impl<'a> ExtractCtx<'a> {
         self.stack[base..].reverse();
     }
 
-    /// Descends into a function body. `scope` and `recv` are only pushed (and popped again on
-    /// `Leave`) when given: closures inherit both from their enclosing declaration.
-    fn enter_fn(&mut self, node: Node<'a>, scope: Option<String>, recv: Option<Option<Recv>>) {
-        self.fn_ranges.push((node.start_byte(), node.end_byte()));
+    /// Descends into a function body. Whatever the caller pushes onto `scopes` and `recv_stack`
+    /// afterwards is popped again on `Leave`; closures push neither and inherit both.
+    fn enter_fn(&mut self, node: Node<'a>) {
         self.stack.push(Walk::Leave {
-            scope: scope.is_some(),
-            recv: recv.is_some(),
+            scopes: self.scopes.len(),
+            recvs: self.recv_stack.len(),
+            fn_ranges: self.fn_ranges.len(),
         });
-        self.scopes.extend(scope);
-        self.recv_stack.extend(recv);
+        self.fn_ranges.push((node.start_byte(), node.end_byte()));
         self.push_children(node);
     }
 
     fn handle_node(&mut self, node: Node<'a>) {
         match node.kind() {
             "package_clause" => {
-                let mut cursor = node.walk();
-                let ident = node
-                    .named_children(&mut cursor)
+                let ident = named_children(node)
+                    .into_iter()
                     .find(|c| c.kind() == "package_identifier");
                 if let Some(pkg) = ident
                     .map(|c| text(c, self.source))
@@ -147,7 +129,7 @@ impl<'a> ExtractCtx<'a> {
             "import_spec" => return self.record_import_spec(node),
             "function_declaration" | "method_declaration" => return self.handle_func_decl(node),
             "short_var_declaration" | "var_spec" if self.handle_var_func_literal(node) => return,
-            "func_literal" => return self.enter_fn(node, None, None),
+            "func_literal" => return self.enter_fn(node),
             "type_spec" => self.record_type_spec(node),
             "call_expression" => self.record_call_expression(node),
             "type_conversion_expression" => self.record_generic_conversion_call(node),
@@ -157,13 +139,13 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn record_import_spec(&mut self, node: Node<'a>) {
-        let Some(path_node) = node.child_by_field_name("path") else {
+        let Some(path) = node
+            .child_by_field_name("path")
+            .map(|p| strip_go_quotes(node_text(p, self.source)))
+            .filter(|p| !p.is_empty())
+        else {
             return;
         };
-        let path = strip_go_quotes(node_text(path_node, self.source));
-        if path.is_empty() {
-            return;
-        }
         let alias = node
             .child_by_field_name("name")
             .map(|n| text(n, self.source))
@@ -209,24 +191,18 @@ impl<'a> ExtractCtx<'a> {
         else {
             return;
         };
-        let mut cursor = struct_type.walk();
-        let lists = struct_type
-            .named_children(&mut cursor)
+        let lists = named_children(struct_type)
+            .into_iter()
             .filter(|c| c.kind() == "field_declaration_list");
-        for list in lists {
-            let mut cursor = list.walk();
-            let bases = list
-                .named_children(&mut cursor)
-                .filter(|f| {
-                    f.kind() == "field_declaration" && f.child_by_field_name("name").is_none()
-                })
-                .filter_map(|f| f.child_by_field_name("type"))
-                .filter_map(|t| go_type_name(t, self.source, true))
-                .filter(|base| base != name);
-            for base in bases {
-                let class_bases = self.out.class_bases.entry(name.to_string());
-                class_bases.or_default().push(base);
-            }
+        let bases = lists
+            .flat_map(named_children)
+            .filter(|f| f.kind() == "field_declaration" && f.child_by_field_name("name").is_none())
+            .filter_map(|f| f.child_by_field_name("type"))
+            .filter_map(|t| go_type_name(t, self.source, true))
+            .filter(|base| base != name);
+        for base in bases {
+            let class_bases = self.out.class_bases.entry(name.to_string());
+            class_bases.or_default().push(base);
         }
     }
 
@@ -259,7 +235,9 @@ impl<'a> ExtractCtx<'a> {
             }
             None => name.to_string(),
         };
-        self.enter_fn(node, Some(scope), Some(recv));
+        self.enter_fn(node);
+        self.scopes.push(scope);
+        self.recv_stack.push(recv);
     }
 
     /// Matches a single `f := func(...) { ... }` or `var f = func(...) { ... }`.
@@ -282,7 +260,8 @@ impl<'a> ExtractCtx<'a> {
         }
         let container = self.current_recv().map(|(_, ty)| ty.clone());
         self.push_def(node, val, name, SymbolKind::Function, container);
-        self.enter_fn(val, Some(name.to_string()), None);
+        self.enter_fn(val);
+        self.scopes.push(name.to_string());
         true
     }
 
@@ -296,25 +275,18 @@ impl<'a> ExtractCtx<'a> {
                 let Some(field) = func.child_by_field_name("field") else {
                     return;
                 };
+                let name = text(field, self.source);
                 let qualifier = func
                     .child_by_field_name("operand")
                     .and_then(|o| extract_go_qualifier(o, self.source));
-                let name = text(field, self.source);
-                let Some(qualifier) = qualifier else {
-                    return self.push_call(node, field, None, format!(".{name}"), true);
-                };
-                let raw_target = format!("{qualifier}.{name}");
+                let raw_target = format!("{}.{name}", qualifier.as_deref().unwrap_or(""));
                 // `s.helper()` on the current method's receiver variable resolves via `self`.
-                let on_receiver = self
-                    .current_recv()
-                    .and_then(|(var, _)| var.as_deref())
-                    .is_some_and(|var| var == qualifier);
-                let qualifier = if on_receiver {
-                    "self".into()
-                } else {
-                    qualifier
+                let receiver = self.current_recv().and_then(|(var, _)| var.as_deref());
+                let qualifier = match qualifier {
+                    Some(q) if receiver == Some(&q) => Some("self".into()),
+                    q => q,
                 };
-                self.push_call(node, field, Some(qualifier), raw_target, true);
+                self.push_call(node, field, qualifier, raw_target, true);
             }
             _ => {}
         }
@@ -445,6 +417,10 @@ fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     node_text(node, source).trim()
 }
 
+fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
+    node.named_children(&mut node.walk()).collect()
+}
+
 /// Text of a declaration's `name` field, if non-empty.
 fn decl_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     let name = text(node.child_by_field_name("name")?, source);
@@ -476,10 +452,8 @@ fn unwrap_go_callee(mut node: Node<'_>) -> Node<'_> {
                 .or_else(|| node.named_child(0)),
             _ => None,
         };
-        match inner {
-            Some(inner) => node = inner,
-            None => break,
-        }
+        let Some(inner) = inner else { break };
+        node = inner;
     }
     node
 }
@@ -507,9 +481,8 @@ fn extract_go_qualifier(root: Node<'_>, source: &str) -> Option<String> {
 }
 
 fn extract_go_receiver(recv_list: Node<'_>, source: &str) -> Option<Recv> {
-    let mut cursor = recv_list.walk();
-    let param = recv_list
-        .named_children(&mut cursor)
+    let param = named_children(recv_list)
+        .into_iter()
         .find(|c| c.kind() == "parameter_declaration")?;
     let var_name = param
         .child_by_field_name("name")
