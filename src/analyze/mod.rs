@@ -138,16 +138,15 @@ pub fn analyze_files(
         .par_iter()
         .map(|file| parse_single_file(root, file))
         .collect();
-    // Oversized files are skipped for good, but a read or parse failure may be transient.
-    let complete = files
-        .iter()
-        .zip(&results)
-        .all(|(file, result)| result.is_ok() || file.size > MAX_FILE_BYTES);
+    let mut complete = true;
     let mut extracted = Vec::with_capacity(results.len());
     for result in results {
         match result {
             Ok(file) => extracted.push(file),
-            Err(msg) => warn(msg),
+            Err((transient, msg)) => {
+                complete &= !transient;
+                warn(msg);
+            }
         }
     }
 
@@ -340,33 +339,48 @@ fn parse_cargo_crate_names(content: &str) -> Vec<String> {
     names
 }
 
-/// Reads a file as text. Invalid UTF-8 bytes (Latin-1 comments in old C/C++) become `?`, one per
+/// Reads a file as text. Invalid UTF-8 bytes (Latin-1 text in old C/C++) become `_`, one per
 /// byte, so offsets, lines and columns stay unchanged; valid UTF-8 is not copied.
 fn read_source(path: &Path) -> io::Result<String> {
     String::from_utf8(fs::read(path)?).or_else(|err| {
         let mut bytes = err.into_bytes();
+        // Binary data (video named `.ts`, UTF-16 text) is not source: skip it as before.
+        if bytes.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ));
+        }
         let mut at = 0;
         while let Err(e) = std::str::from_utf8(&bytes[at..]) {
             let start = at + e.valid_up_to();
             at = e.error_len().map_or(bytes.len(), |len| start + len);
-            bytes[start..at].fill(b'?');
+            bytes[start..at].fill(b'_');
         }
         String::from_utf8(bytes).map_err(io::Error::other)
     })
 }
 
-fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, String> {
-    let extractor =
-        extractor_for(file.language).ok_or_else(|| format!("no extractor for {}", file.path))?;
+/// Parses one file. The error is `(transient, warning)`: a transient failure (unreadable file,
+/// parser failure) may succeed next time, so the scan must not be cached; an oversized or
+/// binary file is skipped the same way every time.
+fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, (bool, String)> {
+    let extractor = extractor_for(file.language)
+        .ok_or_else(|| (false, format!("no extractor for {}", file.path)))?;
     if file.size > MAX_FILE_BYTES {
-        return Err(format!(
-            "skipping '{}' ({} bytes exceeds {} byte limit)",
-            file.path, file.size, MAX_FILE_BYTES
+        return Err((
+            false,
+            format!(
+                "skipping '{}' ({} bytes exceeds {} byte limit)",
+                file.path, file.size, MAX_FILE_BYTES
+            ),
         ));
     }
 
-    let source = read_source(&root.join(&file.path))
-        .map_err(|err| format!("cannot read '{}': {err}", file.path))?;
+    let source = read_source(&root.join(&file.path)).map_err(|err| {
+        let transient = err.kind() != io::ErrorKind::InvalidData;
+        (transient, format!("cannot read '{}': {err}", file.path))
+    })?;
 
     let mut parser = Parser::new();
     let is_cpp = file.language == Language::Cpp;
@@ -376,7 +390,7 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, Stri
             return Ok(ext);
         }
         if is_cpp {
-            return Err(format!("tree-sitter failed to parse '{}'", file.path));
+            return Err((true, format!("tree-sitter failed to parse '{}'", file.path)));
         }
     }
 
@@ -384,11 +398,12 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, Stri
         .set_language(&extractor.ts_language())
         .map_err(|err| {
             let language = file.language.as_str();
-            format!("cannot load {language} grammar for '{}': {err}", file.path)
+            let msg = format!("cannot load {language} grammar for '{}': {err}", file.path);
+            (true, msg)
         })?;
     let tree = parser
         .parse(&source, None)
-        .ok_or_else(|| format!("tree-sitter failed to parse '{}'", file.path))?;
+        .ok_or_else(|| (true, format!("tree-sitter failed to parse '{}'", file.path)))?;
 
     // `.h` headers that didn't trip the C++ heuristic may still fail C parsing (e.g. macros,
     // templates, or C++ syntax); fall back to C++ when C++ parses with fewer errors.

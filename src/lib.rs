@@ -303,7 +303,7 @@ mod tests {
     fn non_utf8_bytes_do_not_drop_the_file_or_shift_positions() {
         let project = TempDir::new().expect("project dir");
         let src =
-            b"/* J\xf6rg */ int helper(void) { return 1; }\nint main(void) { return helper(); }\n";
+            b"/* J\xf6rg */ int helper(void) { return 1; }\nint main(void) { return helper(); }\nint gr\xf6e(void) { return 0; }\n";
         fs::write(project.path().join("x.c"), src).expect("write x.c");
         let opts = ScanOptions {
             use_cache: false,
@@ -316,8 +316,30 @@ mod tests {
             .iter()
             .map(|n| (&*n.name, n.line, n.col))
             .collect();
-        assert_eq!(pos, [("helper", 1, 12), ("main", 2, 1)]);
+        assert_eq!(pos, [("helper", 1, 12), ("main", 2, 1), ("gr_e", 3, 1)]);
         assert!(graph.edges.iter().any(|e| e.callee_id == "x.c::helper:1"));
+    }
+
+    #[test]
+    fn binary_file_is_skipped_and_the_scan_stays_cacheable() {
+        let project = TempDir::new().expect("project dir");
+        let cache_dir = TempDir::new().expect("cache dir");
+        fs::write(
+            project.path().join("video.ts"),
+            b"\xff\0\nfunction f() {}\n",
+        )
+        .expect("write video.ts");
+        let opts = ScanOptions {
+            use_cache: true,
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+        };
+
+        assert!(scan_project(project.path(), &opts)
+            .unwrap()
+            .nodes
+            .is_empty());
+        let canonical = project.path().canonicalize().expect("canonicalize");
+        assert!(cache::cache_path_for(&canonical, cache_dir.path()).exists());
     }
 
     #[test]
