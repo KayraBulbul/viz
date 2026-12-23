@@ -223,151 +223,71 @@ pub(crate) fn rust_crate_context(
     manifest_dirs: &HashSet<String>,
     all_files: &HashMap<String, usize>,
 ) -> RustCrateContext {
-    // Find nearest Cargo.toml manifest directory, or infer crate root from `/src/` when no Cargo.toml exists.
-    let manifest_dir = find_nearest_manifest_dir(file_path, manifest_dirs).unwrap_or_else(|| {
-        if let Some(pos) = file_path.rfind("/src/") {
-            file_path[..pos].to_string()
-        } else {
-            String::new()
-        }
-    });
+    // Nearest Cargo.toml directory, or infer the crate root from `/src/` when there is none.
+    let manifest_dir = Path::new(file_path)
+        .ancestors()
+        .skip(1)
+        .filter_map(Path::to_str)
+        .find(|dir| manifest_dirs.contains(*dir))
+        .unwrap_or_else(|| file_path.rfind("/src/").map_or("", |pos| &file_path[..pos]));
+    let rel = file_path
+        .strip_prefix(manifest_dir)
+        .and_then(|rel| rel.strip_prefix('/'))
+        .unwrap_or(file_path);
 
-    let rel = if manifest_dir.is_empty() {
-        file_path
-    } else {
-        file_path
-            .strip_prefix(&format!("{manifest_dir}/"))
-            .unwrap_or(file_path)
-    };
-
-    // 1. `build.rs` directly beside Cargo.toml (NEVER `src/cmd/build.rs` or `src/build.rs`).
+    // `build.rs` directly beside Cargo.toml (NEVER `src/cmd/build.rs` or `src/build.rs`).
     if rel == "build.rs" {
-        return RustCrateContext {
-            crate_dir: manifest_dir.clone(),
-            explicit_root_file: Some(file_path.to_string()),
-            is_crate_root_file: true,
-            child_mod_dir: manifest_dir,
+        return crate_context(manifest_dir.to_string(), Some(file_path), file_path);
+    }
+
+    // `src/bin`, `tests`, `examples` and `benches` directly under the manifest directory.
+    let target = ["src/bin", "tests", "examples", "benches"]
+        .into_iter()
+        .find_map(|dir| Some((dir, rel.strip_prefix(dir)?.strip_prefix('/')?)));
+    if let Some((dir, after)) = target {
+        let base_dir = join_prefix(manifest_dir, dir);
+        // A single file is its own crate root; `<dir>/<name>/main.rs` roots a multi-file target.
+        let Some((name, _)) = after.split_once('/') else {
+            return crate_context(base_dir, Some(file_path), file_path);
         };
+        let sub_dir = format!("{base_dir}/{name}");
+        let main_rs = format!("{sub_dir}/main.rs");
+        if all_files.contains_key(&main_rs) {
+            return crate_context(sub_dir, Some(&main_rs), file_path);
+        }
+        // Shared helper module such as `tests/common/mod.rs`.
+        return crate_context(base_dir, None, file_path);
     }
 
-    // 2. `src/bin/...` directly under the manifest directory.
-    if let Some(after) = rel.strip_prefix("src/bin/") {
-        let parts: Vec<&str> = after.split('/').collect();
-        let bin_dir = join_prefix(&manifest_dir, "src/bin");
-        if parts.len() == 1 {
-            return RustCrateContext {
-                crate_dir: bin_dir.clone(),
-                explicit_root_file: Some(file_path.to_string()),
-                is_crate_root_file: true,
-                child_mod_dir: bin_dir,
-            };
-        }
-        let tool_dir = format!("{bin_dir}/{}", parts[0]);
-        let root_file = format!("{tool_dir}/main.rs");
-        if all_files.contains_key(&root_file) {
-            let is_root = file_path == root_file;
-            let child_dir = if is_root {
-                tool_dir.clone()
-            } else {
-                rust_non_root_child_dir(file_path)
-            };
-            return RustCrateContext {
-                crate_dir: tool_dir,
-                explicit_root_file: Some(root_file),
-                is_crate_root_file: is_root,
-                child_mod_dir: child_dir,
-            };
-        }
-        // Shared helper module directory under `src/bin/`, e.g. `src/bin/common/{mod,a,b}.rs`.
-        return RustCrateContext {
-            crate_dir: bin_dir,
-            explicit_root_file: None,
-            is_crate_root_file: false,
-            child_mod_dir: rust_non_root_child_dir(file_path),
-        };
-    }
-
-    // 3. `tests/`, `examples/`, `benches/` directly under the manifest directory (NEVER inside `src/`).
-    for target_kind in ["tests", "examples", "benches"] {
-        let prefix_marker = format!("{target_kind}/");
-        if let Some(after) = rel.strip_prefix(&prefix_marker) {
-            let parts: Vec<&str> = after.split('/').collect();
-            let base_dir = join_prefix(&manifest_dir, target_kind);
-            if parts.len() == 1 {
-                return RustCrateContext {
-                    crate_dir: base_dir.clone(),
-                    explicit_root_file: Some(file_path.to_string()),
-                    is_crate_root_file: true,
-                    child_mod_dir: base_dir,
-                };
-            }
-            let sub_dir = format!("{base_dir}/{}", parts[0]);
-            let candidate_main = format!("{sub_dir}/main.rs");
-            if all_files.contains_key(&candidate_main) {
-                let is_root = file_path == candidate_main;
-                let child_dir = if is_root {
-                    sub_dir.clone()
-                } else {
-                    rust_non_root_child_dir(file_path)
-                };
-                return RustCrateContext {
-                    crate_dir: sub_dir,
-                    explicit_root_file: Some(candidate_main),
-                    is_crate_root_file: is_root,
-                    child_mod_dir: child_dir,
-                };
-            }
-            // Shared helper module like `tests/common/mod.rs`.
-            return RustCrateContext {
-                crate_dir: base_dir,
-                explicit_root_file: None,
-                is_crate_root_file: false,
-                child_mod_dir: rust_non_root_child_dir(file_path),
-            };
-        }
-    }
-
-    // 4. Normal crate source under `<manifest>/src/...` (or flat directory without `src/`).
+    // Normal crate source under `<manifest>/src/...` (or a flat directory without `src/`).
     let crate_src = if rel.starts_with("src/") {
-        join_prefix(&manifest_dir, "src")
+        join_prefix(manifest_dir, "src")
     } else {
-        manifest_dir
+        manifest_dir.to_string()
     };
-    let is_lib_root = file_path == join_prefix(&crate_src, "lib.rs");
-    let is_main_root = file_path == join_prefix(&crate_src, "main.rs");
-    let is_root = is_lib_root || is_main_root;
-    let explicit_root_file = if is_root {
-        Some(file_path.to_string())
-    } else {
-        None
-    };
-    let child_dir = if is_root {
-        crate_src.clone()
-    } else {
-        rust_non_root_child_dir(file_path)
-    };
-
-    RustCrateContext {
-        crate_dir: crate_src,
-        explicit_root_file,
-        is_crate_root_file: is_root,
-        child_mod_dir: child_dir,
-    }
+    let root_file = ["lib.rs", "main.rs"]
+        .into_iter()
+        .map(|name| join_prefix(&crate_src, name))
+        .find(|root_file| root_file == file_path);
+    crate_context(crate_src, root_file.as_deref(), file_path)
 }
 
-fn find_nearest_manifest_dir(file_path: &str, manifest_dirs: &HashSet<String>) -> Option<String> {
-    let mut curr = Path::new(file_path).parent();
-    while let Some(p) = curr {
-        let s = p.to_string_lossy();
-        if manifest_dirs.contains(s.as_ref()) {
-            return Some(s.into_owned());
-        }
-        curr = p.parent();
+/// A file is a crate root when it is the explicit root; roots resolve child `mod foo;` in the
+/// crate directory, every other file in the directory named after itself.
+fn crate_context(crate_dir: String, root_file: Option<&str>, file_path: &str) -> RustCrateContext {
+    let is_crate_root_file = root_file == Some(file_path);
+    let child_mod_dir = if is_crate_root_file {
+        crate_dir.clone()
+    } else {
+        let stem = file_path.strip_suffix(".rs").unwrap_or(file_path);
+        stem.strip_suffix("/mod").unwrap_or(stem).to_string()
+    };
+    RustCrateContext {
+        crate_dir,
+        explicit_root_file: root_file.map(str::to_string),
+        is_crate_root_file,
+        child_mod_dir,
     }
-    if manifest_dirs.contains("") {
-        return Some(String::new());
-    }
-    None
 }
 
 fn join_prefix(prefix: &str, tail: &str) -> String {
@@ -375,15 +295,6 @@ fn join_prefix(prefix: &str, tail: &str) -> String {
         tail.to_string()
     } else {
         format!("{prefix}/{tail}")
-    }
-}
-
-fn rust_non_root_child_dir(file_path: &str) -> String {
-    let without_ext = file_path.strip_suffix(".rs").unwrap_or(file_path);
-    if let Some(parent) = without_ext.strip_suffix("/mod") {
-        parent.to_string()
-    } else {
-        without_ext.to_string()
     }
 }
 
