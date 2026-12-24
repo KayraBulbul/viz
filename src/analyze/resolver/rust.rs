@@ -17,7 +17,7 @@ struct Tally {
 
 /// The name a resolution is looking for, how many re-export hops deep it is, and the
 /// `(file, scope, key)` searches already started. A hop that revisits a key finds nothing,
-/// which makes a deeper result depend on `visited`, so memo caches of such results may only be
+/// which makes a deeper result depend on `visited`, so a memo of such results may only be
 /// read at depth 0.
 struct Lookup<'a> {
     name: &'a str,
@@ -54,6 +54,44 @@ impl<'a> Lookup<'a> {
             visited: self.visited,
         }
     }
+}
+
+const MEMO_SHARDS: usize = 64;
+
+/// A memo table shared by all resolver threads, sharded by file so lookups rarely contend.
+/// Only for values that depend on the key alone: whichever thread fills an entry stores the value
+/// every other thread would have computed, and threads asking for it meanwhile wait for it.
+struct Memo<V>(Vec<RwLock<HashMap<VisitKey, Arc<OnceLock<V>>>>>);
+
+impl<V> Default for Memo<V> {
+    fn default() -> Self {
+        Self((0..MEMO_SHARDS).map(|_| RwLock::default()).collect())
+    }
+}
+
+impl<V: Clone> Memo<V> {
+    fn get_or_compute(&self, key: VisitKey, compute: impl FnOnce() -> V) -> V {
+        let shard = &self.0[key.0 % MEMO_SHARDS];
+        let pending = match shard.read().unwrap().get(&key) {
+            Some(cell) => match cell.get() {
+                Some(done) => return done.clone(),
+                None => Some(Arc::clone(cell)),
+            },
+            None => None,
+        };
+        let cell =
+            pending.unwrap_or_else(|| Arc::clone(shard.write().unwrap().entry(key).or_default()));
+        cell.get_or_init(compute).clone()
+    }
+}
+
+/// The memo tables shared by every resolver thread.
+#[derive(Default)]
+pub(super) struct RustMemos {
+    /// `(file_idx, inline_scope, mod_name)` -> the module targets `mod_name` can denote there.
+    reexported_mods: Memo<Arc<[ReexportedModTarget]>>,
+    /// `(file_idx, hint, inline_scope)` -> the modules a glob prefix resolves to.
+    simple_mods: Memo<Arc<[SimpleModTarget]>>,
 }
 
 /// What following one named `use` revealed about a call.
@@ -725,7 +763,7 @@ impl<'a> ResolverCtx<'a> {
                             self.resolve_rust_reexported_module(fidx, &inline_scope, next_sym);
                         let is_multi = targets.len() > 1;
                         let mut tally = Tally::default();
-                        for target in targets {
+                        for target in targets.iter() {
                             let full_expanded = join_slash(&target.mod_path, &tail);
                             if !lk.first_visit(fidx, &inline_scope, "2b-mod", &full_expanded) {
                                 continue;
@@ -853,29 +891,23 @@ impl<'a> ResolverCtx<'a> {
     /// Memoized resolver for a Rust module segment `mod_name` visible inside `(fidx, inline_scope)`
     /// via `#[path]` attributes, a direct child file, a named `use`, or chained glob imports.
     /// Returns all candidate module targets (multiple when cfg-gated `#[path]` variants exist).
+    /// The walk starts fresh, so the result depends on the key alone.
     fn resolve_rust_reexported_module(
         &self,
         fidx: usize,
         inline_scope: &str,
         mod_name: &str,
-    ) -> Vec<ReexportedModTarget> {
+    ) -> Arc<[ReexportedModTarget]> {
         if !self.is_rust_module_name(mod_name) {
-            return Vec::new();
+            return Arc::default();
         }
         let key = (fidx, inline_scope.to_string(), mod_name.to_string());
-        if let Some(cached) = self.reexported_mod_cache.borrow().get(&key) {
-            return cached.clone();
-        }
-        let mut visited = HashSet::new();
-        let result = self.reexported_module_walk(
-            fidx,
-            inline_scope,
-            &mut Lookup::new(mod_name, &mut visited),
-        );
-        self.reexported_mod_cache
-            .borrow_mut()
-            .insert(key, result.clone());
-        result
+        self.rust_memos.reexported_mods.get_or_compute(key, || {
+            let mut visited = HashSet::new();
+            let mut lk = Lookup::new(mod_name, &mut visited);
+            self.reexported_module_walk(fidx, inline_scope, &mut lk)
+                .into()
+        })
     }
 
     /// The uncached walk behind [`Self::resolve_rust_reexported_module`] for `lk.name`.
@@ -1047,8 +1079,7 @@ impl<'a> ResolverCtx<'a> {
     /// when cfg-gated `#[path]` variants exist.
     ///
     /// Memoized at every depth: the result is a pure function of
-    /// `(file_idx, hint, inline_scope)` and the immutable indexes (no `visited` set, no depth),
-    /// unlike the other two caches.
+    /// `(file_idx, hint, inline_scope)` and the immutable indexes (no `visited` set, no depth).
     fn resolve_rust_simple_mod_targets(
         &self,
         file_idx: usize,
@@ -1056,16 +1087,10 @@ impl<'a> ResolverCtx<'a> {
         inline_scope: &str,
     ) -> Arc<[SimpleModTarget]> {
         let key = (file_idx, hint.to_string(), inline_scope.to_string());
-        if let Some(cached) = self.simple_mod_cache.borrow().get(&key) {
-            return Arc::clone(cached);
-        }
-        let targets: Arc<[SimpleModTarget]> = self
-            .compute_simple_mod_targets(file_idx, hint, inline_scope)
-            .into();
-        self.simple_mod_cache
-            .borrow_mut()
-            .insert(key, Arc::clone(&targets));
-        targets
+        (self.rust_memos.simple_mods).get_or_compute(key, || {
+            self.compute_simple_mod_targets(file_idx, hint, inline_scope)
+                .into()
+        })
     }
 
     fn compute_simple_mod_targets(
