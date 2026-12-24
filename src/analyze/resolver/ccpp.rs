@@ -318,10 +318,7 @@ impl<'a> IncludeIndex<'a> {
         class_scope: &str,
         class_name: &str,
     ) -> bool {
-        let declares = |fidx: usize| {
-            let types = self.files[fidx].defined_types.get(class_scope);
-            types.is_some_and(|types| types.contains(class_name))
-        };
+        let declares = |fidx: usize| declares_type_in(&self.files[fidx], class_scope, class_name);
         declares(file_idx) || self.walk(file_idx, false, declares)
     }
 

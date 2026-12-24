@@ -163,9 +163,8 @@ impl PathIndexes {
                             map.entry(key.to_string()).or_default().push(file_idx);
                         }
                     }
-                    let namespaces = file.defined_types.get("__ns__");
-                    ix.ccpp_known_namespaces
-                        .extend(namespaces.into_iter().flatten().cloned());
+                    let namespaces = declared_namespaces(file).map(str::to_string);
+                    ix.ccpp_known_namespaces.extend(namespaces);
                 }
                 _ => {}
             }
@@ -281,8 +280,7 @@ impl DefIndexes {
                     methods.entry(def.name.clone()).or_default().push(idx);
                 }
             }
-            let top_types = file.defined_types.get("").into_iter().flatten();
-            classes.extend(top_types.filter(|ty| *ty != "default").map(String::as_str));
+            classes.extend(types_in(file, "").filter(|&ty| ty != "default"));
             let by_class = ix.by_class_name.of_mut(family);
             for class in classes {
                 by_class
@@ -390,6 +388,23 @@ fn reclassify_ccpp_def<'a>(
         cur = Some(ns.rsplit_once("::").map_or("", |(p, _)| p));
     }
     (def.kind, def.container.as_deref(), scope)
+}
+
+/// The types, classes and objects `file` declares directly in `scope` (`""` is the top level).
+fn types_in<'f>(file: &'f ExtractedFile, scope: &str) -> impl Iterator<Item = &'f str> {
+    let types = file.defined_types.get(scope);
+    types.into_iter().flatten().map(String::as_str)
+}
+
+fn declares_type_in(file: &ExtractedFile, scope: &str, name: &str) -> bool {
+    let types = file.defined_types.get(scope);
+    types.is_some_and(|types| types.contains(name))
+}
+
+/// The C/C++ namespaces `file` declares; the extractor stores them in `defined_types` under a
+/// reserved key.
+fn declared_namespaces(file: &ExtractedFile) -> impl Iterator<Item = &str> {
+    types_in(file, "__ns__")
 }
 
 /// `a == target` or `a` lies below the directory `target`.
@@ -1352,10 +1367,7 @@ impl<'a> ResolverCtx<'a> {
         // If the caller's scope declares the type, match non-declaring scopes (`"" -> mod imp`);
         // if it does NOT (`mod imp`), match the nearest declaring ancestor scope (`""`) or other
         // non-declaring scopes, while excluding rival mock scopes.
-        let declares = |scope: &str| {
-            let types = file.defined_types.get(scope);
-            types.is_some_and(|types| types.contains(container))
-        };
+        let declares = |scope: &str| declares_type_in(file, scope, container);
         let caller_declares = declares(site.mod_scope);
         let home_scope = find_rust_type_home_scope(file, site.mod_scope, container);
         let other_scope = self
@@ -1611,9 +1623,7 @@ impl<'a> ResolverCtx<'a> {
     /// only having members assigned to it (`Ctor.make = ...`).
     fn file_declares_type(&self, file_idx: usize, class_name: &str) -> bool {
         let file = &self.files[file_idx];
-        let top_level = file.defined_types.get("");
-        file.class_bases.contains_key(class_name)
-            || top_level.is_some_and(|types| types.contains(class_name))
+        file.class_bases.contains_key(class_name) || declares_type_in(file, "", class_name)
     }
 
     fn same_file_in_scope(&self, site: &CallSite) -> Vec<usize> {

@@ -99,11 +99,7 @@ impl<'a> ResolverCtx<'a> {
                 returned_tables.push(tbl);
             }
         }
-        if target_file
-            .defined_types
-            .get("")
-            .is_some_and(|s| s.contains("default"))
-        {
+        if declares_type_in(target_file, "", "default") {
             returned_tables.push("default");
         }
 
