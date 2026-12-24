@@ -1,6 +1,6 @@
 use crate::analyze::{
     format_signature, named_child_of_kind, named_children, qualify, text, ExtractedFile,
-    LanguageExtractor, RawCall, RawDef, RawImport,
+    ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::Language;
 use std::collections::HashMap;
@@ -91,6 +91,7 @@ impl<'a> ExtractCtx<'a> {
             "overloaded_procedure_declaration" => return self.handle_proc_group(node),
             // `f := proc() {...}`: file scope is a variable declaration, a body an assignment.
             "variable_declaration" | "assignment_statement" if self.handle_proc_var(node) => return,
+            "const_declaration" => self.record_alias(node),
             "procedure" => return self.enter_fn(node),
             "call_expression" => self.record_call(node),
             "member_expression" | "selector_call_expression" => self.note_receiver(node),
@@ -137,21 +138,40 @@ impl<'a> ExtractCtx<'a> {
 
     /// `f := proc(...) {...}` with exactly one name and one procedure literal.
     fn handle_proc_var(&mut self, node: Node<'a>) -> bool {
-        let skip = u32::from(
-            node.named_child(0)
-                .is_some_and(|c| c.kind() == "attributes"),
-        );
-        let (name, value) = (node.named_child(skip), node.named_child(skip + 1));
-        match (name, value) {
-            (Some(name), Some(proc_node))
-                if node.named_child_count() == skip as usize + 2
-                    && name.kind() == "identifier"
-                    && proc_node.kind() == "procedure" =>
-            {
-                self.define_proc(node, name, proc_node);
+        match name_and_value(node) {
+            Some((name, value)) if value.kind() == "procedure" => {
+                self.define_proc(node, name, value);
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Package-level `name :: target` or `name :: pkg.target`. It aliases a procedure or a type;
+    /// it is kept as a symbol import because only the resolver can tell which.
+    fn record_alias(&mut self, node: Node<'a>) {
+        let Some((name, value)) = name_and_value(node).filter(|_| self.fn_ranges.is_empty()) else {
+            return;
+        };
+        let target = match value.kind() {
+            "identifier" => Some(("", value)),
+            "member_expression" if value.named_child_count() == 2 => value
+                .named_child(0)
+                .zip(value.named_child(1))
+                .filter(|(pkg, member)| pkg.kind() == member.kind() && pkg.kind() == "identifier")
+                .map(|(pkg, member)| (text(pkg, self.source), member)),
+            _ => None,
+        };
+        if let Some((pkg, target)) = target {
+            self.out.imports.push(RawImport {
+                local_name: text(name, self.source).to_string(),
+                imported_name: Some(text(target, self.source).to_string()),
+                // The local name of the package's import, or empty for this package.
+                source_hint: pkg.to_string(),
+                kind: ImportKind::Symbol,
+                is_aliased: true,
+                ..Default::default()
+            });
         }
     }
 
@@ -308,6 +328,16 @@ impl<'a> ExtractCtx<'a> {
             is_method_call,
         ));
     }
+}
+
+/// `(name, value)` of a declaration with exactly one identifier and one value, not counting its
+/// attributes and tags (`f := #force_inline proc() {}`).
+fn name_and_value(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let mut cursor = node.walk();
+    let parts = node.named_children(&mut cursor);
+    let mut parts = parts.filter(|c| !matches!(c.kind(), "attributes" | "tag"));
+    let (name, value) = (parts.next()?, parts.next()?);
+    (parts.next().is_none() && name.kind() == "identifier").then_some((name, value))
 }
 
 fn child_where<'t>(node: Node<'t>, kind: impl Fn(&str) -> bool) -> Option<Node<'t>> {
