@@ -2067,18 +2067,24 @@ fn lua_common_method_names_match_a_table_called_like_the_receiver() {
         .collect();
     let files = [
         ("common.lua", common.as_str()),
+        ("win.lua", "local M = { win = {} }\nfunction M.win.stop() end\nreturn M\n"),
         (
             "spinner.lua",
             "return function(spinner)\n  spinner.stop = function() end\nend\n",
         ),
         (
             "main.lua",
-            "local spinner, timer = ...\nspinner:stop()\ntimer:stop()\n",
+            "local spinner, timer = ...\nspinner:stop()\ntimer:stop()\nlocal M = {}\nM.win:stop()\n",
         ),
     ];
     assert_eq!(
         lua_callees(&files, "main.lua"),
-        [heuristic("spinner.lua::spinner.stop:2"), external(".stop")]
+        [
+            heuristic("spinner.lua::spinner.stop:2"),
+            external(".stop"),
+            // This file's `M` is not the one in `win.lua`.
+            external(".stop"),
+        ]
     );
 }
 
