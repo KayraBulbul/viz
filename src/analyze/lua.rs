@@ -1,3 +1,4 @@
+use crate::analyze::odin::FILE_PRIVATE;
 use crate::analyze::{
     define_type, join_dot, named_child_of_kind, named_children, node_text, qualify, strip_quotes,
     text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
@@ -119,12 +120,25 @@ impl<'a> ExtractCtx<'a> {
             "assignment_statement" if self.handle_assignment(node) => return,
             "field" if self.handle_table_field(node) => return,
             "return_statement" if self.handle_return_statement(node) => return,
+            "variable_declaration" if self.fn_ranges.is_empty() => self.mark_locals(node),
             // Anonymous callback: its range keeps inner local functions from leaking out.
             "function_definition" => return self.enter_fn(node, None),
             "function_call" => self.record_function_call(node),
             _ => {}
         }
         self.push_children(node);
+    }
+
+    /// Records the names that `local a, b` or `local a, b = ...` declares for this file only.
+    fn mark_locals(&mut self, declaration: Node<'a>) {
+        let Some(inner) = declaration.named_child(0) else {
+            return;
+        };
+        let vars = named_child_of_kind(inner, "variable_list").unwrap_or(inner);
+        for var in named_children(vars) {
+            let name = text(var, self.source);
+            define_type(&mut self.out.defined_types, FILE_PRIVATE, name);
+        }
     }
 
     fn handle_function_decl(&mut self, node: Node<'a>) -> bool {
@@ -151,6 +165,9 @@ impl<'a> ExtractCtx<'a> {
             // The def itself is qualified under its owner table.
             self.scopes.push(owner.clone());
         }
+        // `local f` may come before `f = function() end`.
+        let private = || self.out.defined_types.get(FILE_PRIVATE);
+        let is_local = is_local || private().is_some_and(|names| names.contains(name));
         let is_exported = !is_local || container.is_some();
         self.push_def(span, func, name, kind, container.clone(), is_exported);
         let scope = match container {

@@ -1765,6 +1765,10 @@ fn exact(id: &str) -> (String, Confidence) {
     (id.to_string(), Confidence::Exact)
 }
 
+fn heuristic(id: &str) -> (String, Confidence) {
+    (id.to_string(), Confidence::Heuristic)
+}
+
 fn external(label: &str) -> (String, Confidence) {
     (format!("ext::{label}"), Confidence::External)
 }
@@ -1862,6 +1866,50 @@ gone()
             exact("n.lua::M.clear:2"),
             exact("spec.lua::M.own:13"),
             external("gone"),
+        ]
+    );
+}
+
+#[test]
+fn lua_names_match_only_what_the_calling_file_can_reach() {
+    let files = [
+        (
+            "defs.lua",
+            r#"local function hidden() end
+local assigned = function() end
+local forward
+function forward() end
+function shared() end
+local M = {}
+function M.go() end
+Global = {}
+function Global.run() end
+"#,
+        ),
+        ("more.lua", "Other = {}\nfunction Other.run() end\n"),
+        (
+            "main.lua",
+            r#"hidden()
+assigned()
+forward()
+shared()
+Global.run()
+local M = {}
+M.run()
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            external("hidden"),
+            external("assigned"),
+            external("forward"),
+            heuristic("defs.lua::shared:5"),
+            heuristic("defs.lua::Global.run:9"),
+            // Not `defs.lua`'s `M`, so only the method name is left to go by.
+            heuristic("defs.lua::Global.run:9"),
+            heuristic("more.lua::Other.run:2"),
         ]
     );
 }

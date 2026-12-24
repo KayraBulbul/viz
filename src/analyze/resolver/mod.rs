@@ -489,8 +489,8 @@ fn declared_namespaces(file: &ExtractedFile) -> impl Iterator<Item = &str> {
     types_in(file, "__ns__")
 }
 
-/// Whether `file` declares the Odin procedure `name` visible to that file only; the extractor
-/// stores these in `defined_types` under a reserved key.
+/// Whether `file` declares the Odin procedure or Lua local `name` visible to that file only; the
+/// extractors store these in `defined_types` under a reserved key.
 fn declares_file_private(file: &ExtractedFile, name: &str) -> bool {
     declares_type_in(file, FILE_PRIVATE, name)
 }
@@ -888,10 +888,16 @@ impl<'a> ResolverCtx<'a> {
         files.map_or(&[], Vec::as_slice)
     }
 
-    /// C/C++ project-wide candidates are visible only through headers or from the same file.
+    /// Project-wide candidates must be reachable from the call: C/C++ ones through headers, Lua
+    /// ones without being a local of another file or of a function.
     fn visible_from(&self, i: usize, site: &CallSite) -> bool {
         let info = &self.indexed[i];
-        site.family != LanguageFamily::CCpp || info.is_exported || info.file_path == site.file.path
+        info.file_idx == site.file_idx
+            || match site.family {
+                LanguageFamily::CCpp => info.is_exported,
+                LanguageFamily::Lua => info.is_exported && info.lexical_parent_range.is_none(),
+                _ => true,
+            }
     }
 
     /// Resolves one call through the language-independent ladder: receiver rules, explicit
@@ -1088,6 +1094,9 @@ impl<'a> ResolverCtx<'a> {
         let (call, family) = (site.call, site.family);
         let name = call.callee_name.as_str();
         let plain = !qual.contains("::") && !qual.contains('.');
+        if family == LanguageFamily::Lua && is_own_lua_table(site.file, qual) {
+            return Vec::new();
+        }
         let mut hits: Vec<usize> = Vec::new();
         if plain {
             for sep in ["::", "."] {

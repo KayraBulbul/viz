@@ -168,6 +168,12 @@ pub(super) fn is_lua_builtin_global(qual: &str) -> bool {
     LUA_GLOBALS.binary_search(&root).is_ok()
 }
 
+/// Whether `name` is a table that `file` keeps to itself, such as the usual `local M = {}`: a
+/// table of that name in another file is a different one.
+pub(super) fn is_own_lua_table(file: &ExtractedFile, name: &str) -> bool {
+    declares_file_private(file, name) && declares_type_in(file, "", name)
+}
+
 pub(super) fn is_lua_builtin_fn(name: &str) -> bool {
     LUA_BUILTINS.binary_search(&name).is_ok()
 }
