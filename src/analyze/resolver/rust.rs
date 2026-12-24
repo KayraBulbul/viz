@@ -107,7 +107,11 @@ fn scope_segs(scope: &str) -> Vec<&str> {
 
 /// `a` joined with the `::` path `b` as a `/` path.
 fn join_path(a: &str, b: &str) -> String {
-    join_slash(a, &b.replace("::", "/"))
+    if b.contains("::") {
+        join_slash(a, &b.replace("::", "/"))
+    } else {
+        join_slash(a, b)
+    }
 }
 
 /// The first segment of `path`, ignoring a leading `::`.
@@ -973,46 +977,47 @@ impl<'a> ResolverCtx<'a> {
         min_attr_seg: usize,
         depth: usize,
     ) -> Vec<SimpleModTarget> {
+        if depth >= MAX_REEXPORT_DEPTH || self.rust_path_attr_names.is_empty() {
+            return vec![SimpleModTarget::leaf(mod_path, exp_root)];
+        }
         let segs = path_segs(&mod_path);
-        if depth < MAX_REEXPORT_DEPTH {
-            for (sym_idx, _, mut split) in
-                self.path_attr_splits(&segs, min_attr_seg, exp_root.as_deref())
-            {
-                let tail = segs[sym_idx + 1..].join("/");
-                let has_inline = !split.inline_fidxs.is_empty();
-                let mut out = Vec::new();
-                if has_inline {
-                    // Preserve the unexpanded path with `min_attr_seg = sym_idx` and
-                    // `has_inline_variant = true` alongside the expanded file variants so
-                    // Pass 2 module re-exports and external-import checks see the file variants
-                    // while hybrid dispatches keep both file and inline variants.
-                    out.push(SimpleModTarget {
-                        mod_path: mod_path.clone(),
-                        exp_root: exp_root.clone(),
-                        min_attr_seg: sym_idx,
-                        has_inline_variant: true,
-                    });
+        for (sym_idx, _, mut split) in
+            self.path_attr_splits(&segs, min_attr_seg, exp_root.as_deref())
+        {
+            let tail = segs[sym_idx + 1..].join("/");
+            let has_inline = !split.inline_fidxs.is_empty();
+            let mut out = Vec::new();
+            if has_inline {
+                // Preserve the unexpanded path with `min_attr_seg = sym_idx` and
+                // `has_inline_variant = true` alongside the expanded file variants so
+                // Pass 2 module re-exports and external-import checks see the file variants
+                // while hybrid dispatches keep both file and inline variants.
+                out.push(SimpleModTarget {
+                    mod_path: mod_path.clone(),
+                    exp_root: exp_root.clone(),
+                    min_attr_seg: sym_idx,
+                    has_inline_variant: true,
+                });
+            } else {
+                split.add_default_variant();
+            }
+            for variant in &split.file_variants {
+                let full = join_slash(variant, &tail);
+                let sub_exp = if full == mod_path && !has_inline {
+                    exp_root.clone()
                 } else {
-                    split.add_default_variant();
-                }
-                for variant in &split.file_variants {
-                    let full = join_slash(variant, &tail);
-                    let sub_exp = if full == mod_path && !has_inline {
-                        exp_root.clone()
-                    } else {
-                        None
-                    };
-                    let subs = self.expand_rust_path_attr_targets(
-                        full,
-                        sub_exp,
-                        seg_count(variant),
-                        depth + 1,
-                    );
-                    extend_unique(&mut out, subs);
-                }
-                if !out.is_empty() {
-                    return out;
-                }
+                    None
+                };
+                let subs = self.expand_rust_path_attr_targets(
+                    full,
+                    sub_exp,
+                    seg_count(variant),
+                    depth + 1,
+                );
+                extend_unique(&mut out, subs);
+            }
+            if !out.is_empty() {
+                return out;
             }
         }
         vec![SimpleModTarget::leaf(mod_path, exp_root)]
@@ -1619,9 +1624,19 @@ pub(super) fn rust_mod_exists_in(
     by_file_path: &HashMap<String, usize>,
     module_path: &str,
 ) -> bool {
-    by_module_path.contains_key(&(LanguageFamily::Rust, module_path.to_string()))
-        || by_file_path.contains_key(&format!("{module_path}.rs"))
-        || by_file_path.contains_key(&format!("{module_path}/mod.rs"))
+    let key = (LanguageFamily::Rust, module_path.to_string());
+    if by_module_path.contains_key(&key) {
+        return true;
+    }
+    // One buffer for both file spellings.
+    let mut file = key.1;
+    file.push_str(".rs");
+    if by_file_path.contains_key(&file) {
+        return true;
+    }
+    file.truncate(module_path.len());
+    file.push_str("/mod.rs");
+    by_file_path.contains_key(&file)
 }
 
 pub(super) fn is_rust_stdlib_path(path: &str) -> bool {
