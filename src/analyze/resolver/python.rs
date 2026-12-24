@@ -15,13 +15,7 @@ impl<'a> ResolverCtx<'a> {
             return PyLookup::NotFound;
         }
 
-        let mut results = Vec::new();
-        for &idx in self.named_in(file_idx, name) {
-            let info = &self.indexed[idx];
-            if info.kind != SymbolKind::Method && info.lexical_parent_range.is_none() {
-                results.push(idx);
-            }
-        }
+        let mut results: Vec<usize> = self.package_level_named(file_idx, name).collect();
         if !results.is_empty() {
             return PyLookup::Found(results);
         }
@@ -35,35 +29,21 @@ impl<'a> ResolverCtx<'a> {
             return PyLookup::NotFound;
         }
 
-        // Follow explicit imports inside `file_idx` (e.g. `from .impl import run_impl as run`).
+        // Follow explicit imports inside `file_idx` (e.g. `from .impl import run_impl as run`)
+        // and glob imports. Only a named import that leads outside the project is external.
         let mut saw_external = false;
         let file = &self.files[file_idx];
         for imp in &file.imports {
-            if imp.kind == ImportKind::Symbol && imp.local_name == name {
-                let orig = imp.imported_name.as_deref().unwrap_or(name);
-                let targets =
-                    self.files_matching_import(file_idx, file, imp, LanguageFamily::Python);
-                if targets.is_empty() {
-                    saw_external = true;
-                    continue;
-                }
-                for target_fidx in targets {
-                    match self.resolve_python_symbol_in_file(target_fidx, orig, depth + 1, visited)
-                    {
-                        PyLookup::Found(hits) => results.extend(hits),
-                        PyLookup::ExternalReexport => saw_external = true,
-                        PyLookup::NotFound => {}
-                    }
-                }
-            } else if imp.kind == ImportKind::Glob {
-                for target_fidx in
-                    self.files_matching_import(file_idx, file, imp, LanguageFamily::Python)
-                {
-                    if let PyLookup::Found(hits) =
-                        self.resolve_python_symbol_in_file(target_fidx, name, depth + 1, visited)
-                    {
-                        results.extend(hits);
-                    }
+            let Some((orig, named)) = python_import_of(imp, name) else {
+                continue;
+            };
+            let targets = self.files_matching_import(file_idx, file, imp, LanguageFamily::Python);
+            saw_external |= named && targets.is_empty();
+            for target_fidx in targets {
+                match self.resolve_python_symbol_in_file(target_fidx, orig, depth + 1, visited) {
+                    PyLookup::Found(hits) => results.extend(hits),
+                    PyLookup::ExternalReexport => saw_external |= named,
+                    PyLookup::NotFound => {}
                 }
             }
         }
@@ -99,29 +79,11 @@ impl<'a> ResolverCtx<'a> {
         let mut results = Vec::new();
         let file = &self.files[file_idx];
         for imp in &file.imports {
-            if imp.kind == ImportKind::Symbol && imp.local_name == class_name {
-                let orig = imp.imported_name.as_deref().unwrap_or(class_name);
-                for target_fidx in
-                    self.files_matching_import(file_idx, file, imp, LanguageFamily::Python)
-                {
-                    results.extend(self.resolve_python_class_in_file(
-                        target_fidx,
-                        orig,
-                        depth + 1,
-                        visited,
-                    ));
-                }
-            } else if imp.kind == ImportKind::Glob {
-                for target_fidx in
-                    self.files_matching_import(file_idx, file, imp, LanguageFamily::Python)
-                {
-                    results.extend(self.resolve_python_class_in_file(
-                        target_fidx,
-                        class_name,
-                        depth + 1,
-                        visited,
-                    ));
-                }
+            let Some((orig, _)) = python_import_of(imp, class_name) else {
+                continue;
+            };
+            for target in self.files_matching_import(file_idx, file, imp, LanguageFamily::Python) {
+                results.extend(self.resolve_python_class_in_file(target, orig, depth + 1, visited));
             }
         }
         results
@@ -153,24 +115,29 @@ impl<'a> ResolverCtx<'a> {
     }
 }
 
+/// The name `name` has in the module `imp` imports from, and whether `imp` names it explicitly
+/// (`from m import orig as name`) rather than through a glob. `None` if `imp` cannot provide it.
+fn python_import_of<'i>(imp: &'i RawImport, name: &'i str) -> Option<(&'i str, bool)> {
+    match imp.kind {
+        ImportKind::Symbol if imp.local_name == name => {
+            Some((imp.imported_name.as_deref().unwrap_or(name), true))
+        }
+        ImportKind::Glob => Some((name, false)),
+        _ => None,
+    }
+}
+
 pub(super) fn resolve_relative_python_module(
     importing_file: &str,
     dots: usize,
     subpath: &str,
 ) -> Option<String> {
-    let mut dir_parts: Vec<&str> = importing_file
+    let mut parts: Vec<&str> = importing_file
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    dir_parts.pop();
-    let ups = dots.saturating_sub(1);
-    if ups > dir_parts.len() {
-        return None;
-    }
-    dir_parts.truncate(dir_parts.len() - ups);
-
-    for seg in subpath.split('.').filter(|s| !s.is_empty()) {
-        dir_parts.push(seg);
-    }
-    Some(dir_parts.join("/"))
+    parts.pop();
+    parts.truncate(parts.len().checked_sub(dots.saturating_sub(1))?);
+    parts.extend(subpath.split('.').filter(|s| !s.is_empty()));
+    Some(parts.join("/"))
 }
