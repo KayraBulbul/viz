@@ -1044,7 +1044,7 @@ run_test("lsp merges edges cleanly, disambiguates calls per column, respects con
   assert_eq(merged_in[1].caller_id, "a.py::<module>:1", "module item mapped to <module>")
   assert_eq(merged_in[1].source, "lsp", "lsp source")
 
-  -- 3. Async timeout cancels request and passes timed_out=true
+  -- 3. Async timeout cancels the request and reports no edges
   local orig_get_clients = vim.lsp.get_clients
   local cancelled = {}
   local mock_client = lsp_client({
@@ -1059,15 +1059,13 @@ run_test("lsp merges edges cleanly, disambiguates calls per column, respects con
   vim.lsp.get_clients = function() return { mock_client } end
   config.setup({ lsp = true, lsp_timeout_ms = 80 })
 
-  local td_done, td_res, td_meta = false, "unset", nil
-  lsp.enrich_node(idx, idx.nodes_by_id["a.py::main:1"], "outgoing", function(res, meta)
+  local td_done, td_res = false, "unset"
+  lsp.enrich_node(idx, idx.nodes_by_id["a.py::main:1"], "outgoing", function(res)
     td_res = res
-    td_meta = meta
     td_done = true
   end)
   assert(vim.wait(1000, function() return td_done end, 10), "timeout callback did not fire")
   assert_eq(td_res, nil, "timeout returns nil")
-  assert_eq(td_meta and td_meta.timed_out, true, "timeout sets timed_out=true")
   assert_eq(cancelled, { 42 }, "timeout cancelled request 42")
 
   vim.lsp.get_clients = orig_get_clients

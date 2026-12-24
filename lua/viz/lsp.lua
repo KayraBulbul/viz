@@ -668,11 +668,11 @@ function M.enrich_node(index, node, mode, callback)
     active_req_id = nil
   end
 
-  local function finish(result, meta)
+  local function finish(result)
     if not finished then
       close()
       vim.schedule(function()
-        callback(result, meta)
+        callback(result)
       end)
     end
   end
@@ -684,7 +684,7 @@ function M.enrich_node(index, node, mode, callback)
         pcall(client_call, client, "cancel_request", req_id)
       end)
     end
-    finish(nil, { timed_out = true })
+    finish(nil)
   end)
 
   -- Send one request; `on_result` runs unless the enrichment already finished. Returns false
