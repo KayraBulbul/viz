@@ -810,12 +810,12 @@ impl<'a> ResolverCtx<'a> {
         let fidxs = self.candidate_rust_fidxs_for_mod(file_mod, explicit_root_file);
         let mut split = AttrSplit {
             first_fidx: *fidxs.first()?,
-            default_here: default_here.to_string(),
             ..AttrSplit::default()
         };
         let mut saw_attr = false;
+        let mut key = (0, inline_scope.to_string(), next_sym.to_string());
         for &fidx in &fidxs {
-            let key = (fidx, inline_scope.to_string(), next_sym.to_string());
+            key.0 = fidx;
             if let Some(entry) = self.rust_path_attr_map.get(&key) {
                 saw_attr = true;
                 for v in &entry.file_variants {
@@ -830,7 +830,10 @@ impl<'a> ResolverCtx<'a> {
                 split.plain_other_root = true;
             }
         }
-        saw_attr.then_some(split)
+        saw_attr.then(|| AttrSplit {
+            default_here: default_here.to_string(),
+            ..split
+        })
     }
 
     /// Memoized resolver for a Rust module segment `mod_name` visible inside `(fidx, inline_scope)`
