@@ -56,7 +56,9 @@ pub(crate) fn extract_ccpp(
         defined_types: ctx.defined_types,
         declared_mods: Vec::new(),
         package_name: None,
-        allow_module_entry: false,
+        // C initializers are constant expressions, so file-scope calls in C are macros
+        // (parser tables of `SHIFT(5)`); only C++ initializers run code.
+        allow_module_entry: language == Language::Cpp,
         line_count: line_count(source),
     }
 }
@@ -68,6 +70,8 @@ struct ScopeMarks {
     scopes: usize,
     class_stack: usize,
     fn_ranges: usize,
+    fn_defs: usize,
+    def_start: usize,
     anon_ns_depth: usize,
 }
 
@@ -90,6 +94,11 @@ struct ExtractCtx<'a> {
     scopes: Vec<String>,
     class_stack: Vec<Option<String>>,
     fn_ranges: Vec<(usize, usize)>,
+    /// Function definitions (not lambdas) the walk is inside, and where the innermost starts.
+    fn_defs: usize,
+    def_start: usize,
+    /// End byte of the latest file-scope initializer (`static T x = f();`) the walk entered.
+    init_end: usize,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -99,13 +108,23 @@ impl<'a> ExtractCtx<'a> {
             scopes: self.scopes.len(),
             class_stack: self.class_stack.len(),
             fn_ranges: self.fn_ranges.len(),
+            fn_defs: self.fn_defs,
+            def_start: self.def_start,
             anon_ns_depth: self.anon_ns_depth,
         }
+    }
+
+    /// Whether `node` lies in a recorded function definition. Error recovery can merge a
+    /// preceding class into the `function_definition` before its declarator (not in the
+    /// definition), but a definition nested in another one is always inside the outer.
+    fn in_def(&self, node: Node<'_>) -> bool {
+        self.fn_defs > 1 || (self.fn_defs > 0 && node.start_byte() >= self.def_start)
     }
 
     fn walk_iterative(&mut self, root: Node<'a>) {
         let mut cursor = root.walk();
         let mut stack = vec![WalkEvent::Enter(root)];
+        let mut spilled = false;
         while let Some(event) = stack.pop() {
             let node = match event {
                 WalkEvent::Enter(node) => node,
@@ -114,6 +133,8 @@ impl<'a> ExtractCtx<'a> {
                     self.scopes.truncate(marks.scopes);
                     self.class_stack.truncate(marks.class_stack);
                     self.fn_ranges.truncate(marks.fn_ranges);
+                    self.fn_defs = marks.fn_defs;
+                    self.def_start = marks.def_start;
                     self.anon_ns_depth = marks.anon_ns_depth;
                     continue;
                 }
@@ -134,6 +155,20 @@ impl<'a> ExtractCtx<'a> {
                 }
                 "function_definition" => self.enter_function(node),
                 "lambda_expression" => self.fn_ranges.push((node.start_byte(), node.end_byte())),
+                "init_declarator"
+                    if self.fn_defs == 0
+                        && !spilled
+                        && self.ns_scopes.is_empty()
+                        && is_plain_variable(node)
+                        && !is_local_or_misparsed(node) =>
+                {
+                    self.init_end = node.end_byte();
+                }
+                // Outside functions, only global-namespace initializers run code the `<module>`
+                // caller can resolve; other call-like nodes are macro invocations
+                // (`MODULE_LICENSE("GPL");`) or bodies of macro-wrapped functions.
+                "call_expression" | "new_expression"
+                    if !self.in_def(node) && node.start_byte() >= self.init_end => {}
                 "call_expression" => self.record_call_expression(node),
                 "new_expression" => self.record_new_expression(node),
                 "field_initializer" => self.record_base_initializer(node),
@@ -143,6 +178,12 @@ impl<'a> ExtractCtx<'a> {
                 stack.push(WalkEvent::Exit(marks));
             }
             // Anonymous tokens never match a kind above and have no children.
+            // A stray `}` outside functions: recovery closed one early and its locals spilled out.
+            spilled |= self.fn_defs == 0
+                && !spilled
+                && node
+                    .named_children(&mut cursor)
+                    .any(|n| n.is_error() && self.source[n.byte_range()].starts_with('}'));
             let first_child = stack.len();
             stack.extend(node.named_children(&mut cursor).map(WalkEvent::Enter));
             stack[first_child..].reverse();
@@ -375,6 +416,8 @@ impl<'a> ExtractCtx<'a> {
 
         self.scopes.push(name);
         self.fn_ranges.push((node.start_byte(), node.end_byte()));
+        self.def_start = span_node.start_byte();
+        self.fn_defs += 1;
         if is_out_of_line {
             self.class_stack.push(container);
         }
@@ -452,6 +495,40 @@ impl<'a> ExtractCtx<'a> {
             ..new_call(node, ty_node, name, qualifier, raw_target)
         });
     }
+}
+
+/// A plain variable `T x = ...;`, not `T a::x = ...;` (names resolve inside `a`, unlike
+/// from the module caller) nor a function `f(...) { body }` that parsed as an initializer.
+fn is_plain_variable(init: Node<'_>) -> bool {
+    let mut decl = init.child_by_field_name("declarator");
+    while let Some(n) = decl {
+        decl = match n.kind() {
+            "qualified_identifier" => return false,
+            "pointer_declarator"
+            | "reference_declarator"
+            | "array_declarator"
+            | "parenthesized_declarator" => {
+                n.child_by_field_name("declarator").or(n.named_child(0))
+            }
+            // `f(...)` names a function; `(*fp)(int)` is a function-pointer variable.
+            "function_declarator" => match n.child_by_field_name("declarator") {
+                Some(d) if d.kind() == "parenthesized_declarator" => Some(d),
+                _ => return false,
+            },
+            _ => return true,
+        };
+    }
+    true
+}
+
+/// Whether `node` is a local variable, or sits in code error recovery gave up on (a macro-split
+/// constructor or `#ifdef`-split body), rather than a real file-scope initializer.
+fn is_local_or_misparsed(node: Node<'_>) -> bool {
+    std::iter::successors(node.parent(), |n| n.parent()).any(|n| match n.kind() {
+        "compound_statement" | "ERROR" => true,
+        "declaration" => n.has_error(),
+        _ => false,
+    })
 }
 
 /// Returns the function's name node, provided the declarator chain contains a `function_declarator`.
