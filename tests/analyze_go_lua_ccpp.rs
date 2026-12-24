@@ -2008,6 +2008,28 @@ M.run()
 }
 
 #[test]
+fn lua_common_method_names_match_a_table_called_like_the_receiver() {
+    let common: String = (0..9)
+        .map(|i| format!("function T{i}.stop() end\n"))
+        .collect();
+    let files = [
+        ("common.lua", common.as_str()),
+        (
+            "spinner.lua",
+            "return function(spinner)\n  spinner.stop = function() end\nend\n",
+        ),
+        (
+            "main.lua",
+            "local spinner, timer = ...\nspinner:stop()\ntimer:stop()\n",
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [heuristic("spinner.lua::spinner.stop:2"), external(".stop")]
+    );
+}
+
+#[test]
 fn lua_method_guesses_skip_string_methods_and_prefer_functions_taking_self() {
     let files = [
         (

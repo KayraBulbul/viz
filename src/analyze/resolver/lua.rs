@@ -201,6 +201,13 @@ impl<'a> ResolverCtx<'a> {
         if hits.iter().any(likely) {
             hits.retain(likely);
         }
+        // When there are too many to guess from, a table called like the receiver still tells.
+        let owner = (site.call.qualifier.as_deref())
+            .filter(|&owner| owner != "self" && !is_own_lua_table(site.file, owner));
+        if let (true, Some(owner)) = (hits.is_empty(), owner) {
+            let named = self.methods_named(LanguageFamily::Lua, owner, name);
+            return capped_heuristic(named.iter().copied());
+        }
         hits
     }
 }
