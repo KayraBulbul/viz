@@ -64,9 +64,7 @@ impl<'a> ResolverCtx<'a> {
 
     pub(super) fn resolve_jsts_imports(&self, site: &CallSite) -> ImportLookup {
         let (file_idx, file, call) = (site.file_idx, site.file, site.call);
-        let mut matched_external_import = false;
-        let mut matched_project_import = false;
-        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
+        let mut scan = ImportScan::default();
 
         for imp in file.imports.iter().filter(|imp| !imp.is_reexport) {
             if let Some(qual) = call.qualifier.as_deref() {
@@ -75,19 +73,19 @@ impl<'a> ResolverCtx<'a> {
                 }
                 let targets = self.import_targets(file_idx, file, imp);
                 if targets.is_empty() {
-                    matched_external_import = true;
+                    scan.external = true;
                     continue;
                 }
-                matched_project_import = true;
+                scan.project = true;
                 let saw_external =
-                    self.resolve_qualified_import(&targets, imp, qual, call, &mut exact_matches);
-                if saw_external && exact_matches.is_empty() {
+                    self.resolve_qualified_import(&targets, imp, qual, call, &mut scan.exact);
+                if saw_external && scan.exact.is_empty() {
                     return ImportLookup::ExternalImport;
                 }
             } else if !call.is_method_call && imp.local_name == call.callee_name {
                 let targets = self.import_targets(file_idx, file, imp);
                 if targets.is_empty() {
-                    matched_external_import = true;
+                    scan.external = true;
                     continue;
                 }
                 let target_name = if imp.kind == ImportKind::Module {
@@ -110,12 +108,12 @@ impl<'a> ResolverCtx<'a> {
                         &mut visited,
                     ) {
                         PyLookup::Found(hits) => {
-                            matched_project_import = true;
-                            exact_matches.extend(hits);
+                            scan.project = true;
+                            scan.exact.extend(hits);
                         }
                         PyLookup::ExternalReexport => saw_external = true,
                         PyLookup::NotFound => {
-                            matched_project_import = true;
+                            scan.project = true;
                             class_without_ctor |= call.is_constructor_call
                                 && !self
                                     .resolve_jsts_class_in_file(
@@ -129,23 +127,14 @@ impl<'a> ResolverCtx<'a> {
                         }
                     }
                 }
-                if (saw_external || class_without_ctor) && exact_matches.is_empty() {
-                    matched_external_import = true;
-                    matched_project_import = false;
+                if (saw_external || class_without_ctor) && scan.exact.is_empty() {
+                    scan.external = true;
+                    scan.project = false;
                 }
             }
         }
 
-        if !exact_matches.is_empty() {
-            ImportLookup::Matched(tag_matches(
-                exact_matches.into_iter().collect(),
-                Confidence::Exact,
-            ))
-        } else if matched_external_import && !matched_project_import {
-            ImportLookup::ExternalImport
-        } else {
-            ImportLookup::NotImported
-        }
+        scan.finish()
     }
 
     /// Resolves `qual.callee()` where `qual` starts with the local name of `imp`, whose

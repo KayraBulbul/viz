@@ -1803,14 +1803,7 @@ impl<'a> ResolverCtx<'a> {
             }
         }
 
-        if !scan.exact.is_empty() {
-            let hits = scan.exact.into_iter().collect();
-            ImportLookup::Matched(tag_matches(hits, Confidence::Exact))
-        } else if scan.external && !scan.project {
-            ImportLookup::ExternalImport
-        } else {
-            ImportLookup::NotImported
-        }
+        scan.finish()
     }
 
     /// `from pkg import name` / `import name` used as a bare call `name()`.
@@ -1987,9 +1980,25 @@ impl<'a> ResolverCtx<'a> {
 /// Accumulated state of scanning a file's imports for one call.
 #[derive(Default)]
 struct ImportScan {
+    /// Some import that could provide the callee names an external package.
     external: bool,
+    /// Some such import leads into the project.
     project: bool,
     exact: BTreeSet<usize>,
+}
+
+impl ImportScan {
+    /// Hits win; otherwise the callee is external only if no import led into the project.
+    fn finish(self) -> ImportLookup {
+        if !self.exact.is_empty() {
+            let hits = self.exact.into_iter().collect();
+            ImportLookup::Matched(tag_matches(hits, Confidence::Exact))
+        } else if self.external && !self.project {
+            ImportLookup::ExternalImport
+        } else {
+            ImportLookup::NotImported
+        }
+    }
 }
 
 /// The built-in globals and standard library functions that stay External unless locally

@@ -114,9 +114,7 @@ impl<'a> ResolverCtx<'a> {
 
     pub(super) fn resolve_go_imports(&self, site: &CallSite) -> ImportLookup {
         let (file, call) = (site.file, site.call);
-        let mut matched_external_import = false;
-        let mut matched_project_import = false;
-        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
+        let mut scan = ImportScan::default();
         let exported_in = |fidx: usize| {
             self.package_level_named(fidx, &call.callee_name)
                 .filter(|&i| self.indexed[i].is_exported)
@@ -132,29 +130,22 @@ impl<'a> ResolverCtx<'a> {
                     continue;
                 };
                 if target_files.is_empty() {
-                    matched_external_import = true;
+                    scan.external = true;
                     continue;
                 }
-                matched_project_import = true;
+                scan.project = true;
                 if qual == root_qual {
-                    exact_matches.extend(target_files.into_iter().flat_map(exported_in));
+                    scan.exact
+                        .extend(target_files.into_iter().flat_map(exported_in));
                 }
             } else if !call.is_method_call && imp.kind == ImportKind::Glob {
                 let target_files = self.go_files_for_import(&imp.source_hint);
-                exact_matches.extend(target_files.iter().copied().flat_map(exported_in));
+                scan.exact
+                    .extend(target_files.iter().copied().flat_map(exported_in));
             }
         }
 
-        if !exact_matches.is_empty() {
-            ImportLookup::Matched(tag_matches(
-                exact_matches.into_iter().collect(),
-                Confidence::Exact,
-            ))
-        } else if matched_external_import && !matched_project_import {
-            ImportLookup::ExternalImport
-        } else {
-            ImportLookup::NotImported
-        }
+        scan.finish()
     }
 }
 

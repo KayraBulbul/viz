@@ -222,9 +222,7 @@ impl<'a> ResolverCtx<'a> {
 
     pub(super) fn resolve_lua_imports(&self, site: &CallSite) -> ImportLookup {
         let (file_idx, file, call) = (site.file_idx, site.file, site.call);
-        let mut matched_external_import = false;
-        let mut matched_project_import = false;
-        let mut exact_matches: BTreeSet<usize> = BTreeSet::new();
+        let mut scan = ImportScan::default();
 
         for imp in file.imports.iter().filter(|imp| !imp.is_reexport) {
             let (member, sub_path) = if let Some(qual) = call.qualifier.as_deref() {
@@ -247,13 +245,13 @@ impl<'a> ResolverCtx<'a> {
 
             let target_files = self.files_matching_lua_import(file_idx, &imp.source_hint);
             if target_files.is_empty() {
-                matched_external_import = true;
+                scan.external = true;
                 continue;
             }
-            matched_project_import = true;
+            scan.project = true;
             let mut visited = HashSet::new();
             for target_fidx in target_files {
-                exact_matches.extend(self.resolve_lua_module_member(
+                scan.exact.extend(self.resolve_lua_module_member(
                     target_fidx,
                     member,
                     sub_path,
@@ -263,16 +261,7 @@ impl<'a> ResolverCtx<'a> {
             }
         }
 
-        if !exact_matches.is_empty() {
-            ImportLookup::Matched(tag_matches(
-                exact_matches.into_iter().collect(),
-                Confidence::Exact,
-            ))
-        } else if matched_external_import && !matched_project_import {
-            ImportLookup::ExternalImport
-        } else {
-            ImportLookup::NotImported
-        }
+        scan.finish()
     }
 }
 
