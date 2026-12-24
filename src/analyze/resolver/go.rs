@@ -24,7 +24,8 @@ impl<'a> ResolverCtx<'a> {
         file: &ExtractedFile,
         callee_name: &str,
     ) -> Vec<usize> {
-        self.named_in_files(LanguageFamily::Go, self.go_package_files(file), callee_name)
+        let family = file.language.family();
+        self.named_in_files(family, self.go_package_files(file), callee_name)
             .filter(|&i| {
                 let info = &self.indexed[i];
                 info.file_idx != file_idx && info.is_package_level()
