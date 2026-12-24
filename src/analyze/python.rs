@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, line_count, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall,
-    RawDef, RawImport,
+    format_signature, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
+    RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::HashMap;
@@ -26,17 +26,11 @@ impl LanguageExtractor for PythonExtractor {
         };
         ctx.walk(tree.root_node());
         ExtractedFile {
-            path: path.to_string(),
-            language: Language::Python,
             defs: ctx.defs,
             imports: ctx.imports,
             calls: ctx.calls,
             class_bases: ctx.class_bases,
-            defined_types: HashMap::new(),
-            declared_mods: Vec::new(),
-            package_name: None,
-            allow_module_entry: true,
-            line_count: line_count(source),
+            ..ExtractedFile::new(path, Language::Python, source)
         }
     }
 }
@@ -132,7 +126,6 @@ impl<'a> ExtractCtx<'a> {
             name: name.to_string(),
             qualified_name,
             container: container.cloned(),
-            module_scope: String::new(),
             lexical_parent_range: self.fn_ranges.last().copied(),
             kind: if in_class_directly {
                 SymbolKind::Method
@@ -144,12 +137,10 @@ impl<'a> ExtractCtx<'a> {
             col: start.column + 1,
             signature: format_signature(signature.unwrap_or("")),
             is_exported: self.scopes.is_empty() && !name.starts_with('_'),
-            is_export_only: false,
-            inner_self_name: None,
-            in_anon_wrapper: false,
             is_main: self.scopes.is_empty() && name == "main",
             start_byte: node.start_byte(),
             end_byte: node.end_byte(),
+            ..Default::default()
         });
         Some(name)
     }
@@ -204,9 +195,8 @@ impl<'a> ExtractCtx<'a> {
                 source_hint: source_hint.to_string(),
                 kind,
                 relative_dots,
-                module_scope: String::new(),
-                is_reexport: false,
                 is_aliased: child.kind() == "aliased_import",
+                ..Default::default()
             });
         }
     }
@@ -256,7 +246,7 @@ impl<'a> ExtractCtx<'a> {
             col: pos.column + 1,
             byte: node.start_byte(),
             is_method_call,
-            is_constructor_call: false,
+            ..Default::default()
         });
     }
 }

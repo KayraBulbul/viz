@@ -19,7 +19,15 @@ use tree_sitter::Parser;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SIGNATURE_LEN: usize = 160;
 
-#[derive(Debug, Clone)]
+/// `SymbolKind` has no default of its own; a plain function is the neutral definition that
+/// `RawDef`'s `..Default::default()` falls back to.
+impl Default for SymbolKind {
+    fn default() -> Self {
+        Self::Function
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RawDef {
     pub name: String,
     pub qualified_name: String,
@@ -40,14 +48,15 @@ pub struct RawDef {
     pub end_byte: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ImportKind {
+    #[default]
     Module,
     Symbol,
     Glob,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RawImport {
     pub local_name: String,
     pub imported_name: Option<String>,
@@ -59,7 +68,7 @@ pub struct RawImport {
     pub is_aliased: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RawCall {
     pub callee_name: String,
     pub qualifier: Option<String>,
@@ -97,6 +106,25 @@ pub struct ExtractedFile {
     pub package_name: Option<String>,
     pub allow_module_entry: bool,
     pub line_count: usize,
+}
+
+impl ExtractedFile {
+    /// An extraction with no symbols yet; extractors fill in what they find.
+    pub(crate) fn new(path: &str, language: Language, source: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            language,
+            defs: Vec::new(),
+            imports: Vec::new(),
+            calls: Vec::new(),
+            class_bases: HashMap::new(),
+            defined_types: HashMap::new(),
+            declared_mods: Vec::new(),
+            package_name: None,
+            allow_module_entry: true,
+            line_count: line_count(source),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
