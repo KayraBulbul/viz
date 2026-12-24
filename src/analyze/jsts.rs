@@ -5,7 +5,7 @@ use crate::analyze::{
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
-use tree_sitter::{Node, Tree};
+use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct TsExtractor;
 pub struct TsxExtractor;
@@ -111,6 +111,8 @@ struct ExtractCtx<'a> {
     object_owners: HashMap<usize, String>,
     /// Pending walk events; an explicit stack keeps deeply nested files from overflowing the call stack.
     stack: Vec<WalkEvent<'a>>,
+    /// Reused for every `push_children`: a fresh cursor allocates.
+    cursor: Option<TreeCursor<'a>>,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -175,15 +177,9 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
-    /// Pushes `nodes` so they are walked in iteration order.
-    fn push_nodes(&mut self, nodes: impl Iterator<Item = Node<'a>>) {
-        let start = self.stack.len();
-        self.stack.extend(nodes.map(WalkEvent::Enter));
-        self.stack[start..].reverse();
-    }
-
     fn push_children(&mut self, node: Node<'a>) {
-        self.push_nodes(node.children(&mut node.walk()));
+        let cursor = self.cursor.get_or_insert_with(|| node.walk());
+        push_nodes(&mut self.stack, node.children(cursor));
     }
 
     fn this_container(&self) -> Option<String> {
@@ -308,11 +304,9 @@ impl<'a> ExtractCtx<'a> {
         self.stack.push(WalkEvent::Leave(SCOPE | RANGE | NAMED));
         self.push_children(val);
         self.stack.push(WalkEvent::PushFn(name, val));
-        let mut cursor = node.walk();
-        self.push_nodes(
-            node.children(&mut cursor)
-                .filter(|c| c.id() != raw_val.id()),
-        );
+        let cursor = self.cursor.get_or_insert_with(|| node.walk());
+        let children = node.children(cursor);
+        push_nodes(&mut self.stack, children.filter(|c| c.id() != raw_val.id()));
         true
     }
 
@@ -1063,6 +1057,13 @@ impl<'a> ExtractCtx<'a> {
             ..Default::default()
         });
     }
+}
+
+/// Pushes `nodes` so they are walked in iteration order.
+fn push_nodes<'a>(stack: &mut Vec<WalkEvent<'a>>, nodes: impl Iterator<Item = Node<'a>>) {
+    let start = stack.len();
+    stack.extend(nodes.map(WalkEvent::Enter));
+    stack[start..].reverse();
 }
 
 /// `this` binding of a function value: arrows inherit it, other functions bind `owner`.
