@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
-    RawImport,
+    format_signature, node_text, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall,
+    RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -212,8 +212,7 @@ impl<'a> ExtractCtx<'a> {
         let scope = self.ns_scopes.join("::");
         let Some(target) = target else {
             // Fallback parse for `using namespace a::b;` if tree-sitter wraps differently.
-            let text = node_text(node, self.source).trim();
-            if let Some(rest) = text.strip_prefix("using namespace") {
+            if let Some(rest) = text(node, self.source).strip_prefix("using namespace") {
                 let ns = rest.trim().trim_end_matches(';').trim();
                 let ns = ns.trim_start_matches("::");
                 if !ns.is_empty() {
@@ -329,10 +328,9 @@ impl<'a> ExtractCtx<'a> {
                 (name, segs)
             }
             // Operator and destructor names may legitimately contain `::` or comments.
-            "field_identifier" | "destructor_name" | "operator_name" | "identifier" => (
-                node_text(name_node, self.source).trim().to_string(),
-                Vec::new(),
-            ),
+            "field_identifier" | "destructor_name" | "operator_name" | "identifier" => {
+                (text(name_node, self.source).to_string(), Vec::new())
+            }
             _ => return,
         };
         if name.is_empty() {
@@ -352,8 +350,7 @@ impl<'a> ExtractCtx<'a> {
             .any(|ch| ch.is_error() && ch.end_byte() <= decl.start_byte());
         let span_node = if has_error_before_decl { decl } else { node };
         let is_static = node.named_children(&mut cursor).any(|child| {
-            child.kind() == "storage_class_specifier"
-                && node_text(child, self.source).trim() == "static"
+            child.kind() == "storage_class_specifier" && text(child, self.source) == "static"
         });
 
         // In C/C++, `static` free functions and definitions inside anonymous namespaces in `.c`/`.cpp`
@@ -438,7 +435,7 @@ impl<'a> ExtractCtx<'a> {
         let func = unwrap_c_callee(raw_func);
         let call = match func.kind() {
             "identifier" => {
-                let name = node_text(func, self.source).trim().to_string();
+                let name = text(func, self.source).to_string();
                 new_call(node, func, name.clone(), None, name)
             }
             "qualified_identifier" => {
@@ -449,7 +446,7 @@ impl<'a> ExtractCtx<'a> {
                 let Some(field) = func.child_by_field_name("field") else {
                     return;
                 };
-                let name = node_text(field, self.source).trim().to_string();
+                let name = text(field, self.source).to_string();
                 let qualifier = func
                     .child_by_field_name("argument")
                     .and_then(|arg| extract_c_receiver(arg, self.source));
@@ -615,7 +612,7 @@ fn new_call(
 fn scoped_target(node: Node<'_>, source: &str) -> (String, Option<String>, String) {
     let full = extract_ccpp_qualified_text(node, source);
     let clean = full.trim_start_matches("::");
-    let is_global = node_text(node, source).trim().starts_with("::");
+    let is_global = text(node, source).starts_with("::");
     let prefix = if is_global { "::" } else { "" };
     let raw_target = format!("{prefix}{clean}");
     match clean.rsplit_once("::") {
@@ -640,8 +637,8 @@ fn extract_c_receiver(mut node: Node<'_>, source: &str) -> Option<String> {
             }
             "this" => return Some("this".to_string()),
             "identifier" => {
-                let text = node_text(node, source).trim();
-                return (!text.is_empty()).then(|| text.to_string());
+                let name = text(node, source);
+                return (!name.is_empty()).then(|| name.to_string());
             }
             _ => return None,
         }
@@ -694,15 +691,15 @@ fn extract_ccpp_leaf_text(node: Node<'_>, source: &str) -> String {
         _ => Some(node),
     };
     named.map_or_else(String::new, |n| {
-        let text = node_text(n, source).trim();
+        let full = text(n, source);
         // The `name` of `a::b::c` is the nested `b::c`: drop spaces around its `::`.
         match n.kind() {
-            "qualified_identifier" => text
+            "qualified_identifier" => full
                 .split("::")
                 .map(str::trim)
                 .collect::<Vec<_>>()
                 .join("::"),
-            _ => text.to_string(),
+            _ => full.to_string(),
         }
     })
 }

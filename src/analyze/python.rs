@@ -1,5 +1,5 @@
 use crate::analyze::{
-    format_signature, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
+    format_signature, name_of, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
     RawImport,
 };
 use crate::schema::{Language, SymbolKind};
@@ -249,15 +249,6 @@ impl<'a> ExtractCtx<'a> {
             ..Default::default()
         });
     }
-}
-
-fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
-    node_text(node, source).trim()
-}
-
-fn name_of<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
-    let name = text(node.child_by_field_name("name")?, source);
-    (!name.is_empty()).then_some(name)
 }
 
 fn is_super_call(node: Node<'_>, source: &str) -> bool {

@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
-    RawImport,
+    field_text, format_signature, named_child_of_kind, node_text, text, ExtractedFile, ImportKind,
+    LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -360,7 +360,7 @@ impl<'a> ExtractCtx<'a> {
         if self.record_commonjs_require(name_node, val) {
             return true;
         }
-        let var_name = trimmed(name_node, self.source);
+        let var_name = text(name_node, self.source);
         if name_node.kind() != "identifier" || var_name.is_empty() {
             return false;
         }
@@ -437,7 +437,7 @@ impl<'a> ExtractCtx<'a> {
             }
             "class" => match val.child_by_field_name("name") {
                 Some(name_node) => {
-                    let cls_name = trimmed(name_node, self.source);
+                    let cls_name = text(name_node, self.source);
                     if !cls_name.is_empty() && cls_name != key {
                         self.alias(key, cls_name);
                     }
@@ -542,7 +542,7 @@ impl<'a> ExtractCtx<'a> {
             // A name that is already imported or defined stays that one, and `exports = ...` is
             // not a function.
             "identifier" if self.fn_ranges.is_empty() => {
-                let name = trimmed(left, source);
+                let name = text(left, source);
                 if self.imported.contains(name)
                     || self.is_defined(&self.qualify(name))
                     || name == "exports"
@@ -564,7 +564,7 @@ impl<'a> ExtractCtx<'a> {
                     };
                     object = proto_owner;
                 }
-                let owner = trimmed(object, source);
+                let owner = text(object, source);
                 // Only functions, classes, objects and namespaces this file declares have members
                 // assigned (not `el.onclick = ...` or a stub `service.load = ...`). An imported
                 // owner (also when shadowed) and an already defined method keep their definition.
@@ -628,7 +628,7 @@ impl<'a> ExtractCtx<'a> {
                             self.stack.push(WalkEvent::EnterModuleExport(child))
                         }
                         "shorthand_property_identifier" => {
-                            self.alias_node(trimmed(child, self.source), child)
+                            self.alias_node(text(child, self.source), child)
                         }
                         "spread_element" => {
                             let spread = child
@@ -699,10 +699,7 @@ impl<'a> ExtractCtx<'a> {
 
         // Local `export { a, b as c }` or `export { foo as default }` — including unchanged names
         // so import-then-export barrels (`import { x } from '...'; export { x };`) work.
-        let clause = node
-            .children(&mut node.walk())
-            .find(|c| c.kind() == "export_clause");
-        if let Some(clause) = clause {
+        if let Some(clause) = named_child_of_kind(node, "export_clause") {
             self.record_specifiers(clause, "export_specifier", "", true);
             return;
         }
@@ -775,7 +772,7 @@ impl<'a> ExtractCtx<'a> {
             for part in clause.named_children(&mut clause.walk()) {
                 match part.kind() {
                     "identifier" => {
-                        let local = trimmed(part, self.source);
+                        let local = text(part, self.source);
                         if !local.is_empty() {
                             let kind = ImportKind::Symbol;
                             self.add_import(kind, local, Some("default"), hint, false);
@@ -801,7 +798,7 @@ impl<'a> ExtractCtx<'a> {
         if let Some(hint) = require_specifier(val, source) {
             match name_node.kind() {
                 "identifier" => {
-                    let local = trimmed(name_node, source);
+                    let local = text(name_node, source);
                     if !local.is_empty() {
                         self.add_import(ImportKind::Module, local, None, hint, false);
                     }
@@ -828,7 +825,7 @@ impl<'a> ExtractCtx<'a> {
                 return false;
             };
             if let Some(hint) = require_specifier(obj, source) {
-                let local = trimmed(name_node, source);
+                let local = text(name_node, source);
                 let imported = clean_property_name(node_text(prop, source));
                 if !local.is_empty() && !imported.is_empty() {
                     self.add_import(ImportKind::Symbol, local, Some(imported), hint, false);
@@ -858,7 +855,7 @@ impl<'a> ExtractCtx<'a> {
 
         let (name, qualifier, raw_target, is_method_call, pos) = match target.kind() {
             "identifier" => {
-                let name = trimmed(target, source);
+                let name = text(target, source);
                 // Lowercase ASCII JSX elements (`<div>`, `<span>`) are intrinsic HTML tags,
                 // while uppercase (including Unicode), `$`, and `_` identifiers are components.
                 if site == Site::Jsx && name.starts_with(|c: char| c.is_ascii_lowercase()) {
@@ -947,7 +944,7 @@ impl<'a> ExtractCtx<'a> {
 
     /// `alias(exported, ident_node text)` unless the node is empty.
     fn alias_node(&mut self, exported: &str, ident: Node<'a>) {
-        let target = trimmed(ident, self.source);
+        let target = text(ident, self.source);
         if !target.is_empty() {
             self.alias(exported, target);
         }
@@ -1095,22 +1092,12 @@ fn dotted_name(mut node: Node<'_>, source: &str) -> String {
         node.child_by_field_name("object"),
         node.child_by_field_name("property"),
     ) {
-        parts.push(trimmed(property, source));
+        parts.push(text(property, source));
         node = object;
     }
-    parts.push(trimmed(node, source));
+    parts.push(text(node, source));
     parts.reverse();
     parts.join(".")
-}
-
-fn trimmed<'s>(node: Node<'_>, source: &'s str) -> &'s str {
-    node_text(node, source).trim()
-}
-
-/// Trimmed text of `node`'s `field` child, `None` when missing or empty.
-fn field_text<'s>(node: Node<'_>, field: &str, source: &'s str) -> Option<&'s str> {
-    let text = trimmed(node.child_by_field_name(field)?, source);
-    (!text.is_empty()).then_some(text)
 }
 
 /// Unquoted text of `node`'s `field` child, `None` when missing or empty.
@@ -1147,7 +1134,7 @@ fn react_hoc_arg<'a>(
         }
         let func = unwrap_expr(node.child_by_field_name("function")?);
         let hoc_name = match func.kind() {
-            "identifier" => trimmed(func, source),
+            "identifier" => text(func, source),
             "member_expression" => {
                 clean_property_name(node_text(func.child_by_field_name("property")?, source))
             }
@@ -1173,8 +1160,8 @@ fn hoc_fn<'a>(node: Node<'a>, source: &str) -> Option<Node<'a>> {
 
 /// The component identifier inside `memo(Foo)` / `memo(forwardRef(Foo))`.
 fn hoc_ident<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
-    let is_ident = |n: Node| n.kind() == "identifier" && !trimmed(n, source).is_empty();
-    react_hoc_arg(node, source, is_ident).map(|n| trimmed(n, source))
+    let is_ident = |n: Node| n.kind() == "identifier" && !text(n, source).is_empty();
+    react_hoc_arg(node, source, is_ident).map(|n| text(n, source))
 }
 
 /// Parenthesized/type-assertion wrappers around an expression, one layer at a time.
@@ -1255,7 +1242,7 @@ fn has_type_only_modifier(node: Node<'_>) -> bool {
 fn find_first_ident<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
     node.named_children(&mut node.walk())
         .filter(|c| c.kind() == "identifier")
-        .map(|c| trimmed(c, source))
+        .map(|c| text(c, source))
         .find(|text| !text.is_empty())
 }
 
@@ -1264,7 +1251,7 @@ fn require_specifier<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
         return None;
     }
     let func = node.child_by_field_name("function")?;
-    if func.kind() != "identifier" || trimmed(func, source) != "require" {
+    if func.kind() != "identifier" || text(func, source) != "require" {
         return None;
     }
     let args = node.child_by_field_name("arguments")?;
@@ -1279,11 +1266,11 @@ fn require_specifier<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
 fn destructured_binding<'s>(prop: Node<'_>, source: &'s str) -> Option<(&'s str, &'s str)> {
     let (local, imported) = match prop.kind() {
         "shorthand_property_identifier_pattern" => {
-            let name = trimmed(prop, source);
+            let name = text(prop, source);
             (name, name)
         }
         "object_assignment_pattern" => {
-            let name = trimmed(prop.child_by_field_name("left")?, source);
+            let name = text(prop.child_by_field_name("left")?, source);
             (name, name)
         }
         "pair_pattern" => {
@@ -1297,7 +1284,7 @@ fn destructured_binding<'s>(prop: Node<'_>, source: &'s str) -> Option<(&'s str,
                 return None;
             }
             (
-                trimmed(target, source),
+                text(target, source),
                 clean_property_name(node_text(key, source)),
             )
         }
@@ -1393,7 +1380,7 @@ fn extract_js_qualifier(root: Node<'_>, source: &str) -> Option<String> {
                 break;
             }
             "identifier" | "type_identifier" => {
-                let text = trimmed(curr, source);
+                let text = text(curr, source);
                 if text.is_empty() {
                     return None;
                 }

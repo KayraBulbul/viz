@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
-    RawImport,
+    format_signature, name_of, named_child_of_kind, named_children, node_text, text, ExtractedFile,
+    ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use tree_sitter::{Node, Tree, TreeCursor};
@@ -102,9 +102,7 @@ impl<'a> ExtractCtx<'a> {
     fn handle_node(&mut self, node: Node<'a>) {
         match node.kind() {
             "package_clause" => {
-                let ident = named_children(node)
-                    .into_iter()
-                    .find(|c| c.kind() == "package_identifier");
+                let ident = named_child_of_kind(node, "package_identifier");
                 if let Some(pkg) = ident
                     .map(|c| text(c, self.source))
                     .filter(|p| !p.is_empty())
@@ -162,7 +160,7 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn record_type_spec(&mut self, node: Node<'a>) {
-        let Some(name) = decl_name(node, self.source) else {
+        let Some(name) = name_of(node, self.source) else {
             return;
         };
         if self.fn_ranges.is_empty() {
@@ -192,7 +190,7 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn handle_func_decl(&mut self, node: Node<'a>) {
-        let Some(name) = decl_name(node, self.source) else {
+        let Some(name) = name_of(node, self.source) else {
             return self.push_children(node);
         };
         let is_method = node.kind() == "method_declaration";
@@ -395,20 +393,6 @@ impl<'a> ExtractCtx<'a> {
     }
 }
 
-fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
-    node_text(node, source).trim()
-}
-
-fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
-    node.named_children(&mut node.walk()).collect()
-}
-
-/// Text of a declaration's `name` field, if non-empty.
-fn decl_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    let name = text(node.child_by_field_name("name")?, source);
-    (!name.is_empty()).then_some(name)
-}
-
 /// The node itself, or the only element when it is an `expression_list`.
 fn single_expr(node: Node<'_>) -> Option<Node<'_>> {
     if node.kind() != "expression_list" {
@@ -463,9 +447,7 @@ fn extract_go_qualifier(root: Node<'_>, source: &str) -> Option<String> {
 }
 
 fn extract_go_receiver(recv_list: Node<'_>, source: &str) -> Option<Recv> {
-    let param = named_children(recv_list)
-        .into_iter()
-        .find(|c| c.kind() == "parameter_declaration")?;
+    let param = named_child_of_kind(recv_list, "parameter_declaration")?;
     let var_name = param
         .child_by_field_name("name")
         .map(|n| text(n, source))

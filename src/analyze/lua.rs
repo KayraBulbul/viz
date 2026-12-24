@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
-    RawImport,
+    format_signature, named_child_of_kind, named_children, node_text, text, ExtractedFile,
+    ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -165,11 +165,7 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn handle_assignment(&mut self, node: Node<'a>) -> bool {
-        let list = |kind| {
-            let mut cursor = node.walk();
-            let found = node.named_children(&mut cursor).find(|c| c.kind() == kind);
-            found.map(named_children)
-        };
+        let list = |kind| named_child_of_kind(node, kind).map(named_children);
         let (Some(vars), Some(exprs)) = (list("variable_list"), list("expression_list")) else {
             return false;
         };
@@ -333,10 +329,7 @@ impl<'a> ExtractCtx<'a> {
         if !self.fn_ranges.is_empty() {
             return false;
         }
-        let mut cursor = node.walk();
-        let list = node
-            .named_children(&mut cursor)
-            .find(|c| c.kind() == "expression_list");
+        let list = named_child_of_kind(node, "expression_list");
         let Some(first) = list.and_then(|l| l.named_child(0)) else {
             return false;
         };
@@ -493,14 +486,6 @@ impl<'a> ExtractCtx<'a> {
             ..Default::default()
         });
     }
-}
-
-fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
-    node_text(node, source).trim()
-}
-
-fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
-    node.named_children(&mut node.walk()).collect()
 }
 
 /// Splits the name a function is bound to into `(name, owner_table, kind)`.

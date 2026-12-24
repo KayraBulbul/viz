@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
-use tree_sitter::Parser;
+use tree_sitter::{Node as TsNode, Parser};
 
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SIGNATURE_LEN: usize = 160;
@@ -722,8 +722,34 @@ fn parse_go_module_path(content: &str) -> Option<String> {
     })
 }
 
-pub(crate) fn node_text<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> &'a str {
+pub(crate) fn node_text<'a>(node: TsNode<'_>, source: &'a str) -> &'a str {
     source.get(node.byte_range()).unwrap_or("")
+}
+
+/// `node_text` without surrounding whitespace.
+pub(crate) fn text<'a>(node: TsNode<'_>, source: &'a str) -> &'a str {
+    node_text(node, source).trim()
+}
+
+/// Trimmed text of `node`'s `field` child; `None` when the field is missing or empty.
+pub(crate) fn field_text<'a>(node: TsNode<'_>, field: &str, source: &'a str) -> Option<&'a str> {
+    let text = text(node.child_by_field_name(field)?, source);
+    (!text.is_empty()).then_some(text)
+}
+
+/// The text of a definition's `name` field.
+pub(crate) fn name_of<'a>(node: TsNode<'_>, source: &'a str) -> Option<&'a str> {
+    field_text(node, "name", source)
+}
+
+pub(crate) fn named_children(node: TsNode<'_>) -> Vec<TsNode<'_>> {
+    node.named_children(&mut node.walk()).collect()
+}
+
+/// The first named child of `node` of the given kind.
+pub(crate) fn named_child_of_kind<'a>(node: TsNode<'a>, kind: &str) -> Option<TsNode<'a>> {
+    node.named_children(&mut node.walk())
+        .find(|child| child.kind() == kind)
 }
 
 /// Formats a definition header. Extractors cut `raw` at the body's start byte, so a `{` left in

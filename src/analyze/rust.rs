@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall,
-    RawDeclaredMod, RawDef, RawImport,
+    format_signature, name_of, node_text, text, ExtractedFile, ImportKind, LanguageExtractor,
+    RawCall, RawDeclaredMod, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -512,15 +512,6 @@ impl<'a> ExtractCtx<'a> {
             }
         }
     }
-}
-
-fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
-    node_text(node, source).trim()
-}
-
-fn name_of<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
-    let name = text(node.child_by_field_name("name")?, source);
-    (!name.is_empty()).then_some(name)
 }
 
 /// A call positioned at `name_node`, attributed to the expression starting at `byte`.
