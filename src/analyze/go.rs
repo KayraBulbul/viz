@@ -1,9 +1,8 @@
 use crate::analyze::{
-    format_signature, line_count, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall,
-    RawDef, RawImport,
+    format_signature, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
+    RawImport,
 };
 use crate::schema::{Language, SymbolKind};
-use std::collections::HashMap;
 use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct GoExtractor;
@@ -29,19 +28,7 @@ impl LanguageExtractor for GoExtractor {
         let root = tree.root_node();
         let mut ctx = ExtractCtx {
             source,
-            out: ExtractedFile {
-                path: path.to_string(),
-                language: Language::Go,
-                defs: Vec::new(),
-                imports: Vec::new(),
-                calls: Vec::new(),
-                class_bases: HashMap::new(),
-                defined_types: HashMap::new(),
-                declared_mods: Vec::new(),
-                package_name: None,
-                allow_module_entry: true,
-                line_count: line_count(source),
-            },
+            out: ExtractedFile::new(path, Language::Go, source),
             cursor: root.walk(),
             stack: vec![Walk::Enter(root)],
             scopes: Vec::new(),
@@ -164,10 +151,8 @@ impl<'a> ExtractCtx<'a> {
             imported_name: None,
             source_hint: path.to_string(),
             kind,
-            relative_dots: 0,
-            module_scope: String::new(),
-            is_reexport: false,
             is_aliased,
+            ..Default::default()
         });
     }
 
@@ -356,7 +341,7 @@ impl<'a> ExtractCtx<'a> {
             col: pos.column + 1,
             byte: call.start_byte(),
             is_method_call,
-            is_constructor_call: false,
+            ..Default::default()
         });
     }
 
@@ -391,7 +376,6 @@ impl<'a> ExtractCtx<'a> {
             name: name.to_string(),
             qualified_name,
             container,
-            module_scope: String::new(),
             lexical_parent_range: self.fn_ranges.last().copied(),
             kind,
             line: start.row + 1,
@@ -401,14 +385,12 @@ impl<'a> ExtractCtx<'a> {
             // Closures are only exported at package level.
             is_exported: is_go_exported(name)
                 && (fn_node.kind() != "func_literal" || self.fn_ranges.is_empty()),
-            is_export_only: false,
-            inner_self_name: None,
-            in_anon_wrapper: false,
             is_main: fn_node.kind() == "function_declaration"
                 && name == "main"
                 && self.scopes.is_empty(),
             start_byte: fn_node.start_byte(),
             end_byte: fn_node.end_byte(),
+            ..Default::default()
         });
     }
 }
