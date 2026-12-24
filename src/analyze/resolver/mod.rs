@@ -227,10 +227,10 @@ fn go_package_key(file: &ExtractedFile) -> (String, String) {
 
 /// One table per language family, so lookups by `&str` need no `(family, String)` key.
 #[derive(Default)]
-struct ByFamily<T>([T; 6]);
+struct ByFamily<T>([T; 7]);
 
 // `ByFamily` holds one slot per `LanguageFamily` variant, indexed by discriminant.
-const _: () = assert!(LanguageFamily::CCpp as usize == 5);
+const _: () = assert!(LanguageFamily::Odin as usize == 6);
 
 impl<T> ByFamily<T> {
     fn of(&self, family: LanguageFamily) -> &T {
@@ -1486,6 +1486,7 @@ impl<'a> ResolverCtx<'a> {
             LanguageFamily::Lua => self.resolve_lua_imports(site),
             LanguageFamily::CCpp => self.resolve_ccpp_imports(site),
             LanguageFamily::Python => self.resolve_python_imports(site),
+            LanguageFamily::Odin => ImportLookup::NotImported,
         }
     }
 }

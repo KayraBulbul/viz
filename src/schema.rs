@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const ANALYZER_VERSION: &str = "0.1.0-ts-6";
+pub const ANALYZER_VERSION: &str = "0.1.0-ts-7";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LanguageFamily {
@@ -12,6 +12,7 @@ pub enum LanguageFamily {
     Go,
     Lua,
     CCpp,
+    Odin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -27,13 +28,14 @@ pub enum Language {
     Lua,
     C,
     Cpp,
+    Odin,
 }
 
 impl Language {
     pub fn from_path(path: &Path) -> Option<Self> {
-        // Longest known extension is 3 bytes: lowercase on the stack, not the heap.
+        // Longest known extension is 4 bytes: lowercase on the stack, not the heap.
         let ext = path.extension()?.to_str()?;
-        let mut buf = [0u8; 3];
+        let mut buf = [0u8; 4];
         let lower = buf.get_mut(..ext.len())?;
         lower.copy_from_slice(ext.as_bytes());
         lower.make_ascii_lowercase();
@@ -46,6 +48,7 @@ impl Language {
             b"jsx" => Some(Self::Jsx),
             b"go" => Some(Self::Go),
             b"lua" => Some(Self::Lua),
+            b"odin" => Some(Self::Odin),
             b"c" | b"h" => Some(Self::C),
             b"cc" | b"cpp" | b"cxx" | b"hh" | b"hpp" | b"hxx" => Some(Self::Cpp),
             _ => None,
@@ -64,6 +67,7 @@ impl Language {
             Self::Lua => "lua",
             Self::C => "c",
             Self::Cpp => "cpp",
+            Self::Odin => "odin",
         }
     }
 
@@ -75,6 +79,7 @@ impl Language {
             Self::Go => LanguageFamily::Go,
             Self::Lua => LanguageFamily::Lua,
             Self::C | Self::Cpp => LanguageFamily::CCpp,
+            Self::Odin => LanguageFamily::Odin,
         }
     }
 }
@@ -171,6 +176,10 @@ mod tests {
         assert_eq!(
             Language::from_path(Path::new("engine.hpp")),
             Some(Language::Cpp)
+        );
+        assert_eq!(
+            Language::from_path(Path::new("main.ODIN")),
+            Some(Language::Odin)
         );
         assert_eq!(Language::from_path(Path::new("README.md")), None);
     }

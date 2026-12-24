@@ -2,6 +2,7 @@ pub mod ccpp;
 pub mod go;
 pub mod jsts;
 pub mod lua;
+pub mod odin;
 pub mod python;
 pub mod resolver;
 pub mod rust;
@@ -190,6 +191,7 @@ pub fn extractor_for(language: Language) -> &'static dyn LanguageExtractor {
         Language::Lua => &lua::LuaExtractor,
         Language::C => &ccpp::CExtractor,
         Language::Cpp => &ccpp::CppExtractor,
+        Language::Odin => &odin::OdinExtractor,
     }
 }
 
