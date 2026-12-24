@@ -906,7 +906,6 @@ impl<'a> ResolverCtx<'a> {
         let imports = &self.files[fidx].imports;
         let in_scope = |imp: &&RawImport| imp.module_scope == inline_scope;
 
-        // Pass 1: named import of a module in `(fidx, inline_scope)`.
         let named = imports.iter().find(|imp| {
             in_scope(imp) && imp.kind != ImportKind::Glob && imp.local_name == mod_name
         });
@@ -932,7 +931,6 @@ impl<'a> ResolverCtx<'a> {
             return out;
         }
 
-        // Pass 2: glob imports in `(fidx, inline_scope)`.
         let mut out = Vec::new();
         for imp in imports.iter().filter(in_scope) {
             if imp.kind != ImportKind::Glob || is_rust_stdlib_path(&imp.source_hint) {
@@ -1159,7 +1157,6 @@ impl<'a> ResolverCtx<'a> {
                 .iter()
                 .filter(|imp| imp.module_scope == inline_scope)
         };
-        // Pass 1: named imports in `(fidx, inline_scope)`.
         let mut tally = Tally::default();
         for imp in scope_imports().filter(|imp| imp.kind != ImportKind::Glob) {
             if let Some((path, name)) = target.import_path(imp, callee_name) {
@@ -1303,6 +1300,9 @@ impl<'a> ResolverCtx<'a> {
         // Resolves `path::name` for one named import; `retry_parent` also looks for an external
         // re-export of the path's last segment.
         let follow = |path: &str, name: &str, retry_parent: bool| {
+            if is_rust_stdlib_path(path) {
+                return Followed::External;
+            }
             if !self.is_in_project_path(file_idx, path, caller_mod_scope) {
                 let is_external =
                     callee.ends_with('!') || !is_rust_proc_macro_crate(crate_name(path));
@@ -1353,21 +1353,13 @@ impl<'a> ResolverCtx<'a> {
                     let Some((parent_mod, _)) = imp.source_hint.rsplit_once("::") else {
                         continue;
                     };
-                    if is_rust_stdlib_path(parent_mod) {
-                        Followed::External
-                    } else {
-                        let target_name = imp.imported_name.as_deref().unwrap_or(callee);
-                        follow(parent_mod, target_name, false)
-                    }
+                    let target_name = imp.imported_name.as_deref().unwrap_or(callee);
+                    follow(parent_mod, target_name, false)
                 }
                 Some(qual) if !qual.starts_with("::") && split_first(qual).0 == imp.local_name => {
-                    if is_rust_stdlib_path(&imp.source_hint) {
-                        Followed::External
-                    } else {
-                        let expanded =
-                            format!("{}{}", imp.source_hint, &qual[imp.local_name.len()..]);
-                        follow(&expanded, callee, true)
-                    }
+                    // `qual` starts with the name this import binds.
+                    let expanded = format!("{}{}", imp.source_hint, &qual[imp.local_name.len()..]);
+                    follow(&expanded, callee, true)
                 }
                 _ => continue,
             };
