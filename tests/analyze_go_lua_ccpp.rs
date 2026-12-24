@@ -1806,9 +1806,10 @@ fn lua_require_finds_modules_of_other_plugins() {
         ("a/lua/shared.lua", module),
         ("b/lua/shared.lua", module),
         ("b/lua/only_b.lua", module),
+        ("b/lua/deep/lua/json.lua", module),
         (
             "a/plugin/a.lua",
-            "require('shared').go()\nrequire('only_b').go()\nrequire('nowhere').go()\n",
+            "require('shared').go()\nrequire('only_b').go()\nrequire('json').go()\nrequire('deep.lua.json').go()\n",
         ),
     ];
     assert_eq!(
@@ -1816,7 +1817,8 @@ fn lua_require_finds_modules_of_other_plugins() {
         [
             exact("a/lua/shared.lua::M.go:2"),
             exact("b/lua/only_b.lua::M.go:2"),
-            external("require(\"nowhere\").go"),
+            external("require(\"json\").go"),
+            exact("b/lua/deep/lua/json.lua::M.go:2"),
         ]
     );
 }
