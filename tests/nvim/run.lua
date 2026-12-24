@@ -743,6 +743,19 @@ run_test("ui expand and collapse rewrite only the affected rows and skip no-op L
   config.setup({})
 end)
 
+-- Mock LSP clients are written in the Neovim 0.11 shape, `client.method(client, ...)`; Neovim 0.10's real
+-- clients have methods that are closures already bound to the client, so bind the mock there.
+local function lsp_client(client)
+  if vim.fn.has("nvim-0.11") == 0 then
+    for name, fn in pairs(client) do
+      if type(fn) == "function" then
+        client[name] = function(...) return fn(client, ...) end
+      end
+    end
+  end
+  return client
+end
+
 run_test("ui redraws roots when a non-empty LSP reply changes what a filter reaches", function()
   local tmp = make_temp_dir("lsp_filter")
   vim.fn.writefile({ "def main():", "    pass", "def helper():", "    pass" }, tmp .. "/a.py")
@@ -766,7 +779,7 @@ run_test("ui redraws roots when a non-empty LSP reply changes what a filter reac
     return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
   end
   local orig_get_clients, orig_input = vim.lsp.get_clients, vim.ui.input
-  local client = {
+  local client = lsp_client({
     id = 901,
     offset_encoding = "utf-16",
     config = { root_dir = tmp },
@@ -783,7 +796,7 @@ run_test("ui redraws roots when a non-empty LSP reply changes what a filter reac
       end)
       return true, 1
     end,
-  }
+  })
   vim.lsp.get_clients = function() return { client } end
   config.setup({ lsp = true, lsp_timeout_ms = 2000 })
 
@@ -819,7 +832,7 @@ run_test("ui redraws roots for an LSP reply that lands after a mode switch", fun
   end
   local orig_get_clients = vim.lsp.get_clients
   vim.lsp.get_clients = function()
-    return { {
+    return { lsp_client({
       id = 902,
       offset_encoding = "utf-16",
       config = { root_dir = tmp },
@@ -832,7 +845,7 @@ run_test("ui redraws roots for an LSP reply that lands after a mode switch", fun
         end)
         return true, 1
       end,
-    } }
+    }) }
   end
   config.setup({ lsp = true, lsp_timeout_ms = 2000 })
 
@@ -1028,7 +1041,7 @@ run_test("lsp merges edges cleanly, disambiguates calls per column, respects con
   -- 3. Async timeout cancels request and passes timed_out=true
   local orig_get_clients = vim.lsp.get_clients
   local cancelled = {}
-  local mock_client = {
+  local mock_client = lsp_client({
     id = 777,
     offset_encoding = "utf-16",
     config = { root_dir = tmp, filetypes = { "python" } },
@@ -1036,7 +1049,7 @@ run_test("lsp merges edges cleanly, disambiguates calls per column, respects con
     supports_method = function() return true end,
     cancel_request = function(_, rid) cancelled[#cancelled + 1] = rid end,
     request = function() return true, 42 end,
-  }
+  })
   vim.lsp.get_clients = function() return { mock_client } end
   config.setup({ lsp = true, lsp_timeout_ms = 80 })
 
@@ -1053,6 +1066,56 @@ run_test("lsp merges edges cleanly, disambiguates calls per column, respects con
 
   vim.lsp.get_clients = orig_get_clients
   config.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp enrichment works with the Neovim 0.10 client methods", function()
+  local tmp = make_temp_dir("lsp_010")
+  local f = tmp .. "/a.ts"
+  vim.fn.writefile({ "/* 🚀 */ function foo() { bar() }", "function bar() {}" }, f)
+  local function node(name, line, col)
+    return { id = "a.ts::" .. name .. ":" .. line, name = name, qualified_name = name, kind = "function", file = "a.ts", line = line, end_line = line, col = col, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = tmp, files = {}, nodes = { node("foo", 1, 12), node("bar", 2, 1) }, edges = {}, entry_points = {} })
+  local function rng(l, a, b) return { start = { line = l, character = a }, ["end"] = { line = l, character = b } } end
+
+  -- 0.10 shape: methods are closures that already bind the client.
+  local requests = {}
+  local client = { id = 5, offset_encoding = "utf-16", config = { root_dir = tmp } }
+  client.is_stopped = function() return false end
+  client.supports_method = function(method, opts) return type(method) == "string" and type(opts) == "table" end
+  client.cancel_request = function() end
+  client.request = function(method, params, cb, bufnr)
+    assert(type(method) == "string" and type(cb) == "function" and (bufnr == nil or type(bufnr) == "number"), "0.10 request signature")
+    requests[#requests + 1] = params
+    if method == "textDocument/prepareCallHierarchy" then
+      cb(nil, { { name = "foo", kind = 12, uri = vim.uri_from_fname(f), range = rng(0, 0, 40), selectionRange = rng(0, 18, 21) } })
+    else
+      cb(nil, { { to = { name = "bar", kind = 12, uri = vim.uri_from_fname(f), range = rng(1, 0, 17), selectionRange = rng(1, 9, 12) }, fromRanges = { rng(0, 26, 29) } } })
+    end
+    return true, #requests
+  end
+  local orig_clients, orig_has = vim.lsp.get_clients, vim.fn.has
+  vim.lsp.get_clients = function() return { client } end
+  vim.fn.has = function(feature) return feature == "nvim-0.11" and 0 or orig_has(feature) end
+  local loaded = package.loaded["viz.lsp"]
+  package.loaded["viz.lsp"] = nil
+  local lsp10 = require("viz.lsp")
+  package.loaded["viz.lsp"] = loaded
+  vim.fn.has = orig_has
+
+  config.setup({ lsp = true })
+  local done, res = false, nil
+  lsp10.enrich_node(idx, idx.nodes_by_id["a.ts::foo:1"], "outgoing", function(r)
+    res, done = r, true
+  end)
+  assert(vim.wait(1000, function() return done end, 10), "enrichment callback did not fire")
+  vim.lsp.get_clients = orig_clients
+  config.setup({})
+  assert_eq(requests[1].position, { line = 0, character = 18 }, "UTF-16 position on the 0.10 API")
+  assert_eq(res and #res, 1, "one merged edge")
+  assert_eq(res[1].source, "lsp", "edge comes from LSP")
+  assert_eq(res[1].callee_id, "a.ts::bar:2", "callee mapped to bar")
   cleanup_dir(tmp)
 end)
 

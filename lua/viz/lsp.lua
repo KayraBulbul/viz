@@ -16,13 +16,24 @@ local function find_loaded_buffer(abs_path)
   end
 end
 
+-- Neovim 0.10 client methods are closures that already bind the client (and take `{ bufnr = }`);
+-- 0.11+ take the client first and a plain bufnr.
+local BOUND_METHODS = vim.fn.has("nvim-0.11") == 0
+
+local function client_call(client, name, ...)
+  if BOUND_METHODS then
+    return client[name](...)
+  end
+  return client[name](client, ...)
+end
+
 local function client_is_alive(client)
-  local ok, stopped = pcall(client.is_stopped, client)
+  local ok, stopped = pcall(client_call, client, "is_stopped")
   return not (ok and stopped == true)
 end
 
 local function client_supports(client, method, bufnr)
-  local ok, supported = pcall(client.supports_method, client, method, bufnr)
+  local ok, supported = pcall(client_call, client, "supports_method", method, BOUND_METHODS and { bufnr = bufnr } or bufnr)
   return ok and supported == true
 end
 
@@ -111,6 +122,17 @@ local function read_source_lines(abs_path, bufnr, start_line, end_line)
   return #out > 0 and out or nil
 end
 
+--- Length of `text` in LSP position units: bytes for "utf-8", code points for "utf-32",
+--- UTF-16 code units (astral characters count twice) otherwise.
+local function utf_units(text, encoding)
+  if encoding == "utf-8" then
+    return #text
+  end
+  local _, chars = text:gsub("[^\128-\191]", "")
+  local _, astral = text:gsub("[\240-\247]", "")
+  return chars + (encoding == "utf-32" and 0 or astral)
+end
+
 local IDENT_BYTE = "[%w_$\128-\255]"
 
 --- Find `name` as a whole word in `line`, scanning from byte index `start_idx` and then
@@ -196,8 +218,7 @@ function M.compute_lsp_position(abs_path, bufnr, node, offset_encoding)
     return nil
   end
 
-  local ok, character = pcall(vim.str_utfindex, chosen_text, offset_encoding or "utf-16", chosen_col)
-  return { line = chosen_line - 1, character = ok and character or chosen_col }
+  return { line = chosen_line - 1, character = utf_units(chosen_text:sub(1, chosen_col), offset_encoding) }
 end
 
 --- Strip a trailing parameter list (`Widget::Widget(int)` -> `Widget::Widget`) and generic
@@ -622,7 +643,7 @@ function M.enrich_node(index, node, mode, callback)
     timer:stop()
     timer:close()
     if cancel_active and active_req_id then
-      pcall(client.cancel_request, client, active_req_id)
+      pcall(client_call, client, "cancel_request", active_req_id)
     end
     active_req_id = nil
   end
@@ -640,7 +661,7 @@ function M.enrich_node(index, node, mode, callback)
     local req_id = active_req_id
     if req_id then
       vim.schedule(function()
-        pcall(client.cancel_request, client, req_id)
+        pcall(client_call, client, "cancel_request", req_id)
       end)
     end
     finish(nil, { timed_out = true })
@@ -650,7 +671,7 @@ function M.enrich_node(index, node, mode, callback)
   -- (after finishing with nil) when the request could not be sent.
   local function send(method, params, on_result)
     local done = false
-    local ok, sent, req_id = pcall(client.request, client, method, params, function(err, result)
+    local ok, sent, req_id = pcall(client_call, client, "request", method, params, function(err, result)
       done = true
       active_req_id = nil
       if not finished then
