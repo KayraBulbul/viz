@@ -226,17 +226,14 @@ impl<'a> ExtractCtx<'a> {
         } else {
             raw_target
         };
-        let pos = name_node.start_position();
-        self.calls.push(RawCall {
-            callee_name: callee_name.to_string(),
-            qualifier: qualifier.map(str::to_string),
-            raw_target: raw_target.to_string(),
-            line: pos.row + 1,
-            col: pos.column + 1,
-            byte: node.start_byte(),
+        self.calls.push(RawCall::new(
+            name_node,
+            node.start_byte(),
+            callee_name.to_string(),
+            qualifier.map(str::to_string),
+            raw_target.to_string(),
             is_method_call,
-            ..Default::default()
-        });
+        ));
     }
 }
 

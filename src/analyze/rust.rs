@@ -370,12 +370,12 @@ impl<'a> ExtractCtx<'a> {
         } else {
             raw_target
         };
-        self.calls.push(new_call(
+        self.calls.push(RawCall::new(
             name_node,
             node.start_byte(),
             callee_name.to_string(),
-            raw_target.to_string(),
             qualifier,
+            raw_target.to_string(),
             is_method_call,
         ));
     }
@@ -393,12 +393,12 @@ impl<'a> ExtractCtx<'a> {
                 let (qualifier, base_name) = full
                     .rsplit_once("::")
                     .map_or((None, full), |(q, n)| (Some(q.to_string()), n));
-                self.calls.push(new_call(
+                self.calls.push(RawCall::new(
                     macro_node,
                     node.start_byte(),
                     format!("{base_name}!"),
-                    format!("{full}!"),
                     qualifier,
+                    format!("{full}!"),
                     false,
                 ));
             }
@@ -490,38 +490,16 @@ impl<'a> ExtractCtx<'a> {
                 } else {
                     (name.to_string(), raw_target)
                 };
-                self.calls.push(new_call(
+                self.calls.push(RawCall::new(
                     curr,
                     curr.start_byte(),
                     callee_name,
-                    raw_target,
                     qualifier,
+                    raw_target,
                     is_method_call,
                 ));
             }
         }
-    }
-}
-
-/// A call positioned at `name_node`, attributed to the expression starting at `byte`.
-fn new_call(
-    name_node: Node<'_>,
-    byte: usize,
-    callee_name: String,
-    raw_target: String,
-    qualifier: Option<String>,
-    is_method_call: bool,
-) -> RawCall {
-    let pos = name_node.start_position();
-    RawCall {
-        callee_name,
-        qualifier,
-        raw_target,
-        line: pos.row + 1,
-        col: pos.column + 1,
-        byte,
-        is_method_call,
-        ..Default::default()
     }
 }
 

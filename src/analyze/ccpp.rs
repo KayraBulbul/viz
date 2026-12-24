@@ -418,14 +418,14 @@ impl<'a> ExtractCtx<'a> {
             return;
         };
         let func = unwrap_c_callee(raw_func);
-        let call = match func.kind() {
+        let (at, name, qualifier, raw_target, is_method_call) = match func.kind() {
             "identifier" => {
                 let name = text(func, self.source).to_string();
-                new_call(node, func, name.clone(), None, name)
+                (func, name.clone(), None, name, false)
             }
             "qualified_identifier" => {
                 let (name, qualifier, raw_target) = scoped_target(func, self.source);
-                new_call(node, func, name, qualifier, raw_target)
+                (func, name, qualifier, raw_target, false)
             }
             "field_expression" => {
                 let Some(field) = func.child_by_field_name("field") else {
@@ -436,14 +436,13 @@ impl<'a> ExtractCtx<'a> {
                     .child_by_field_name("argument")
                     .and_then(|arg| extract_c_receiver(arg, self.source));
                 let raw_target = format!("{}.{name}", qualifier.as_deref().unwrap_or_default());
-                RawCall {
-                    is_method_call: true,
-                    ..new_call(node, field, name, qualifier, raw_target)
-                }
+                (field, name, qualifier, raw_target, true)
             }
             _ => return,
         };
-        if !call.callee_name.is_empty() {
+        if !name.is_empty() {
+            let byte = node.start_byte();
+            let call = RawCall::new(at, byte, name, qualifier, raw_target, is_method_call);
             self.calls.push(call);
         }
     }
@@ -482,7 +481,14 @@ impl<'a> ExtractCtx<'a> {
         }
         self.calls.push(RawCall {
             is_constructor_call: true,
-            ..new_call(node, ty_node, name, qualifier, raw_target)
+            ..RawCall::new(
+                ty_node,
+                node.start_byte(),
+                name,
+                qualifier,
+                raw_target,
+                false,
+            )
         });
     }
 }
@@ -570,26 +576,6 @@ fn unwrap_c_callee(mut node: Node<'_>) -> Node<'_> {
 fn template_name(node: Node<'_>) -> Option<Node<'_>> {
     node.child_by_field_name("name")
         .or_else(|| node.named_child(0))
-}
-
-/// Builds a plain call; `at` supplies the reported line/column.
-fn new_call(
-    node: Node<'_>,
-    at: Node<'_>,
-    callee_name: String,
-    qualifier: Option<String>,
-    raw_target: String,
-) -> RawCall {
-    let pos = at.start_position();
-    RawCall {
-        callee_name,
-        qualifier,
-        raw_target,
-        line: pos.row + 1,
-        col: pos.column + 1,
-        byte: node.start_byte(),
-        ..Default::default()
-    }
 }
 
 /// Splits a possibly `::`-qualified name into `(callee_name, qualifier, raw_target)`,

@@ -83,6 +83,30 @@ pub struct RawCall {
     pub is_constructor_call: bool,
 }
 
+impl RawCall {
+    /// A call reported at the start of `at` and attributed to the expression starting at `byte`.
+    pub(crate) fn new(
+        at: TsNode<'_>,
+        byte: usize,
+        callee_name: String,
+        qualifier: Option<String>,
+        raw_target: String,
+        is_method_call: bool,
+    ) -> Self {
+        let pos = at.start_position();
+        Self {
+            callee_name,
+            qualifier,
+            raw_target,
+            line: pos.row + 1,
+            col: pos.column + 1,
+            byte,
+            is_method_call,
+            is_constructor_call: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RawDeclaredMod {
     pub name: String,

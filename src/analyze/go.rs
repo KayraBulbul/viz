@@ -328,17 +328,14 @@ impl<'a> ExtractCtx<'a> {
         if callee_name.is_empty() {
             return;
         }
-        let pos = name_node.start_position();
-        self.out.calls.push(RawCall {
-            callee_name: callee_name.to_string(),
+        self.out.calls.push(RawCall::new(
+            name_node,
+            call.start_byte(),
+            callee_name.to_string(),
             qualifier,
             raw_target,
-            line: pos.row + 1,
-            col: pos.column + 1,
-            byte: call.start_byte(),
             is_method_call,
-            ..Default::default()
-        });
+        ));
     }
 
     /// `span_node` gives the def's position and signature start, `fn_node` its body and byte range.

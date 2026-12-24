@@ -853,7 +853,7 @@ impl<'a> ExtractCtx<'a> {
         };
         let source = self.source;
 
-        let (name, qualifier, raw_target, is_method_call, pos) = match target.kind() {
+        let (name, qualifier, raw_target, is_method_call, at) = match target.kind() {
             "identifier" => {
                 let name = text(target, source);
                 // Lowercase ASCII JSX elements (`<div>`, `<span>`) are intrinsic HTML tags,
@@ -861,14 +861,14 @@ impl<'a> ExtractCtx<'a> {
                 if site == Site::Jsx && name.starts_with(|c: char| c.is_ascii_lowercase()) {
                     return;
                 }
-                (name, None, name.to_string(), false, target.start_position())
+                (name, None, name.to_string(), false, target)
             }
             "super" if site == Site::Call => (
                 "constructor",
                 Some("super".to_string()),
                 "super".to_string(),
                 true,
-                target.start_position(),
+                target,
             ),
             "member_expression" => {
                 let Some(prop) = target.child_by_field_name("property") else {
@@ -885,13 +885,7 @@ impl<'a> ExtractCtx<'a> {
                     (None, Site::Call) => format!(".{name}"),
                     (None, _) => name.to_string(),
                 };
-                (
-                    name,
-                    qualifier,
-                    raw_target,
-                    site == Site::Call,
-                    prop.start_position(),
-                )
+                (name, qualifier, raw_target, site == Site::Call, prop)
             }
             _ => return,
         };
@@ -899,14 +893,15 @@ impl<'a> ExtractCtx<'a> {
             return;
         }
         self.calls.push(RawCall {
-            callee_name: name.to_string(),
-            qualifier,
-            raw_target,
-            line: pos.row + 1,
-            col: pos.column + 1,
-            byte: node.start_byte(),
-            is_method_call,
             is_constructor_call: site == Site::New,
+            ..RawCall::new(
+                at,
+                node.start_byte(),
+                name.to_string(),
+                qualifier,
+                raw_target,
+                is_method_call,
+            )
         });
     }
 
