@@ -163,7 +163,7 @@ fn rust_path_attr_entry(
 }
 
 /// Precomputes all `mod` declarations carrying path attributes so lookups in
-/// `resolve_rust_absolute_path` and `resolve_rust_simple_mod_targets` are O(1).
+/// `resolve_rust_absolute_path_from` and `resolve_rust_simple_mod_targets` are O(1).
 pub(super) fn build_rust_path_attrs(
     files: &[ExtractedFile],
     paths: &PathIndexes,

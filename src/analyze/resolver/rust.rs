@@ -1,5 +1,6 @@
 use super::*;
 use std::borrow::Cow;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 /// Definition indices plus the confidence they were found with.
 type Resolved = (Vec<usize>, Confidence);
@@ -58,7 +59,7 @@ impl<'a> Lookup<'a> {
 
 const MEMO_SHARDS: usize = 64;
 
-/// A memo table shared by all resolver threads, sharded by file so lookups rarely contend.
+/// A memo table shared by all resolver threads, sharded by key so lookups rarely contend.
 /// Only for values that depend on the key alone: whichever thread fills an entry stores the value
 /// every other thread would have computed, and threads asking for it meanwhile wait for it.
 struct Memo<V>(Vec<RwLock<HashMap<VisitKey, Arc<OnceLock<V>>>>>);
@@ -71,7 +72,8 @@ impl<V> Default for Memo<V> {
 
 impl<V: Clone> Memo<V> {
     fn get_or_compute(&self, key: VisitKey, compute: impl FnOnce() -> V) -> V {
-        let shard = &self.0[key.0 % MEMO_SHARDS];
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(&key);
+        let shard = &self.0[hash as usize % MEMO_SHARDS];
         let pending = match shard.read().unwrap().get(&key) {
             Some(cell) => match cell.get() {
                 Some(done) => return done.clone(),
@@ -787,7 +789,7 @@ impl<'a> ResolverCtx<'a> {
 
         // 2c. Same-crate split-impl fallback -> Heuristic (uses `rust_contexts.crate_dir` so
         // non-`src` paths like `tests/common` stay scoped to `tests` and never match `src/lib.rs`).
-        // Check the container index FIRST in O(1); only check `mod_imports_type_externally`
+        // Check the container index FIRST in O(1); only check `imports_type_externally`
         // when a same-crate split-impl candidate actually exists.
         let candidates = self.methods_named(LanguageFamily::Rust, type_name, lk.name);
         if candidates.is_empty() {

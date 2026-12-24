@@ -722,7 +722,8 @@ struct ResolverCtx<'a> {
     rust_contexts: &'a [Option<RustCrateContext>],
     rust_aliased_names: &'a HashSet<String>,
     /// The names Rust `use` declarations bind (globs bind none) and the last segments of module
-    /// paths: a name in neither can be neither a re-exported module nor an external import.
+    /// paths, `#[path]` modules included: a name in neither can be neither a re-exported module
+    /// nor an external import.
     rust_imported_names: &'a HashSet<String>,
     rust_module_names: &'a HashSet<String>,
     rust_crates: &'a HashMap<String, String>,
