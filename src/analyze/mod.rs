@@ -833,14 +833,14 @@ pub(crate) fn header<'a>(source: &'a str, span: TsNode<'_>, body: Option<TsNode<
 
 /// Collapses a definition header (see `header`) to one line of at most `MAX_SIGNATURE_LEN`.
 pub(crate) fn format_signature(raw: &str) -> String {
-    let header = raw
+    let joined = raw
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
 
-    let trimmed = header.trim_end_matches(':').trim_end_matches(';').trim();
+    let trimmed = joined.trim_end_matches(':').trim_end_matches(';').trim();
     if trimmed.chars().count() <= MAX_SIGNATURE_LEN {
         trimmed.to_string()
     } else {
