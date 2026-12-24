@@ -1794,3 +1794,25 @@ require("else.where").go()
         ]
     );
 }
+
+#[test]
+fn lua_require_finds_modules_of_other_plugins() {
+    let module = "local M = {}\nfunction M.go() end\nreturn M\n";
+    let files = [
+        ("a/lua/shared.lua", module),
+        ("b/lua/shared.lua", module),
+        ("b/lua/only_b.lua", module),
+        (
+            "a/plugin/a.lua",
+            "require('shared').go()\nrequire('only_b').go()\nrequire('nowhere').go()\n",
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "a/plugin/a.lua"),
+        [
+            exact("a/lua/shared.lua::M.go:2"),
+            exact("b/lua/only_b.lua::M.go:2"),
+            external("require(\"nowhere\").go"),
+        ]
+    );
+}

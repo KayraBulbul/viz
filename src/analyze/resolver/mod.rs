@@ -159,6 +159,11 @@ impl PathIndexes {
             let path = file.path.as_str();
             let family = file.language.family();
             let norm_mod = normalize_module_path(path, family);
+            if let (LanguageFamily::Lua, Some((_, spec))) = (family, norm_mod.rsplit_once("/lua/"))
+            {
+                let key = (family, join_slash(OTHER_LUA_DIRS, spec));
+                ix.by_module_path.entry(key).or_default().push(file_idx);
+            }
             if family == LanguageFamily::Rust {
                 let leaf = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
                 ix.rust_module_names.insert(leaf(strip_extension(path)));

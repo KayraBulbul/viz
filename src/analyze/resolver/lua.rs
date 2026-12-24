@@ -11,6 +11,9 @@ const LUA_GLOBALS: &[&str] = &[
 /// Bounds how many bindings and `require`s are followed to resolve one name.
 const MAX_LUA_STEPS: usize = 64;
 
+/// Stands for every directory that holds a `lua/` directory in the keys of `by_module_path`.
+pub(super) const OTHER_LUA_DIRS: &str = "*/lua";
+
 /// Lua base library functions, sorted.
 #[rustfmt::skip]
 const LUA_BUILTINS: &[&str] = &[
@@ -22,8 +25,9 @@ const LUA_BUILTINS: &[&str] = &[
 
 impl<'a> ResolverCtx<'a> {
     /// Files that a `require(spec)` in `importing_fidx` can load: the first module path that
-    /// matches, trying `<ancestor>/lua/<spec>` (Neovim plugin layout) nearest-first and then
-    /// `<ancestor>/<spec>` (standard Lua project layout).
+    /// matches, trying `<ancestor>/lua/<spec>` (Neovim plugin layout) nearest-first, then
+    /// `<ancestor>/<spec>` (standard Lua project layout), then any other `lua/` directory (other
+    /// plugins on the runtime path).
     fn files_matching_lua_import(&self, importing_fidx: usize, spec: &str) -> Vec<usize> {
         let mod_path = spec.trim().replace('.', "/");
         let mod_path = mod_path.strip_suffix("/init").unwrap_or(&mod_path);
@@ -37,13 +41,14 @@ impl<'a> ResolverCtx<'a> {
         let roots = ancestors
             .clone()
             .map(|d| join_slash(d, "lua"))
-            .chain(ancestors.map(str::to_string));
+            .chain(ancestors.map(str::to_string))
+            .chain([OTHER_LUA_DIRS.to_string()]);
         for root in roots {
             let files = self.module_files(LanguageFamily::Lua, &join_slash(&root, mod_path));
             let found: Vec<usize> = files
                 .iter()
                 .copied()
-                .filter(|&f| f != importing_fidx)
+                .filter(|&f| f != importing_fidx || root.ends_with("lua"))
                 .collect();
             if !found.is_empty() {
                 return found;
