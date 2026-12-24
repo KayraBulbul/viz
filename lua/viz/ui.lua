@@ -145,7 +145,7 @@ local function read_preview_file(s, abs_path)
   -- A buffer with unsaved edits wins over the file on disk.
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(buf) and vim.api.nvim_buf_get_name(buf) == abs_path and vim.bo[buf].modified then
-      return vim.api.nvim_buf_get_lines(buf, 0, -1, false), vim.bo[buf].filetype
+      return vim.api.nvim_buf_get_lines(buf, 0, -1, false), vim.bo[buf].filetype, buf
     end
   end
 
@@ -250,9 +250,12 @@ local function update_preview(s)
     return
   end
 
-  local lines, ft_or_err = read_preview_file(s, abs_path)
+  local lines, ft_or_err, unsaved_buf = read_preview_file(s, abs_path)
   if not lines then
     return set_preview_placeholder(s, " " .. rel .. " ", { ft_or_err })
+  end
+  if unsaved_buf then
+    target_line = cli.map_line(unsaved_buf, target_line, true) -- the scan saw the saved file
   end
 
   if s.preview_file ~= abs_path then
@@ -513,6 +516,9 @@ local function jump_to_current(s)
     vim.notify("viz: " .. tostring(set_err), vim.log.levels.WARN)
   end
 
+  if vim.bo[bufnr].modified then
+    target_line = cli.map_line(bufnr, target_line, true) -- the scan saw the saved file
+  end
   local line = math.min(target_line, math.max(1, vim.api.nvim_buf_line_count(bufnr)))
   local line_text = vim.api.nvim_buf_get_lines(bufnr, line - 1, line, false)[1] or ""
   pcall(vim.api.nvim_win_set_cursor, target_win, { line, math.min(target_col - 1, #line_text) })

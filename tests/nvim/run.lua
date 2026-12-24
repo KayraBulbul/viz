@@ -319,6 +319,20 @@ run_test(":VizCursor maps the cursor through unsaved buffer changes to the saved
   assert_eq(root_at(7, msgs), "third", "cursor on `def third`")
   assert_eq(msgs, {}, "exactly mapped lines do not warn")
 
+  -- The preview and the jump translate the scanned line back to the unsaved text.
+  assert_eq({ cli.map_line(0, 1, true) }, { 3, true }, "saved line 1 is buffer line 3")
+  vim.api.nvim_win_set_cursor(0, { 7, 0 })
+  vim.cmd("VizCursor")
+  assert(vim.wait(5000, function() return ui.is_open() end, 15), ":VizCursor did not open the modal")
+  local preview = ui.get_session().preview_buf
+  local function highlighted()
+    local mark = vim.api.nvim_buf_get_extmarks(preview, -1, 0, -1, {})[1]
+    return mark and vim.api.nvim_buf_get_lines(preview, mark[2], mark[2] + 1, false)[1]
+  end
+  assert(vim.wait(2000, function() return highlighted() == "def third():" end, 10), "preview highlights " .. tostring(highlighted()))
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "tx", false)
+  assert_eq(vim.api.nvim_get_current_line(), "def third():", "jump lands on the function in the unsaved buffer")
+
   vim.api.nvim_buf_set_lines(0, 5, 6, false, { "    return 22", "    x = 1" }) -- grow `second`'s body
   assert_eq(root_at(8, msgs), "third", "cursor below grown lines")
   assert_eq(#msgs, 0, "no warning below the edit")

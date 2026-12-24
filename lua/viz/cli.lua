@@ -472,4 +472,34 @@ function M.scan(opts, callback)
   return handle
 end
 
+--- Translate `line` between a buffer and its saved file, which is what the scan indexed:
+--- buffer line to saved line, or saved line to buffer line with `to_buffer`. The second result
+--- is false when `line` lies in unsaved edits that add or remove lines.
+function M.map_line(bufnr, line, to_buffer)
+  local ok, disk = pcall(vim.fn.readfile, vim.api.nvim_buf_get_name(bufnr))
+  if not ok then
+    return line, true -- never saved: there is no file to translate to
+  end
+  local function text(lines)
+    return table.concat(lines, "\n") .. "\n"
+  end
+  local to, from = text(disk), text(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+  if to_buffer then
+    to, from = from, to
+  end
+  local hunks = vim.diff(to, from, { result_type = "indices", ignore_cr_at_eol = true })
+  local delta = 0
+  for _, h in ipairs(hunks) do
+    local sa, ca, sb, cb = unpack(h) -- `ca` lines of `to` from `sa` are `cb` lines of `from` from `sb`
+    local first = cb == 0 and sb + 1 or sb
+    if line < first then
+      break
+    elseif line < first + cb then
+      return math.max(math.min(sa + line - sb, sa + math.max(ca, 1) - 1), 1), ca == cb
+    end
+    delta = delta + ca - cb
+  end
+  return line + delta, true
+end
+
 return M
