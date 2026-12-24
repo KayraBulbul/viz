@@ -58,7 +58,7 @@ function M.new(index, opts)
     filter = sanitize_line(opts.filter),
     root_node_ids = #root_node_ids > 0 and root_node_ids or nil,
     expanded = {},
-    -- lsp[mode][node_id] = { edges = ..., queried = bool, pending = bool }
+    -- lsp[mode][node_id] = { edges = ..., pending = bool }
     lsp = { outgoing = {}, incoming = {} },
   }
   expand_sole_root(state)
@@ -67,38 +67,25 @@ end
 
 local function lsp_entry(state, mode, node_id, create)
   local by_node = state.lsp[mode]
-  if by_node and create and not by_node[node_id] then
+  if create and not by_node[node_id] then
     by_node[node_id] = {}
   end
-  return by_node and by_node[node_id]
+  return by_node[node_id]
 end
 
---- Register LSP-enriched edges for `(mode, node_id)`.
---- Only overrides Tree-sitter edges when LSP returns a non-empty edge list; an empty
---- or nil reply keeps Tree-sitter edges as fallback.
+--- Register LSP-enriched edges for `(mode, node_id)` and end its pending request. Only a
+--- non-empty list overrides the Tree-sitter edges; an empty or nil reply (no client yet, server
+--- still indexing, timeout) records nothing, so the node is asked again next time.
 function M.set_lsp_edges(state, mode, node_id, edges)
   local entry = lsp_entry(state, mode, node_id, true)
-  if entry then
-    entry.pending = nil
-    entry.queried = true
-    if type(edges) == "table" and #edges > 0 then
-      entry.edges = edges
-    end
+  entry.pending = nil
+  if type(edges) == "table" and #edges > 0 then
+    entry.edges = edges
   end
 end
 
 function M.mark_lsp_pending(state, mode, node_id)
-  local entry = lsp_entry(state, mode, node_id, true)
-  if entry then
-    entry.pending = true
-  end
-end
-
-function M.clear_lsp_pending(state, mode, node_id)
-  local entry = lsp_entry(state, mode, node_id)
-  if entry then
-    entry.pending = nil
-  end
+  lsp_entry(state, mode, node_id, true).pending = true
 end
 
 function M.is_lsp_pending(state, mode, node_id)
@@ -106,9 +93,9 @@ function M.is_lsp_pending(state, mode, node_id)
   return entry ~= nil and entry.pending == true
 end
 
-function M.has_lsp_queried(state, mode, node_id)
+function M.has_lsp_edges(state, mode, node_id)
   local entry = lsp_entry(state, mode, node_id)
-  return entry ~= nil and entry.queried == true
+  return entry ~= nil and entry.edges ~= nil
 end
 
 local function lowercase(s)

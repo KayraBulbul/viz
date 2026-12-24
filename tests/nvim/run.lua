@@ -1423,6 +1423,80 @@ run_test("cursor-mode filter reaches every node of a long call chain", function(
   assert_eq(tree_mod.get_root_ids(state), { "f.py::c6000" }, "node 6000 calls deep is found")
 end)
 
+run_test("ui asks the language server again after a missing client or an empty reply", function()
+  local tmp = make_temp_dir("lsp_retry")
+  vim.fn.writefile({ "def main():", "    pass", "def helper():", "    pass" }, tmp .. "/a.py")
+  local idx
+  cli.scan({ root = tmp, no_cache = true }, function(err, res)
+    assert(not err, err)
+    idx = res
+  end)
+  assert(vim.wait(5000, function() return idx end, 10), "fixture scan timed out")
+  local main_id
+  for id, node in pairs(idx.nodes_by_id) do
+    if node.name == "main" then
+      main_id = id
+    end
+  end
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local calls, reply = 0, {}
+  local client = lsp_client({
+    id = 903,
+    offset_encoding = "utf-16",
+    config = { root_dir = tmp },
+    is_stopped = function() return false end,
+    supports_method = function() return true end,
+    cancel_request = function() end,
+    request = function(_, method, _, cb)
+      vim.schedule(function()
+        if method:find("prepare") then
+          cb(nil, { item("main", 0) })
+        else
+          calls = calls + 1
+          cb(nil, reply)
+        end
+      end)
+      return true, 1
+    end,
+  })
+  local orig_get_clients = vim.lsp.get_clients
+  vim.lsp.get_clients = function() return {} end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx, { root_node_ids = { main_id } })
+  local function wait_idle() vim.wait(100, function() return false end) end
+  local function reopen_row() -- collapse and expand the root again
+    vim.api.nvim_win_set_cursor(s.tree_win, { 1, 0 })
+    vim.api.nvim_feedkeys("h", "tx", false)
+    vim.api.nvim_feedkeys("l", "tx", false)
+    wait_idle()
+  end
+  wait_idle() -- no client attached yet
+  vim.lsp.get_clients = function() return { client } end
+  reopen_row()
+  assert_eq(calls, 1, "a missing client must not stop later queries")
+  assert_eq(#s.rows, 1, "empty reply shows nothing new")
+  reopen_row()
+  assert_eq(calls, 2, "an empty reply must not stop later queries")
+  reply = { { to = item("helper", 2), fromRanges = { range(1, 4, 5) } } }
+  reopen_row()
+  assert_eq(calls, 3, "asked again")
+  assert_eq(#s.rows, 2, "the non-empty reply adds the child")
+  reopen_row()
+  assert_eq(calls, 3, "edges that arrived are kept, not requested again")
+  assert_eq(#s.rows, 2, "child still shown")
+
+  vim.lsp.get_clients = orig_get_clients
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")

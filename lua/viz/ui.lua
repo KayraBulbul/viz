@@ -342,7 +342,7 @@ local function maybe_enrich_lsp(s, row)
   end
   local lsp = require("viz.lsp")
   local tree, mode, node_id = s.tree, s.tree.mode, row.node_id
-  if tree_mod.has_lsp_queried(tree, mode, node_id) then
+  if tree_mod.has_lsp_edges(tree, mode, node_id) then
     return
   end
   local key = lsp_want_key(mode, row)
@@ -354,18 +354,12 @@ local function maybe_enrich_lsp(s, row)
 
   local index = tree.index
   local handle
-  local ok, res = pcall(lsp.enrich_node, index, row.node, mode, function(edges, meta)
+  local ok, res = pcall(lsp.enrich_node, index, row.node, mode, function(edges)
     if handle then
       s.lsp_handles[handle] = nil
     end
     -- Ignore results for a closed session or a graph that was refreshed meanwhile.
     if session ~= s or tree.index ~= index then
-      return
-    end
-    if meta and meta.timed_out then
-      -- Timed-out requests are retryable once the language server finishes indexing.
-      tree_mod.clear_lsp_pending(tree, mode, node_id)
-      s.lsp_want_expand[key] = nil
       return
     end
     tree_mod.set_lsp_edges(tree, mode, node_id, edges)
