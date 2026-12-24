@@ -4803,3 +4803,219 @@ pub mod caller;
     assert!(edges3.contains(&(net_open.id.as_str(), Confidence::Heuristic)));
     assert!(edges3.contains(&(inline_open.id.as_str(), Confidence::Heuristic)));
 }
+
+fn extract(language: viz::schema::Language, source: &str) -> viz::analyze::ExtractedFile {
+    let extractor = viz::analyze::extractor_for(language);
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&extractor.ts_language())
+        .expect("set language");
+    let tree = parser.parse(source, None).expect("parse");
+    extractor.extract("a", source, &tree)
+}
+
+fn call_text_len(file: &viz::analyze::ExtractedFile) -> usize {
+    let qualifier = |c: &viz::analyze::RawCall| c.qualifier.as_ref().map_or(0, String::len);
+    file.calls
+        .iter()
+        .map(|c| c.raw_target.len() + qualifier(c))
+        .sum()
+}
+
+#[test]
+fn long_method_chains_do_not_copy_the_receiver_into_every_call() {
+    use viz::schema::Language;
+    let links = 2000;
+    let py = format!(
+        "(q{})\nos.path.join(x).strip()\na.b.c()\n",
+        (0..links).fold(String::new(), |s, i| s + &format!("\n  .add('k{i}', {i})"))
+    );
+    let py = extract(Language::Python, &py);
+    assert!(
+        call_text_len(&py) <= py.calls.len() * 512,
+        "{}",
+        call_text_len(&py)
+    );
+    let find = |name: &str| py.calls.iter().find(|c| c.callee_name == name).unwrap();
+    assert_eq!(find("strip").qualifier.as_deref(), Some("os.path.join(x)"));
+    assert_eq!(find("c").qualifier.as_deref(), Some("a.b"));
+    assert_eq!(find("c").raw_target, "a.b.c");
+
+    let rs = format!(
+        "fn f() {{ q{}; self.x.y(); foo().bar(); }}",
+        (0..links).fold(String::new(), |s, i| s + &format!(".add(\"k{i}\", {i})"))
+    );
+    let rs = extract(Language::Rust, &rs);
+    assert!(
+        call_text_len(&rs) <= rs.calls.len() * 512,
+        "{}",
+        call_text_len(&rs)
+    );
+    let find = |name: &str| rs.calls.iter().find(|c| c.callee_name == name).unwrap();
+    assert_eq!(find("y").raw_target, "self.x.y");
+    assert_eq!(find("bar").raw_target, "foo().bar");
+}
+
+#[test]
+fn deeply_nested_functions_cap_the_qualified_name() {
+    let depth = 300;
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.rs"),
+        format!("{}g(){}", "fn f(){".repeat(depth), "}".repeat(depth)),
+    )
+    .expect("write a.rs");
+    let py: String = (0..depth)
+        .map(|i| format!("{}def f():\n", " ".repeat(i)))
+        .collect();
+    fs::write(
+        dir.path().join("a.py"),
+        format!("{py}{}pass\n", " ".repeat(depth)),
+    )
+    .expect("write a.py");
+
+    let graph = scan_no_cache(&dir);
+    let local: Vec<_> = graph.nodes.iter().filter(|n| !n.external).collect();
+    assert_eq!(local.len(), 2 * depth);
+    let longest = local.iter().map(|n| n.qualified_name.len()).max().unwrap();
+    assert!(longest < 100, "qualified name of {longest} bytes");
+    let ids: std::collections::HashSet<_> = graph.nodes.iter().map(|n| &n.id).collect();
+    assert_eq!(ids.len(), graph.nodes.len(), "node ids must stay unique");
+}
+
+#[test]
+fn python_long_receiver_keeps_its_import_root_for_resolution() {
+    let dir = TempDir::new().expect("temp dir");
+    let args = (0..20).fold(String::new(), |s, i| s + &format!("'column_{i}': [{i}], "));
+    fs::write(
+        dir.path().join("a.py"),
+        format!(
+            "import pandas as pd\n\nclass Exporter:\n    def to_csv(self): pass\n\n\
+             def long():\n    pd.DataFrame({{{args}}}).to_csv()\n    pd.DataFrame({{}}).to_csv()\n"
+        ),
+    )
+    .expect("write a.py");
+
+    let graph = scan_no_cache(&dir);
+    let long = find_node(&graph, "a.py", "long");
+    let method = find_node(&graph, "a.py", "Exporter.to_csv");
+    assert!(
+        !edges_from(&graph, &long.id)
+            .iter()
+            .any(|(id, _)| *id == method.id),
+        "calls on an external import must not resolve to a project method"
+    );
+}
+
+#[test]
+fn rust_external_import_is_not_shadowed_by_memoized_deep_query() {
+    // `x` re-exports `clap::Thing` through a glob chain, and crate `b` has its own `Thing`.
+    // The deep query for `crate::x::Thing::go()` must not leak a memoized answer into the
+    // top-level query for `Thing::other()`, which has to stay external (not `b::Thing::other`).
+    let dir = TempDir::new().expect("temp dir");
+    let files = [
+        ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n"),
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+        ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+        ("b/src/lib.rs", "pub struct Thing;\nimpl Thing { pub fn other() {} }\n"),
+        ("a/src/lib.rs", "pub mod x;\npub mod a1;\npub mod a2;\npub mod a3;\npub mod b1;\npub mod n;\npub mod m;\npub mod imp;\npub mod f;\n"),
+        ("a/src/x.rs", "pub use crate::a1::*;\npub use crate::b1::*;\n"),
+        ("a/src/a1.rs", "pub use crate::a2::*;\n"),
+        ("a/src/a2.rs", "pub use crate::a3::*;\n"),
+        ("a/src/a3.rs", "pub use crate::n::*;\n"),
+        ("a/src/b1.rs", "pub use crate::n::*;\n"),
+        ("a/src/n.rs", "pub use crate::m::*;\n"),
+        ("a/src/m.rs", "pub use clap::Thing;\n"),
+        ("a/src/imp.rs", "use crate::x::*;\nimpl Thing { pub fn go() {} }\n"),
+        ("a/src/f.rs", "use crate::x::*;\npub fn f() { crate::x::Thing::go(); Thing::other(); }\n"),
+    ];
+    for (path, text) in files {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        fs::write(path, text).expect("write file");
+    }
+
+    let graph = scan_no_cache(&dir);
+    let f = find_node(&graph, "a/src/f.rs", "f");
+    let callees: Vec<_> = edges_from(&graph, &f.id)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert!(callees.contains(&"ext::Thing::other"), "{callees:?}");
+    assert!(
+        !callees.iter().any(|id| id.starts_with("b/")),
+        "{callees:?}"
+    );
+}
+
+#[test]
+fn rust_static_and_const_initializer_calls_belong_to_module_caller() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.rs"),
+        r#"static CONFIG: Lazy<Config> = Lazy::new(|| load_config());
+const N: usize = compute();
+thread_local! { static X: T = T { #[cfg(a)] f: make() }; }
+lazy_static! { static ref Y: T = build(); }
+criterion_main!(benches);
+impl_trait!(Foo);
+wrap! { #[cfg(b)] fn wrapped() { let v = inner(); } pub const fn w2() -> u8 { inner() } }
+wrap! { const fn w3<T>() where T: X<Y = u8> { inner() } fn z<T, const N: usize>() where T: 'static + X<Y = u8> { inner() } static W: T = make(); fn z2() { inner() } }
+static V: T = m!(a());
+wrap! { pub fn check<const N: usize>() { const { assert!(N > 0) } let v = inner(); } }
+#[doc = include_str!("x.md")]
+struct D;
+struct S;
+impl S { const K: usize = assoc(); }
+mod m { static Q: u8 = modded(); }
+
+fn load_config() {}
+fn compute() {}
+fn make() {}
+fn build() {}
+fn assoc() {}
+fn modded() {}
+fn inner() {}
+fn a() {}
+fn main() { static Z: u8 = inner(); }
+"#,
+    )
+    .expect("write main.rs");
+    // A stray `}` or a half-typed `const` spills function code to file level: not initializer calls.
+    fs::write(
+        dir.path().join("spill.rs"),
+        "fn t() { if x { a(); }}\n    a();\n}\nconst A: u8 =\nfn f(x: u8) { a(); }\n",
+    )
+    .expect("write spill.rs");
+
+    let graph = scan_no_cache(&dir);
+    let module = find_node(&graph, "main.rs", "main.rs::<module>");
+    let edges = edges_from(&graph, &module.id);
+    for callee in ["load_config", "compute", "make", "build", "a"] {
+        let node = find_node(&graph, "main.rs", callee);
+        assert!(!node.is_entry_point, "{callee} has a caller");
+        assert!(edges.iter().any(|(id, _)| *id == node.id), "{callee} edge");
+    }
+    // Initializers inside an impl or inline mod would resolve against the wrong scope: dropped.
+    for callee in ["assoc", "modded"] {
+        assert!(
+            find_node(&graph, "main.rs", callee).is_entry_point,
+            "{callee}"
+        );
+    }
+    // `Lazy::new`, `m!` and the second `make` are the only other real calls: item-level macro invocations, attributes and
+    // calls in macro-wrapped fn bodies are not initializer calls.
+    assert_eq!(edges.len(), 8, "{edges:?}");
+    assert!(!graph
+        .nodes
+        .iter()
+        .any(|n| n.file.as_deref() == Some("spill.rs") && n.name == "<module>"));
+    let main = find_node(&graph, "main.rs", "main");
+    let inner = find_node(&graph, "main.rs", "inner");
+    assert_eq!(
+        edges_from(&graph, &main.id),
+        [(inner.id.as_str(), Confidence::Exact)]
+    );
+    let entries: Vec<_> = graph.entry_points.iter().map(String::as_str).collect();
+    assert_eq!(&entries[..2], [main.id.as_str(), module.id.as_str()]);
+}

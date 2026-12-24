@@ -294,6 +294,194 @@ run_test("init commands :Viz, :VizCursor, :VizRefresh, get_last_index, and cance
   cleanup_dir(tmp)
 end)
 
+run_test(":VizCursor maps the cursor through unsaved buffer changes to the saved file", function()
+  local tmp = make_temp_dir("unsaved")
+  vim.fn.mkdir(tmp .. "/.git", "p")
+  local file = tmp .. "/a.py"
+  vim.fn.writefile({ "def first():", "    return 1", "def second():", "    return 2", "def third():", "    return 3" }, file)
+  viz.setup({ lsp = false })
+  vim.cmd("edit " .. vim.fn.fnameescape(file))
+  local function root_at(line, msgs)
+    vim.api.nvim_win_set_cursor(0, { line, 0 })
+    local notify = vim.notify
+    vim.notify = function(msg) msgs[#msgs + 1] = msg end
+    vim.cmd("VizCursor")
+    assert(vim.wait(5000, function() return ui.is_open() end, 15), ":VizCursor did not open the modal")
+    vim.notify = notify
+    local name = ui.get_session().rows[1].node.name
+    ui.close()
+    return name
+  end
+
+  vim.api.nvim_buf_set_lines(0, 0, 0, false, { "# one", "# two" }) -- everything shifts down by two
+  local msgs = {}
+  assert_eq(root_at(3, msgs), "first", "cursor on `def first` after inserting lines above")
+  assert_eq(root_at(7, msgs), "third", "cursor on `def third`")
+  assert_eq(msgs, {}, "exactly mapped lines do not warn")
+
+  -- The preview and the jump translate the scanned line back to the unsaved text.
+  assert_eq({ cli.map_line(0, 1, true) }, { 3, true }, "saved line 1 is buffer line 3")
+  vim.api.nvim_win_set_cursor(0, { 7, 0 })
+  vim.cmd("VizCursor")
+  assert(vim.wait(5000, function() return ui.is_open() end, 15), ":VizCursor did not open the modal")
+  local preview = ui.get_session().preview_buf
+  local function highlighted()
+    local mark = vim.api.nvim_buf_get_extmarks(preview, -1, 0, -1, {})[1]
+    return mark and vim.api.nvim_buf_get_lines(preview, mark[2], mark[2] + 1, false)[1]
+  end
+  assert(vim.wait(2000, function() return highlighted() == "def third():" end, 10), "preview highlights " .. tostring(highlighted()))
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "tx", false)
+  assert_eq(vim.api.nvim_get_current_line(), "def third():", "jump lands on the function in the unsaved buffer")
+
+  vim.api.nvim_buf_set_lines(0, 5, 6, false, { "    return 22", "    x = 1" }) -- grow `second`'s body
+  assert_eq(root_at(8, msgs), "third", "cursor below grown lines")
+  assert_eq(#msgs, 0, "no warning below the edit")
+  assert_eq(root_at(7, msgs), "second", "cursor on an added line uses the nearest saved line")
+  assert_eq(#msgs, 1, "added lines warn: " .. vim.inspect(msgs))
+
+  -- a longer multi-line edit: replace lines 3-6 so the new `def third(a):` sits inside the hunk
+  vim.cmd("edit!")
+  vim.api.nvim_buf_set_lines(0, 2, 6, false, { "def second(a):", "    return 2 + a", "def third(a):", "    return 3 + a", "    # x" })
+  msgs = {}
+  assert_eq(root_at(5, msgs), "third", "cursor inside a hunk stays within the saved hunk lines")
+
+  vim.cmd("enew!")
+  viz.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("scan indexes a large graph over several event-loop ticks and honours cancel mid-index", function()
+  local tmp = make_temp_dir("slices")
+  local nodes = {}
+  for i = 1, 45000 do
+    nodes[i] = { id = "f" .. math.floor(i / 100) .. ".py::fn" .. i, name = "fn" .. i, file = "f" .. math.floor(i / 100) .. ".py", line = i % 100 + 1, col = 1 }
+  end
+  vim.fn.writefile({ vim.json.encode({ version = 1, root = tmp, nodes = nodes, edges = {}, entry_points = {} }) }, tmp .. "/graph.json")
+  vim.fn.writefile({ "#!/bin/sh", "cat '" .. tmp .. "/graph.json'" }, tmp .. "/fakeviz")
+  vim.fn.setfperm(tmp .. "/fakeviz", "rwxr-xr-x")
+
+  -- count the event-loop ticks the indexing asks for after the JSON has been decoded
+  local ticks, decoded = 0, false
+  local schedule, decode = vim.schedule, vim.json.decode
+  vim.schedule = function(fn)
+    ticks = ticks + (decoded and 1 or 0)
+    return schedule(fn)
+  end
+  local on_decoded
+  vim.json.decode = function(...)
+    local r = decode(...)
+    decoded = true
+    if on_decoded then on_decoded() end
+    return r
+  end
+  local function scan(cb) return cli.scan({ root = tmp, bin = tmp .. "/fakeviz", no_cache = true }, cb) end
+
+  local idx
+  scan(function(err, index)
+    assert(not err, err)
+    idx = index
+  end)
+  assert(vim.wait(10000, function() return idx end, 10), "large scan did not finish")
+  assert(ticks >= 2, "indexing must yield to the event loop, saw " .. ticks .. " ticks")
+  assert_eq(#idx.all_project_nodes, 45000, "all nodes indexed")
+
+  local fired, handle = false, nil
+  on_decoded = function() vim.schedule(function() handle:cancel() end) end
+  handle = scan(function() fired = true end)
+  vim.wait(1500, function() return fired end, 10)
+  assert(not fired, "cancel during indexing must suppress the callback")
+
+  vim.schedule, vim.json.decode = schedule, decode
+  cleanup_dir(tmp)
+end)
+
+run_test("config setup warns once per unknown or invalid option and uses the default", function()
+  local warnings, notify = {}, vim.notify
+  vim.notify = function(msg) warnings[#warnings + 1] = msg end
+  local cfg = config.setup({
+    cache = "no",
+    keymaps = { close = 5, jump = { "<CR>", "o" }, jumpp = "x", refresh = false, filter = {} },
+    lsp_timout_ms = 3,
+    window = { width = -5, border = "bold", tree_ratio = 0.5 },
+    root_markers = { 1, ".git" },
+  })
+  vim.notify = notify
+  assert_eq(cfg.cache, true, "invalid boolean falls back")
+  assert_eq(cfg.keymaps.close, config.defaults.keymaps.close, "invalid keymap falls back")
+  assert_eq(cfg.keymaps.jump, { "<CR>", "o" }, "valid key list is kept")
+  assert_eq({ cfg.keymaps.refresh, cfg.keymaps.filter }, { false, {} }, "keys can be disabled")
+  assert_eq(cfg.window.tree_ratio, 0.5, "valid nested option is kept")
+  assert_eq(cfg.window.border, "bold", "border is left to the UI")
+  assert_eq(cfg.root_markers, { ".git" }, "bad markers dropped")
+  assert_eq(#warnings, 6, "one warning per bad option: " .. vim.inspect(warnings))
+  for _, name in ipairs({ "'cache'", "'keymaps.close'", "'keymaps.jumpp'", "'lsp_timout_ms'", "'window.width'", "'root_markers'" }) do
+    assert(vim.iter(warnings):any(function(w) return w:find(name, 1, true) end), "no warning naming " .. name)
+  end
+
+  warnings = {}
+  vim.notify = function(msg) warnings[#warnings + 1] = msg end
+  config.setup({ lsp = false, window = { width = 0.5 }, keymaps = { close = "q" }, bin = "viz" })
+  vim.notify = notify
+  assert_eq(warnings, {}, "valid options do not warn")
+  config.setup({})
+end)
+
+run_test("get_last_index follows the modal's index after an in-place refresh", function()
+  local tmp = make_temp_dir("last_index")
+  vim.fn.mkdir(tmp .. "/.git", "p")
+  vim.fn.writefile({ "def a(): pass" }, tmp .. "/a.py")
+  viz.setup({ lsp = false })
+  viz.open({ root = tmp })
+  assert(vim.wait(5000, function() return ui.is_open() end, 15), "modal did not open")
+  local before = viz.get_last_index()
+  ui.refresh()
+  assert(vim.wait(5000, function() return ui.get_session().tree.index ~= before end, 15), "refresh did not replace the index")
+  assert(viz.get_last_index() == ui.get_session().tree.index, "get_last_index returns the refreshed index")
+  local refreshed = viz.get_last_index()
+  ui.close()
+  assert(viz.get_last_index() == refreshed, "the refreshed index survives closing the modal")
+
+  -- while a new scan is handed to on_ready, the open modal's index is already superseded
+  viz.open({ root = tmp })
+  assert(vim.wait(5000, ui.is_open, 15), "modal did not reopen")
+  local seen
+  viz.open({ root = tmp, on_ready = function(index) seen = { index, viz.get_last_index() } end })
+  assert(vim.wait(5000, function() return seen end, 15), "on_ready did not run")
+  assert(seen[1] == seen[2], "get_last_index is the new index inside on_ready")
+  ui.close()
+  viz.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("cli index_graph sorts per-file nodes eagerly and edge lists lazily on first read", function()
+  local function node(file, name, line, col)
+    return { id = file .. "::" .. name, name = name, file = file, line = line, col = col }
+  end
+  local idx = cli.index_graph({
+    version = 1,
+    root = "/proj",
+    nodes = { node("b.py", "z", 9, 1), node("a.py", "y", 5, 1), node("a.py", "x", 2, 1), node("b.py", "w", 3, 1), { id = "ext::p", external = true } },
+    edges = {
+      { caller_id = "a.py::y", callee_id = "b.py::z", file = "a.py", line = 7, col = 1 },
+      { caller_id = "a.py::y", callee_id = "a.py::x", file = "a.py", line = 6, col = 1 },
+      { caller_id = "b.py::z", callee_id = "a.py::x", file = "b.py", line = 10, col = 1 },
+      { caller_id = "b.py::w", callee_id = "a.py::x", file = "b.py", line = 4, col = 1 },
+      { caller_id = "a.py::y", callee_id = "missing", line = 1 },
+    },
+    entry_points = { "a.py::y", "a.py::y", "missing" },
+  })
+  local ids = vim.tbl_map(function(n) return n.id end, idx.all_project_nodes)
+  assert_eq(ids, { "a.py::x", "a.py::y", "b.py::w", "b.py::z" }, "all_project_nodes order")
+  assert_eq(vim.tbl_map(function(n) return n.id end, idx.nodes_by_file["b.py"]), { "b.py::w", "b.py::z" }, "per-file order")
+  assert_eq(idx.entry_points, { "a.py::y" }, "entry points deduped and filtered")
+
+  assert(rawget(idx.outgoing, "a.py::y") == nil, "edge lists are not sorted before they are read")
+  assert_eq(vim.tbl_map(function(e) return e.callee_id end, idx.outgoing["a.py::y"]), { "a.py::x", "b.py::z" }, "outgoing sorted by line")
+  assert_eq(vim.tbl_map(function(e) return e.caller_id end, idx.incoming["a.py::x"]), { "a.py::y", "b.py::w", "b.py::z" }, "incoming sorted by caller file, line")
+  assert(idx.outgoing["a.py::y"][1].source == "treesitter" and idx.outgoing["a.py::y"][1].confidence == "heuristic", "edges are normalized")
+  assert(idx.outgoing["a.py::x"] == nil and idx.incoming["missing"] == nil, "missing lists stay nil")
+end)
+
 -- ============================================================================
 -- Suite 3: Pure call tree engine
 -- ============================================================================
@@ -498,6 +686,204 @@ run_test("ui opens two-pane modal, updates preview safely, survives placeholders
   cleanup_dir(tmp)
 end)
 
+run_test("ui expand and collapse rewrite only the affected rows and skip no-op LSP re-renders", function()
+  config.setup({ lsp = true })
+  local nodes, edges, entry_points = {}, {}, {}
+  for i = 1, 20000 do
+    nodes[i] = { id = "f.py::n" .. i, name = "n" .. i, qualified_name = "n" .. i, kind = "function", file = "f.py", line = i, end_line = i, col = 1, signature = "", is_entry_point = true, external = false }
+    entry_points[i] = nodes[i].id
+  end
+  for _, call in ipairs({ { 7, 8 }, { 7, 9 }, { 7, 10 }, { 8, 7 } }) do
+    edges[#edges + 1] = { caller_id = "f.py::n" .. call[1], callee_id = "f.py::n" .. call[2], file = "f.py", line = call[1], col = 1, confidence = "exact" }
+  end
+  local idx = cli.index_graph({ version = 1, root = "/proj", files = {}, nodes = nodes, edges = edges, entry_points = entry_points })
+  local s = ui.open(idx)
+
+  local written, orig_set_lines = 0, vim.api.nvim_buf_set_lines
+  vim.api.nvim_buf_set_lines = function(buf, first, last, strict, lines)
+    if buf == s.tree_buf then
+      written = written + #lines
+    end
+    return orig_set_lines(buf, first, last, strict, lines)
+  end
+  local function press(line, key)
+    vim.api.nvim_win_set_cursor(s.tree_win, { line, 0 })
+    vim.api.nvim_feedkeys(key, "tx", false)
+  end
+  -- The incrementally patched buffer and rows must equal a fresh render of the same state.
+  local function check(msg)
+    local _, lines = tree_mod.render(s.tree)
+    assert_eq(vim.api.nvim_buf_get_lines(s.tree_buf, 0, -1, false), lines, msg .. ": buffer lines")
+    assert_eq(#s.rows, #lines, msg .. ": row count")
+    for i, row in ipairs(s.rows) do
+      assert(row.line_nr == i and row.text == lines[i], msg .. ": row " .. i)
+      assert(row.parent == nil or s.rows[row.parent.line_nr] == row.parent, msg .. ": parent of row " .. i)
+    end
+  end
+
+  press(7, "l")
+  assert_eq(written, 4, "expanding one row rewrites it and its 3 children only")
+  assert_eq(#s.rows, 20003, "children inserted")
+  assert_eq(vim.api.nvim_win_get_cursor(s.tree_win)[1], 7, "cursor stays on the expanded row")
+  check("expand")
+  -- The no-client LSP lookup finishes without anything changing, so nothing is redrawn.
+  vim.wait(100, function() return false end)
+  assert_eq(written, 4, "no-op LSP result does not re-render")
+
+  press(9, "l") -- children are sorted: n10, n8, n9
+  assert_eq(written, 6, "expanding a child rewrites it and its cycle row only")
+  assert(s.rows[10].is_cycle, "n8 -> n7 is shown as a cycle")
+  check("nested expand")
+
+  press(7, "h")
+  assert_eq(written, 7, "collapsing rewrites one row")
+  assert_eq(#s.rows, 20000, "descendants removed")
+  check("collapse")
+
+  press(7, "l")
+  assert_eq(#s.rows, 20004, "re-expanding restores the nested expansion")
+  check("re-expand")
+
+  local hls = tree_mod.highlights(s.rows[7])
+  assert_eq(
+    hls,
+    { { "VizGlyph", 0, 4 }, { "VizNodeName", 4, 6 }, { "VizLocation", 6, 14 } },
+    "row highlights"
+  )
+  assert_eq(s.rows[7].text, "▾ n7  f.py:7", "row text")
+
+  vim.api.nvim_buf_set_lines = orig_set_lines
+  ui.close()
+  config.setup({})
+end)
+
+-- Mock LSP clients are written in the Neovim 0.11 shape, `client.method(client, ...)`; Neovim 0.10's real
+-- clients have methods that are closures already bound to the client, so bind the mock there.
+local function lsp_client(client)
+  if vim.fn.has("nvim-0.11") == 0 then
+    for name, fn in pairs(client) do
+      if type(fn) == "function" then
+        client[name] = function(...) return fn(client, ...) end
+      end
+    end
+  end
+  return client
+end
+
+run_test("ui redraws roots when a non-empty LSP reply changes what a filter reaches", function()
+  local tmp = make_temp_dir("lsp_filter")
+  vim.fn.writefile({ "def main():", "    pass", "def helper():", "    pass" }, tmp .. "/a.py")
+  local idx
+  cli.scan({ root = tmp, no_cache = true }, function(err, res)
+    assert(not err, err)
+    idx = res
+  end)
+  assert(vim.wait(5000, function() return idx end, 10), "fixture scan timed out")
+  local main_id
+  for id, node in pairs(idx.nodes_by_id) do
+    if node.name == "main" then
+      main_id = id
+    end
+  end
+
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local orig_get_clients, orig_input = vim.lsp.get_clients, vim.ui.input
+  local client = lsp_client({
+    id = 901,
+    offset_encoding = "utf-16",
+    config = { root_dir = tmp },
+    is_stopped = function() return false end,
+    supports_method = function() return true end,
+    cancel_request = function() end,
+    request = function(_, method, _, cb)
+      vim.schedule(function()
+        if method:find("prepare") then
+          cb(nil, { item("main", 0) })
+        else
+          cb(nil, { { to = item("helper", 2), fromRanges = { range(1, 4, 5) } } })
+        end
+      end)
+      return true, 1
+    end,
+  })
+  vim.lsp.get_clients = function() return { client } end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx, { root_node_ids = { main_id } })
+  vim.ui.input = function(_, on_confirm) on_confirm("helper") end
+  vim.api.nvim_feedkeys("/", "tx", false) -- before the reply: `helper` is not reachable from `main`
+  assert_eq(#s.rows, 0, "no match before the LSP reply")
+  assert(vim.wait(2000, function() return #s.rows == 1 end, 10), "LSP reply must surface the match")
+  assert_eq(s.rows[1].node.name, "helper", "filtered root appears")
+  local _, lines = tree_mod.render(s.tree)
+  assert_eq(vim.api.nvim_buf_get_lines(s.tree_buf, 0, -1, false), lines, "buffer equals a fresh render")
+
+  vim.lsp.get_clients, vim.ui.input = orig_get_clients, orig_input
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("ui stays consistent when an LSP reply lands after a mode switch", function()
+  local tmp = make_temp_dir("lsp_mode")
+  vim.fn.writefile({ "def main():", "    pass", "def helper():", "    pass", "def synth():", "    pass" }, tmp .. "/a.py")
+  local function node(name, line)
+    return { id = "a.py::" .. name .. ":" .. line, name = name, qualified_name = name, kind = "function", file = "a.py", line = line, end_line = line + 1, col = 1, signature = "", is_entry_point = false, external = false }
+  end
+  local idx = cli.index_graph({
+    version = 1, root = tmp, files = {}, nodes = { node("main", 1), node("helper", 3) }, edges = {}, entry_points = {},
+  })
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local orig_get_clients = vim.lsp.get_clients
+  local replied = false
+  vim.lsp.get_clients = function()
+    return { lsp_client({
+      id = 902,
+      offset_encoding = "utf-16",
+      config = { root_dir = tmp },
+      is_stopped = function() return false end,
+      supports_method = function() return true end,
+      cancel_request = function() end,
+      request = function(_, method, _, cb)
+        vim.schedule(function()
+          cb(nil, method:find("prepare") and { item("main", 0) } or { { to = item("synth", 4), fromRanges = { range(1, 4, 5) } } })
+          replied = not method:find("prepare")
+        end)
+        return true, 1
+      end,
+    }) }
+  end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx)
+  assert_eq(#s.rows, 2, "roots are the project nodes")
+  vim.api.nvim_win_set_cursor(s.tree_win, { 1, 0 })
+  vim.api.nvim_feedkeys("l", "tx", false) -- asks the server about `main` (outgoing)
+  vim.api.nvim_feedkeys("i", "tx", false) -- switches to incoming before the reply lands
+  assert(vim.wait(2000, function() return replied end, 10), "LSP reply did not arrive")
+  local flushed = false
+  vim.schedule(function() flushed = true end) -- queued after the enrichment callback
+  assert(vim.wait(2000, function() return flushed end, 10))
+  assert_eq(#s.rows, 2, "a synthesised node does not become a root")
+  local _, lines = tree_mod.render(s.tree)
+  assert_eq(vim.api.nvim_buf_get_lines(s.tree_buf, 0, -1, false), lines, "buffer equals a fresh render")
+
+  vim.lsp.get_clients = orig_get_clients
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
 -- ============================================================================
 -- Suite 5: Optional LSP call hierarchy enrichment
 -- ============================================================================
@@ -672,10 +1058,10 @@ run_test("lsp merges edges cleanly, disambiguates calls per column, respects con
   assert_eq(merged_in[1].caller_id, "a.py::<module>:1", "module item mapped to <module>")
   assert_eq(merged_in[1].source, "lsp", "lsp source")
 
-  -- 3. Async timeout cancels request and passes timed_out=true
+  -- 3. Async timeout cancels the request and reports no edges
   local orig_get_clients = vim.lsp.get_clients
   local cancelled = {}
-  local mock_client = {
+  local mock_client = lsp_client({
     id = 777,
     offset_encoding = "utf-16",
     config = { root_dir = tmp, filetypes = { "python" } },
@@ -683,23 +1069,764 @@ run_test("lsp merges edges cleanly, disambiguates calls per column, respects con
     supports_method = function() return true end,
     cancel_request = function(_, rid) cancelled[#cancelled + 1] = rid end,
     request = function() return true, 42 end,
-  }
+  })
   vim.lsp.get_clients = function() return { mock_client } end
   config.setup({ lsp = true, lsp_timeout_ms = 80 })
 
-  local td_done, td_res, td_meta = false, "unset", nil
-  lsp.enrich_node(idx, idx.nodes_by_id["a.py::main:1"], "outgoing", function(res, meta)
+  local td_done, td_res = false, "unset"
+  lsp.enrich_node(idx, idx.nodes_by_id["a.py::main:1"], "outgoing", function(res)
     td_res = res
-    td_meta = meta
     td_done = true
   end)
   assert(vim.wait(1000, function() return td_done end, 10), "timeout callback did not fire")
   assert_eq(td_res, nil, "timeout returns nil")
-  assert_eq(td_meta and td_meta.timed_out, true, "timeout sets timed_out=true")
   assert_eq(cancelled, { 42 }, "timeout cancelled request 42")
 
   vim.lsp.get_clients = orig_get_clients
   config.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp enrichment works with the Neovim 0.10 client methods", function()
+  local tmp = make_temp_dir("lsp_010")
+  local f = tmp .. "/a.ts"
+  vim.fn.writefile({ "/* 🚀 */ function foo() { bar() }", "function bar() {}" }, f)
+  local function node(name, line, col)
+    return { id = "a.ts::" .. name .. ":" .. line, name = name, qualified_name = name, kind = "function", file = "a.ts", line = line, end_line = line, col = col, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = tmp, files = {}, nodes = { node("foo", 1, 12), node("bar", 2, 1) }, edges = {}, entry_points = {} })
+  local function rng(l, a, b) return { start = { line = l, character = a }, ["end"] = { line = l, character = b } } end
+
+  -- 0.10 shape: methods are closures that already bind the client.
+  local requests = {}
+  local client = { id = 5, offset_encoding = "utf-16", config = { root_dir = tmp } }
+  client.is_stopped = function() return false end
+  client.supports_method = function(method, opts) return type(method) == "string" and type(opts) == "table" end
+  client.cancel_request = function() end
+  client.request = function(method, params, cb, bufnr)
+    assert(type(method) == "string" and type(cb) == "function" and (bufnr == nil or type(bufnr) == "number"), "0.10 request signature")
+    requests[#requests + 1] = params
+    if method == "textDocument/prepareCallHierarchy" then
+      cb(nil, { { name = "foo", kind = 12, uri = vim.uri_from_fname(f), range = rng(0, 0, 40), selectionRange = rng(0, 18, 21) } })
+    else
+      cb(nil, { { to = { name = "bar", kind = 12, uri = vim.uri_from_fname(f), range = rng(1, 0, 17), selectionRange = rng(1, 9, 12) }, fromRanges = { rng(0, 26, 29) } } })
+    end
+    return true, #requests
+  end
+  local orig_clients, orig_has = vim.lsp.get_clients, vim.fn.has
+  vim.lsp.get_clients = function() return { client } end
+  vim.fn.has = function(feature) return feature == "nvim-0.11" and 0 or orig_has(feature) end
+  local loaded = package.loaded["viz.lsp"]
+  package.loaded["viz.lsp"] = nil
+  local lsp10 = require("viz.lsp")
+  package.loaded["viz.lsp"] = loaded
+  vim.fn.has = orig_has
+
+  config.setup({ lsp = true })
+  local done, res = false, nil
+  lsp10.enrich_node(idx, idx.nodes_by_id["a.ts::foo:1"], "outgoing", function(r)
+    res, done = r, true
+  end)
+  assert(vim.wait(1000, function() return done end, 10), "enrichment callback did not fire")
+  vim.lsp.get_clients = orig_clients
+  config.setup({})
+  assert_eq(requests[1].position, { line = 0, character = 18 }, "UTF-16 position on the 0.10 API")
+  assert_eq(res and #res, 1, "one merged edge")
+  assert_eq(res[1].source, "lsp", "edge comes from LSP")
+  assert_eq(res[1].callee_id, "a.ts::bar:2", "callee mapped to bar")
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp converts server columns to byte columns using the client's offset encoding", function()
+  local tmp = make_temp_dir("lsp_enc")
+  local f = tmp .. "/a.py"
+  local call_line = '    x = "🚀🚀🚀ééé"; dyn(1)'
+  vim.fn.writefile({ "def main():", call_line, 'x = "é"; def late(): pass' }, f)
+  local function node(name, line, kind, external)
+    return { id = name .. line, name = name, qualified_name = name, kind = kind or "function", file = not external and "a.py" or nil, line = line, end_line = line, col = 1, external = external or false }
+  end
+  local function new_index()
+    return cli.index_graph({
+      version = 1,
+      root = tmp,
+      files = {},
+      nodes = { node("main", 1), node("dyn", 0, "external", true) },
+      edges = { { caller_id = "main1", callee_id = "dyn0", file = "a.py", line = 2, col = call_line:find("dyn"), confidence = "external" } },
+      entry_points = {},
+    })
+  end
+  local function rng(l, a, b) return { start = { line = l, character = a }, ["end"] = { line = l, character = b } } end
+  local utf16 = 21 -- the three rockets count twice in UTF-16
+  local calls = {
+    { to = { name = "dyn", kind = 12, uri = "file:///usr/lib/dyn.py", range = rng(9, 0, 9), selectionRange = rng(9, 0, 3) }, fromRanges = { rng(1, utf16, utf16 + 3) } },
+    { to = { name = "late", kind = 12, uri = vim.uri_from_fname(f), range = rng(2, 0, 30), selectionRange = rng(2, 13, 17) }, fromRanges = { rng(1, 4, 5) } },
+  }
+  for enc, units in pairs({ ["utf-16"] = utf16, ["utf-32"] = utf16 - 3, ["utf-8"] = call_line:find("dyn") - 1 }) do
+    local idx = new_index()
+    calls[1].fromRanges[1] = rng(1, units, units + 3)
+    calls[2].to.selectionRange = rng(2, enc == "utf-8" and 14 or 13, 18)
+    local merged = lsp.merge_edges(idx, idx.nodes_by_id.main1, "outgoing", calls, enc)
+    assert_eq(#merged, 2, enc .. ": dyn and late edges, no stale heuristic edge")
+    assert_eq(merged[1].col, 5, enc .. ": ASCII column unchanged")
+    assert_eq(merged[2].col, call_line:find("dyn"), enc .. ": byte column of dyn")
+    assert_eq(idx.nodes_by_id["lsp::a.py::late:3"].col, 15, enc .. ": synthesized node column is a byte column")
+  end
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp merge replaces only the Tree-sitter edge of the same call site", function()
+  local tmp = make_temp_dir("lsp_site")
+  local f = tmp .. "/a.py"
+  vim.fn.writefile({ "def main():", "    f(len(x))", "    run(); q.w.run()", "    m.get(1)", "def f(x):", "    pass", "def run():", "    std::move(s)", "    size_of::<u8>()" }, f)
+  local function node(id, name, line, external)
+    return { id = id, name = name, qualified_name = name, kind = external and "external" or "function", file = not external and "a.py" or nil, line = line, end_line = line + 1, col = 1, external = external or false }
+  end
+  local function edge(callee, line, col, confidence)
+    return { caller_id = "main", callee_id = callee, file = "a.py", line = line, col = col, confidence = confidence }
+  end
+  local idx = cli.index_graph({
+    version = 1,
+    root = tmp,
+    files = {},
+    nodes = { node("main", "main", 1), node("f", "f", 5), node("run", "run", 7), node("ext::len", "len", 0, true), node("ext::run", "run", 0, true), node("guess", "run", 4), node("guess2", "get", 4), node("ext::std::move", "move", 0, true), node("ext::size_of", "size_of", 0, true) },
+    edges = {
+      edge("f", 2, 5, "exact"),
+      edge("ext::len", 2, 7, "external"),
+      edge("guess", 3, 5, "heuristic"),
+      edge("ext::run", 3, 16, "external"),
+      edge("guess2", 4, 7, "heuristic"),
+      edge("ext::std::move", 8, 5, "external"),
+      edge("ext::size_of", 9, 5, "external"),
+    },
+    entry_points = {},
+  })
+  idx.nodes_by_id["ext::std::move"].qualified_name = "std::move"
+  local function item(name, line)
+    local r = { start = { line = line, character = 4 }, ["end"] = { line = line, character = 5 } }
+    return { name = name, kind = 12, uri = vim.uri_from_fname(f), range = r, selectionRange = r }
+  end
+  local function from(line, col, len) return { start = { line = line, character = col }, ["end"] = { line = line, character = col + (len or 1) } } end
+  local function external(name) return { name = name, kind = 12, uri = "file:///usr/lib/x.rs", range = from(0, 0), selectionRange = from(0, 0) } end
+  local merged = lsp.merge_edges(idx, idx.nodes_by_id.main, "outgoing", {
+    { to = item("f", 4), fromRanges = { from(1, 4), from(3, 4, 5) } }, -- 4:5 starts at the receiver `m` of `m.get`
+    { to = item("run", 6), fromRanges = { from(2, 4, 3) } },
+    { to = external("move"), fromRanges = { from(7, 9, 4) } }, -- the TS column is at `std`, the range at `move`
+    { to = external("size_of"), fromRanges = { from(8, 4, 13) } }, -- the range spans `size_of::<u8>`
+  })
+  local got = {}
+  for _, e in ipairs(merged) do
+    got[#got + 1] = string.format("%s %d:%d %s", e.callee_id, e.line, e.col, e.source)
+  end
+  assert_eq(got, { "f 2:5 lsp", "ext::len 2:7 treesitter", "run 3:5 lsp", "ext::run 3:16 treesitter", "f 4:5 lsp", "lsp_ext::file:///usr/lib/x.rs::move:1 8:10 lsp", "lsp_ext::file:///usr/lib/x.rs::size_of:1 9:5 lsp" }, "other calls on the line survive; guesses at resolved sites are replaced")
+
+  -- Incoming: the covered text is the callee's (`get`), not the LSP caller's.
+  local idx2 = cli.index_graph({
+    version = 1,
+    root = tmp,
+    files = {},
+    nodes = { node("outer", "outer", 1), node("inner", "inner", 5), node("get", "get", 1) },
+    edges = { { caller_id = "outer", callee_id = "get", file = "a.py", line = 4, col = 7, confidence = "heuristic" } },
+    entry_points = {},
+  })
+  local incoming = lsp.merge_edges(idx2, idx2.nodes_by_id.get, "incoming", { { from = item("inner", 4), fromRanges = { from(3, 4, 5) } } })
+  assert_eq({ #incoming, incoming[1].caller_id, incoming[1].source }, { 1, "inner", "lsp" }, "stale heuristic caller replaced")
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp merge drops a Tree-sitter guess only when the LSP range ends where its callee text ends", function()
+  -- Each case: source lines by number, the LSP range {line, col, end line, end col} (1-based, end exclusive) and its
+  -- text, and the Tree-sitter guesses {qualified name, line, col, kept}. One LSP edge is always produced.
+  local cases = {
+    { "pyright: np.array(ab()) keeps np.array", { [2] = "    np.array(ab())" }, { 2, 14, 2, 16 }, "ab", { { "np.array", 2, 8, true } } },
+    { "m.get(b.run()) keeps Cache.get", { [2] = "    m.get(b.run())" }, { 2, 11, 2, 16 }, "b.run", { { "Cache.get", 2, 7, true } } },
+    { "json.loads(read()) keeps json.loads", { [2] = "    json.loads(read())" }, { 2, 16, 2, 20 }, "read", { { "json.loads", 2, 10, true } } },
+    { "Go y.Get(f()) keeps y.Get", { [2] = "    y.Get(f())" }, { 2, 11, 2, 12 }, "f", { { "y.Get", 2, 7, true } } },
+    { "tsserver new m2.Cache replaces the constructor guess", { [5] = "  new m2.Cache(1);" }, { 5, 7, 5, 15 }, "m2.Cache", { { "Cache.constructor", 5, 10, false } } },
+    { "range of just Foo in new m.Foo()", { [5] = "  new m.Foo()" }, { 5, 9, 5, 12 }, "Foo", { { "Foo.constructor", 5, 9, false } } },
+    { "clangd new ns::Point(2): the range covers only ns", { [7] = "  new ns::Point(2)" }, { 7, 7, 7, 9 }, "ns", { { "ns::Point", 7, 7, false } } },
+    { "clangd ns::Point(3)", { [7] = "  ns::Point(3)" }, { 7, 3, 7, 5 }, "ns", { { "ns::Point", 7, 3, false } } },
+    { "clangd Stack<int>::make(): the edge name has no <int>", { [10] = "  Stack<int>::make()" }, { 10, 15, 10, 19 }, "make", { { "Stack::make", 10, 3, false } } },
+    { "inner get survives the outer c.wrap(...).get range", { [4] = "    c.wrap(m.get(1)).get(2)" }, { 4, 5, 4, 25 }, "c.wrap(m.get(1)).get", { { "Cache.get", 4, 14, true } } },
+    {
+      "both inner gets survive a multi-line outer range",
+      { [4] = "  c", [5] = "    .a(m.get(1), m.get(2)).get(2)" },
+      { 4, 3, 5, 31 },
+      "c\n    .a(m.get(1), m.get(2)).get",
+      { { "Cache.get", 5, 10, true }, { "Cache.get", 5, 20, true } },
+    },
+  }
+  local tmp = make_temp_dir("lsp_text")
+  for _, case in ipairs(cases) do
+    local label, src, r, text, guesses = unpack(case)
+    local lines = { "def main():" }
+    for i = 2, math.max(unpack(vim.tbl_keys(src))) do
+      lines[i] = src[i] or ""
+    end
+    vim.fn.writefile(lines, tmp .. "/a.py")
+    local covered = r[1] == r[3] and lines[r[1]]:sub(r[2], r[4] - 1)
+      or lines[r[1]]:sub(r[2]) .. "\n" .. lines[r[3]]:sub(1, r[4] - 1)
+    assert_eq(covered, text, label .. ": the range covers the text it claims")
+
+    local nodes, edges, want = { { id = "main", name = "main", qualified_name = "main", kind = "function", file = "a.py", line = 1, end_line = 1, col = 1, external = false } }, {}, {}
+    for i, g in ipairs(guesses) do
+      local id = "guess" .. i
+      nodes[#nodes + 1] = { id = id, name = g[1]:match("[%w_]+$"), qualified_name = g[1], kind = "function", file = "a.py", line = 1, end_line = 1, col = 1, external = false }
+      edges[#edges + 1] = { caller_id = "main", callee_id = id, file = "a.py", line = g[2], col = g[3], confidence = "heuristic" }
+      if g[4] then
+        want[#want + 1] = id
+      end
+    end
+    local idx = cli.index_graph({ version = 1, root = tmp, files = {}, nodes = nodes, edges = edges, entry_points = {} })
+    local pos = function(l, c) return { line = l - 1, character = c - 1 } end
+    local target = { name = "x", kind = 12, uri = "file:///usr/lib/x.rs", range = { start = pos(1, 1), ["end"] = pos(1, 2) }, selectionRange = { start = pos(1, 1), ["end"] = pos(1, 2) } }
+    local merged = lsp.merge_edges(idx, idx.nodes_by_id.main, "outgoing", { { to = target, fromRanges = { { start = pos(r[1], r[2]), ["end"] = pos(r[3], r[4]) } } } })
+    local got = {}
+    for _, e in ipairs(merged) do
+      if e.source ~= "lsp" then
+        got[#got + 1] = e.callee_id
+      end
+    end
+    table.sort(got)
+    assert_eq(got, want, label)
+    assert_eq(#merged, #want + 1, label .. ": exactly one LSP edge")
+  end
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp position picks the declaration, not a later qualified call, on one-line definitions", function()
+  local tmp = make_temp_dir("lsp_decl")
+  local f = tmp .. "/a.src"
+  vim.fn.writefile({
+    "impl W { fn len(&self) -> usize { helper(); self.v.len() } }",
+    "function close(cb) { return srv.close(cb); }",
+    "void A::run() { B::run(); run(); }",
+    "function M.run() return M.run() end",
+    "template <typename T> Stack<T>::Stack(int n) { helper(); }",
+    "func Len[T any](c C) int { return c.Len(1) }",
+    "def get[T](x): return x.get()",
+    "  foo?(x) { return this.b.foo(x) }",
+    "func (e *Error[T]) Error() string { return fmt.Sprint(e) }",
+    "func (s Set[T]) Set(x T) { s.m.Set(x) }",
+  }, f)
+  local function at(name, line, col)
+    return lsp.compute_lsp_position(f, -1, { name = name, line = line, end_line = line, col = col }, "utf-16")
+  end
+  assert_eq(at("len", 1, 10), { line = 0, character = 12 }, "Rust method before self.v.len()")
+  assert_eq(at("close", 2, 1), { line = 1, character = 9 }, "JS function before srv.close()")
+  assert_eq(at("run", 3, 1), { line = 2, character = 8 }, "qualified C++ definition")
+  assert_eq(at("run", 4, 1), { line = 3, character = 11 }, "qualified Lua definition")
+  assert_eq(at("Stack", 5, 1), { line = 4, character = 32 }, "out-of-class template constructor")
+  assert_eq(at("Len", 6, 1), { line = 5, character = 5 }, "generic Go function")
+  assert_eq(at("get", 7, 1), { line = 6, character = 4 }, "generic Python function")
+  assert_eq(at("foo", 8, 1), { line = 7, character = 2 }, "optional TypeScript method")
+  assert_eq(at("Error", 9, 1), { line = 8, character = 19 }, "method named like its generic receiver type")
+  assert_eq(at("Set", 10, 1), { line = 9, character = 16 }, "method named like its generic receiver type, value receiver")
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp-synthesized nodes never become fallback roots", function()
+  local tmp = make_temp_dir("lsp_roots")
+  local f = tmp .. "/a.py"
+  vim.fn.writefile({ "def x():", "    y()", "def y():", "    pass", "class Klass: pass" }, f)
+  local function node(name, line)
+    return { id = name, name = name, qualified_name = name, kind = "function", file = "a.py", line = line, end_line = line + 1, col = 1, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = tmp, files = {}, nodes = { node("x", 1), node("y", 3) }, edges = {}, entry_points = {} })
+  local state = tree_mod.new(idx, {})
+  local before = tree_mod.get_root_ids(state)
+  local r = { start = { line = 4, character = 6 }, ["end"] = { line = 4, character = 11 } }
+  local merged = lsp.merge_edges(idx, idx.nodes_by_id.x, "outgoing", {
+    { to = { name = "Klass", kind = 5, uri = vim.uri_from_fname(f), range = r, selectionRange = r }, fromRanges = {} },
+  })
+  assert_eq(merged[1].callee_id, "lsp::a.py::Klass:5", "Klass synthesized")
+  assert_eq(tree_mod.get_root_ids(state), before, "root list unchanged by LSP-synthesized nodes")
+  tree_mod.set_filter(state, "klass")
+  assert_eq(tree_mod.get_root_ids(state), { "lsp::a.py::Klass:5" }, "the project filter still finds them")
+  -- A module item for a file the scan has no nodes in becomes that file's `<module>` node.
+  vim.fn.writefile({ "x()" }, tmp .. "/z.py")
+  local top = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 0 } }
+  lsp.merge_edges(idx, idx.nodes_by_id.y, "incoming", {
+    { from = { name = "z.py", kind = 2, uri = vim.uri_from_fname(tmp .. "/z.py"), range = top, selectionRange = top }, fromRanges = {} },
+  })
+  tree_mod.set_filter(state, "z.py")
+  assert_eq(tree_mod.get_root_ids(state), { "z.py::<module>:1" }, "including module nodes the server added")
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp merge skips malformed items and keeps the rest", function()
+  local tmp = make_temp_dir("lsp_bad")
+  local f = tmp .. "/a.py"
+  vim.fn.writefile({ "def main():", "    f(); g()", "def f(): pass", "def g(): pass" }, f)
+  local function node(name, line)
+    return { id = name, name = name, qualified_name = name, kind = "function", file = "a.py", line = line, end_line = line, col = 1, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = tmp, files = {}, nodes = { node("main", 1), node("f", 3), node("g", 4) }, edges = {}, entry_points = {} })
+  local function rng(l, a) return { start = { line = l, character = a }, ["end"] = { line = l, character = a + 1 } } end
+  local function item(name, line) return { name = name, kind = 12, uri = vim.uri_from_fname(f), range = rng(line, 4), selectionRange = rng(line, 4) } end
+  local no_uri = item("f", 2)
+  no_uri.uri = nil
+  local merged = lsp.merge_edges(idx, idx.nodes_by_id.main, "outgoing", {
+    { to = no_uri, fromRanges = { rng(1, 4) } },
+    { to = { name = "f", kind = 12, uri = vim.uri_from_fname(f) }, fromRanges = { rng(1, 4) } },
+    { to = item("f", 2), fromRanges = { rng(1, 4), "bad" } },
+    { fromRanges = { rng(1, 4) } },
+    { to = item("g", 3), fromRanges = { rng(1, 9) } },
+  })
+  assert_eq(#merged, 1, "only the well-formed item is merged")
+  assert_eq({ merged[1].callee_id, merged[1].line, merged[1].col }, { "g", 2, 10 }, "g edge")
+  cleanup_dir(tmp)
+end)
+
+run_test("ui accepts any border Neovim does and falls back to rounded with one warning", function()
+  local idx = cli.index_graph({ version = 1, root = "/proj", files = {}, nodes = {}, edges = {}, entry_points = {} })
+  local warnings, orig_notify = {}, vim.notify
+  vim.notify = function(msg) warnings[#warnings + 1] = msg end
+  config.setup({ window = { border = vim.fn.has("nvim-0.11") == 1 and "bold" or "double" } })
+  local s = ui.open(idx)
+  assert_eq(vim.api.nvim_win_get_config(s.tree_win).border[1], vim.fn.has("nvim-0.11") == 1 and "┏" or "╔", "configured border is used")
+  assert_eq(#warnings, 0, "valid border does not warn")
+  config.setup({ window = { border = "bogus" } })
+  s = ui.open(idx)
+  assert_eq(vim.api.nvim_win_get_config(s.tree_win).border[1], "╭", "unknown border falls back to rounded")
+  assert_eq(#warnings, 1, "one warning")
+  vim.api.nvim_exec_autocmds("VimResized", {})
+  assert(ui.is_open(), "resize keeps the fallback border")
+  config.setup({ window = { border = false } })
+  s = ui.open(idx)
+  assert_eq(vim.api.nvim_win_get_config(s.tree_win).border[1], "╭", "a non-string, non-table border means rounded")
+  vim.notify = orig_notify
+  ui.close()
+  config.setup({})
+end)
+
+run_test("ui opened from another tab replaces the old modal without jumping back to its tab", function()
+  local idx = cli.index_graph({ version = 1, root = "/proj", files = {}, nodes = {}, edges = {}, entry_points = {} })
+  local first_tab = vim.api.nvim_get_current_tabpage()
+  vim.cmd("vsplit")
+  local origin = vim.api.nvim_get_current_win()
+  vim.cmd("wincmd p")
+  ui.open(idx, { origin_win = origin })
+  vim.cmd("tabnew")
+  local second_tab = vim.api.nvim_get_current_tabpage()
+  local s = ui.open(idx)
+  assert_eq(vim.api.nvim_get_current_tabpage(), second_tab, "still in the second tab")
+  assert_eq(vim.api.nvim_get_current_win(), s.tree_win, "new tree has focus")
+  ui.close()
+  assert_eq(vim.api.nvim_get_current_tabpage(), second_tab, "closing returns to the origin in this tab")
+  vim.cmd("tabclose")
+  assert_eq(vim.api.nvim_get_current_tabpage(), first_tab, "back in the first tab")
+  assert_eq(vim.api.nvim_get_current_win(), origin, "the first tab kept its origin window focused")
+  vim.cmd("only")
+end)
+
+run_test("ui opened from insert mode leaves insert mode so keys reach the modal", function()
+  local chan = vim.fn.jobstart({ vim.v.progpath, "--embed", "--headless", "-u", "NONE", "-i", "NONE", "-n", "--cmd", "set rtp^=" .. REPO_ROOT }, { rpc = true })
+  local function lua(code) return vim.rpcrequest(chan, "nvim_exec_lua", code, {}) end
+  vim.rpcrequest(chan, "nvim_input", "i")
+  assert(vim.wait(2000, function() return vim.rpcrequest(chan, "nvim_get_mode").mode == "i" end, 5), "child enters insert mode")
+  lua([[require("viz.ui").open(require("viz.cli").index_graph({ version = 1, root = "/proj", files = {}, nodes = {}, edges = {}, entry_points = {} }))]])
+  local left = vim.wait(2000, function() return vim.rpcrequest(chan, "nvim_get_mode").mode == "n" end, 5)
+  vim.rpcrequest(chan, "nvim_input", "q")
+  local closed = vim.wait(2000, function() return not lua("return require('viz.ui').is_open()") end, 5)
+  vim.fn.jobstop(chan)
+  assert(left, "modal must not stay in insert mode")
+  assert(closed, "q must reach the modal's keymap")
+end)
+
+run_test("cursor-mode filter reaches every node of a long call chain", function()
+  local nodes, edges = {}, {}
+  for i = 1, 6000 do
+    nodes[i] = { id = "f.py::c" .. i, name = "c" .. i, qualified_name = "c" .. i, kind = "function", file = "f.py", line = i, end_line = i, col = 1, signature = "", is_entry_point = false, external = false }
+    edges[i] = { caller_id = "f.py::c" .. i, callee_id = "f.py::c" .. i + 1, file = "f.py", line = i, col = 1, confidence = "exact" }
+  end
+  edges[6000] = nil
+  local idx = cli.index_graph({ version = 1, root = "/proj", files = {}, nodes = nodes, edges = edges, entry_points = {} })
+  local state = tree_mod.new(idx, { root_node_ids = { "f.py::c1" }, filter = "c6000" })
+  assert_eq(tree_mod.get_root_ids(state), { "f.py::c6000" }, "node 6000 calls deep is found")
+end)
+
+run_test("ui asks the language server again after a missing client or an empty reply", function()
+  local tmp = make_temp_dir("lsp_retry")
+  vim.fn.writefile({ "def main():", "    pass", "def helper():", "    pass" }, tmp .. "/a.py")
+  local idx
+  cli.scan({ root = tmp, no_cache = true }, function(err, res)
+    assert(not err, err)
+    idx = res
+  end)
+  assert(vim.wait(5000, function() return idx end, 10), "fixture scan timed out")
+  local main_id
+  for id, node in pairs(idx.nodes_by_id) do
+    if node.name == "main" then
+      main_id = id
+    end
+  end
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local calls, reply = 0, {}
+  local client = lsp_client({
+    id = 903,
+    offset_encoding = "utf-16",
+    config = { root_dir = tmp },
+    is_stopped = function() return false end,
+    supports_method = function() return true end,
+    cancel_request = function() end,
+    request = function(_, method, _, cb)
+      vim.schedule(function()
+        if method:find("prepare") then
+          cb(nil, { item("main", 0) })
+        else
+          calls = calls + 1
+          cb(nil, reply)
+        end
+      end)
+      return true, 1
+    end,
+  })
+  local orig_get_clients = vim.lsp.get_clients
+  vim.lsp.get_clients = function() return {} end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx, { root_node_ids = { main_id } })
+  local function wait_idle() vim.wait(100, function() return false end) end
+  local function reopen_row() -- collapse and expand the root again
+    vim.api.nvim_win_set_cursor(s.tree_win, { 1, 0 })
+    vim.api.nvim_feedkeys("h", "tx", false)
+    vim.api.nvim_feedkeys("l", "tx", false)
+    wait_idle()
+  end
+  wait_idle() -- no client attached yet
+  vim.lsp.get_clients = function() return { client } end
+  reopen_row()
+  assert_eq(calls, 1, "a missing client must not stop later queries")
+  assert_eq(#s.rows, 1, "empty reply shows nothing new")
+  reopen_row()
+  assert_eq(calls, 2, "an empty reply must not stop later queries")
+  reply = { { to = item("helper", 2), fromRanges = { range(1, 4, 5) } } }
+  reopen_row()
+  assert_eq(calls, 3, "asked again")
+  assert_eq(#s.rows, 2, "the non-empty reply adds the child")
+  reopen_row()
+  assert_eq(calls, 3, "edges that arrived are kept, not requested again")
+  assert_eq(#s.rows, 2, "child still shown")
+
+  vim.lsp.get_clients = orig_get_clients
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("ui refresh asks the language server again for every expanded row, nested ones included", function()
+  local tmp = make_temp_dir("lsp_refresh")
+  vim.fn.writefile({ "def main():", "    pass", "def helper():", "    pass", "def leaf():", "    pass" }, tmp .. "/a.py")
+  local idx
+  cli.scan({ root = tmp, no_cache = true }, function(err, res)
+    assert(not err, err)
+    idx = res
+  end)
+  assert(vim.wait(5000, function() return idx end, 10), "fixture scan timed out")
+  local main_id
+  for id, node in pairs(idx.nodes_by_id) do
+    if node.name == "main" then
+      main_id = id
+    end
+  end
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local items = { main = item("main", 0), helper = item("helper", 2), leaf = item("leaf", 4) }
+  local callee = { main = "helper", helper = "leaf" }
+  local client = lsp_client({
+    id = 904,
+    offset_encoding = "utf-16",
+    config = { root_dir = tmp },
+    is_stopped = function() return false end,
+    supports_method = function() return true end,
+    cancel_request = function() end,
+    request = function(_, method, params, cb)
+      vim.schedule(function()
+        if method:find("prepare") then
+          cb(nil, vim.tbl_values(items))
+        else
+          local to = callee[params.item.name]
+          cb(nil, to and { { to = items[to], fromRanges = { range(1, 4, 5) } } } or {})
+        end
+      end)
+      return true, 1
+    end,
+  })
+  local orig_get_clients = vim.lsp.get_clients
+  vim.lsp.get_clients = function() return { client } end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx, { root_node_ids = { main_id } })
+  assert(vim.wait(2000, function() return #s.rows == 2 end, 10), "main expands to helper")
+  vim.api.nvim_win_set_cursor(s.tree_win, { 2, 0 })
+  vim.api.nvim_feedkeys("l", "tx", false)
+  assert(vim.wait(2000, function() return #s.rows == 3 end, 10), "helper expands to leaf")
+
+  ui.refresh()
+  assert(vim.wait(5000, function() return not s.refreshing end, 10), "refresh finished")
+  assert(vim.wait(2000, function() return #s.rows == 3 end, 10), "LSP subtrees survive a refresh")
+  assert_eq(s.rows[3].node.name, "leaf", "nested LSP child is back")
+  local _, lines = tree_mod.render(s.tree)
+  assert_eq(vim.api.nvim_buf_get_lines(s.tree_buf, 0, -1, false), lines, "buffer equals a fresh render")
+
+  vim.lsp.get_clients = orig_get_clients
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("ui refresh restores LSP subtrees below collapsed, filtered and repeated rows", function()
+  local tmp = make_temp_dir("lsp_refresh2")
+  vim.fn.writefile({ "def r1():", "    mid()", "def r2():", "    mid()", "def mid():", "    pass", "def helper():", "    pass", "def leaf():", "    pass" }, tmp .. "/a.py")
+  local idx
+  cli.scan({ root = tmp, no_cache = true }, function(err, res)
+    assert(not err, err)
+    idx = res
+  end)
+  assert(vim.wait(5000, function() return idx end, 10), "fixture scan timed out")
+  local ids = {}
+  for id, node in pairs(idx.nodes_by_id) do
+    ids[node.name] = id
+  end
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local items = { mid = item("mid", 4), helper = item("helper", 6), leaf = item("leaf", 8) }
+  local callee = { mid = "helper", helper = "leaf" } -- LSP-only edges
+  local client = lsp_client({
+    id = 905,
+    offset_encoding = "utf-16",
+    config = { root_dir = tmp },
+    is_stopped = function() return false end,
+    supports_method = function() return true end,
+    cancel_request = function() end,
+    request = function(_, method, params, cb)
+      vim.schedule(function()
+        if method:find("prepare") then
+          cb(nil, vim.tbl_values(vim.tbl_extend("force", items, { r1 = item("r1", 0), r2 = item("r2", 2) })))
+        else
+          local to = callee[params.item.name]
+          cb(nil, to and { { to = items[to], fromRanges = { range(1, 4, 5) } } } or {})
+        end
+      end)
+      return true, 1
+    end,
+  })
+  local orig_get_clients, orig_input = vim.lsp.get_clients, vim.ui.input
+  vim.lsp.get_clients = function() return { client } end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx, { root_node_ids = { ids.r1, ids.r2 } })
+  local function leaves(prefix) -- shown `leaf` rows below the root with id `prefix`
+    local n = 0
+    for _, row in ipairs(s.rows) do
+      n = n + (row.node.name == "leaf" and vim.startswith(row.path_key, prefix) and 1 or 0)
+    end
+    return n
+  end
+  local function refresh()
+    ui.refresh()
+    assert(vim.wait(5000, function() return not s.refreshing end, 10), "refresh finished")
+  end
+  -- `helper` is expanded below r2 only, but a reply for `mid` arrives through r1's path.
+  local r1, r2, mid, helper = ids.r1, ids.r2, ids.mid, ids.helper
+  s.tree.expanded = { [r1] = true, [r1 .. "\0" .. mid] = true, [r2] = true, [r2 .. "\0" .. mid] = true, [r2 .. "\0" .. mid .. "\0" .. helper] = true }
+  refresh()
+  assert(vim.wait(2000, function() return leaves(r2) == 1 end, 10), "a reply restores the subtree expanded under another path")
+
+  -- Collapse both roots, refresh, expand r1 again: nothing was asked while its rows were hidden.
+  s.tree.expanded[r1 .. "\0" .. mid .. "\0" .. helper] = true
+  for line = 1, 2 do
+    vim.api.nvim_win_set_cursor(s.tree_win, { line, 0 })
+    vim.api.nvim_feedkeys("h", "tx", false)
+  end
+  assert_eq(#s.rows, 2, "both roots collapsed")
+  refresh()
+  vim.api.nvim_win_set_cursor(s.tree_win, { 1, 0 })
+  vim.api.nvim_feedkeys("l", "tx", false)
+  assert(vim.wait(2000, function() return leaves(r1) == 1 end, 10), "expanding restores rows that stayed expanded")
+
+  -- Refresh behind a filter, then clear it.
+  vim.ui.input = function(_, on_confirm) on_confirm("zzz_no_match") end
+  vim.api.nvim_feedkeys("/", "tx", false)
+  assert_eq(#s.rows, 0, "filter hides everything")
+  refresh()
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-l>", true, false, true), "tx", false)
+  assert(vim.wait(2000, function() return leaves(r1) == 1 end, 10), "clearing the filter restores the subtrees")
+
+  -- Expanding the same node under two roots while its first request is pending expands both rows.
+  s = ui.open(idx, { root_node_ids = { r1, r2 } })
+  for _, step in ipairs({ { 1, "l" }, { 3, "l" }, { 2, "l" }, { 4, "l" } }) do -- r1, r2, mid below r1, mid below r2
+    vim.api.nvim_win_set_cursor(s.tree_win, { step[1], 0 })
+    vim.api.nvim_feedkeys(step[2], "tx", false)
+  end
+  assert(vim.wait(2000, function() return #s.rows == 6 end, 10), "both `mid` rows show helper")
+
+  -- A filter turns reachable nodes into top-level rows, so a reply can reveal expanded rows anywhere.
+  s = ui.open(idx, { root_node_ids = { r1 }, filter = "a.py" })
+  s.tree.expanded = { [mid] = true, [helper] = true }
+  refresh()
+  assert(vim.wait(2000, function() return #vim.tbl_filter(function(row) return row.node.name == "leaf" end, s.rows) > 0 end, 10), "filtered top-level rows are asked too")
+
+  vim.lsp.get_clients, vim.ui.input = orig_get_clients, orig_input
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("tree keeps expanded paths through LSP-synthesised nodes across an index update", function()
+  local function node(id, name, line)
+    return { id = id, name = name, qualified_name = name, kind = "function", file = "f.py", line = line, end_line = line, col = 1, signature = "", is_entry_point = false, external = false }
+  end
+  local function graph(nodes)
+    return cli.index_graph({ version = 1, root = "/proj", files = {}, nodes = nodes, edges = {}, entry_points = {} })
+  end
+  local old = graph({ node("f.py::a:1", "a", 1), node("lsp::f.py::x:3", "x", 3) })
+  local state = tree_mod.new(old, {})
+  state.expanded = { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }
+  tree_mod.update_index(state, graph({ node("f.py::a:1", "a", 1) }))
+  assert_eq(state.expanded, { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }, "synthesised segment survives")
+  state = tree_mod.new(old, {})
+  state.expanded = { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }
+  tree_mod.update_index(state, graph({ node("f.py::a:1", "a", 1), node("f.py::x:4", "x", 4) }))
+  assert_eq(state.expanded, { ["f.py::a:1"] = true, ["f.py::a:1\0f.py::x:4"] = true }, "a node the scan now finds is remapped")
+  -- A same-named node the scan knew all along is a different function.
+  local both = { node("f.py::a:1", "a", 1), node("f.py::x:5", "x", 5), node("lsp::f.py::x:3", "x", 3) }
+  state = tree_mod.new(graph(both), {})
+  state.expanded = { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }
+  tree_mod.update_index(state, graph({ both[1], both[2] }))
+  assert_eq(state.expanded, { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }, "not remapped onto another x")
+end)
+
+run_test("ui asks the language server once per expanded row when replies arrive at different times", function()
+  local tmp = make_temp_dir("lsp_once")
+  vim.fn.writefile({ "def main():", "    a()", "    b()", "def a():", "    e1()", "def b():", "    e2()", "def e1():", "    pass", "def e2():", "    pass" }, tmp .. "/a.py")
+  local idx
+  cli.scan({ root = tmp, no_cache = true }, function(err, res)
+    assert(not err, err)
+    idx = res
+  end)
+  assert(vim.wait(5000, function() return idx end, 10), "fixture scan timed out")
+  local main_id
+  for id, node in pairs(idx.nodes_by_id) do
+    if node.name == "main" then
+      main_id = id
+    end
+  end
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local items = { main = item("main", 0), a = item("a", 3), b = item("b", 5), e1 = item("e1", 7), e2 = item("e2", 9) }
+  local function call(to, line, len)
+    return { to = items[to], fromRanges = { range(line, 4, 4 + len) } }
+  end
+  -- `b` answers empty; `main` and `a` answer with edges, each after its own delay.
+  local replies = { main = { call("a", 1, 1), call("b", 2, 1) }, a = { call("e1", 4, 2) } }
+  local delay, asked, inflight = {}, {}, 0
+  local client = lsp_client({
+    id = 906,
+    offset_encoding = "utf-16",
+    config = { root_dir = tmp },
+    is_stopped = function() return false end,
+    supports_method = function() return true end,
+    cancel_request = function() end,
+    request = function(_, method, params, cb)
+      local name = not method:find("prepare") and params.item.name
+      if name then
+        asked[name] = (asked[name] or 0) + 1
+      end
+      inflight = inflight + 1
+      vim.defer_fn(function()
+        inflight = inflight - 1
+        cb(nil, name and (replies[name] or {}) or vim.tbl_values(items))
+      end, name and delay[name] or 0)
+      return true, 1
+    end,
+  })
+  local function settle()
+    assert(vim.wait(3000, function() return inflight == 0 end, 10), "requests still pending")
+    vim.wait(60)
+    assert_eq(inflight, 0, "no request follows the last reply")
+  end
+  local orig_get_clients = vim.lsp.get_clients
+  vim.lsp.get_clients = function() return { client } end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx, { root_node_ids = { main_id } })
+  settle()
+  for _, name in ipairs({ "a", "b" }) do
+    for line, row in ipairs(s.rows) do
+      if row.node.name == name and not row.expanded then
+        vim.api.nvim_win_set_cursor(s.tree_win, { line, 0 })
+        vim.api.nvim_feedkeys("l", "tx", false)
+        break
+      end
+    end
+    settle()
+  end
+  local names = vim.tbl_map(function(row) return row.node.name end, s.rows)
+  assert_eq(names, { "main", "a", "e1", "b", "e2" }, "main, a and b are expanded")
+
+  -- After a refresh all three are asked again: `b` answers first, then `main`, then `a`.
+  asked, delay = {}, { main = 30, a = 60 }
+  ui.refresh()
+  assert(vim.wait(5000, function() return not s.refreshing end, 10), "refresh finished")
+  settle()
+  assert_eq(asked, { main = 1, a = 1, b = 1 }, "one request per expanded row")
+
+  vim.lsp.get_clients = orig_get_clients
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp merge reads a caller's file only when an LSP range ends on the caller's line", function()
+  local tmp = make_temp_dir("lsp_reads")
+  vim.fn.writefile({ "def t():", "    pass" }, tmp .. "/a.py")
+  for _, name in ipairs({ "b", "c" }) do
+    vim.fn.writefile({ "def " .. name .. "():", "    o.t()" }, tmp .. "/" .. name .. ".py")
+  end
+  local function node(file, name)
+    return { id = file .. "::" .. name .. ":1", name = name, qualified_name = name, kind = "function", file = file, line = 1, end_line = 2, col = 1, external = false }
+  end
+  local function guess(file, name)
+    return { caller_id = file .. "::" .. name .. ":1", callee_id = "a.py::t:1", file = file, line = 2, col = 7, confidence = "heuristic" }
+  end
+  local idx = cli.index_graph({
+    version = 1, root = tmp, files = {}, entry_points = {},
+    nodes = { node("a.py", "t"), node("b.py", "b"), node("c.py", "c") },
+    edges = { guess("b.py", "b"), guess("c.py", "c") },
+  })
+  local opened, fs_open = {}, vim.uv.fs_open
+  vim.uv.fs_open = function(path, ...)
+    opened[vim.fs.basename(path)] = true
+    return fs_open(path, ...)
+  end
+  local def = { start = { line = 0, character = 4 }, ["end"] = { line = 0, character = 5 } }
+  local site = { start = { line = 1, character = 6 }, ["end"] = { line = 1, character = 7 } }
+  local ok, merged = pcall(lsp.merge_edges, idx, idx.nodes_by_id["a.py::t:1"], "incoming", {
+    { from = { name = "b", kind = 12, uri = vim.uri_from_fname(tmp .. "/b.py"), range = def, selectionRange = def }, fromRanges = { site } },
+  })
+  vim.uv.fs_open = fs_open
+  assert(ok, merged)
+  local got = vim.tbl_map(function(e) return e.caller_id .. " " .. e.confidence end, merged)
+  assert_eq(got, { "b.py::b:1 exact", "c.py::c:1 heuristic" }, "the LSP caller replaces its guess, the other guess stays")
+  assert_eq(opened["c.py"], nil, "c.py has no LSP range, so it is not read")
   cleanup_dir(tmp)
 end)
 

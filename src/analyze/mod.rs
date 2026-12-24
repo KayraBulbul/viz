@@ -11,14 +11,18 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
+use std::ops::Range;
 use std::path::Path;
-use tree_sitter::Parser;
+use tree_sitter::{Node as TsNode, Parser};
 
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SIGNATURE_LEN: usize = 160;
 
-#[derive(Debug, Clone)]
+/// Enclosing scopes kept in a qualified name, so deep nesting does not make output quadratic.
+pub(crate) const MAX_QUALIFIED_SCOPES: usize = 12;
+
+#[derive(Debug, Clone, Default)]
 pub struct RawDef {
     pub name: String,
     pub qualified_name: String,
@@ -39,14 +43,15 @@ pub struct RawDef {
     pub end_byte: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ImportKind {
+    #[default]
     Module,
     Symbol,
     Glob,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RawImport {
     pub local_name: String,
     pub imported_name: Option<String>,
@@ -58,7 +63,7 @@ pub struct RawImport {
     pub is_aliased: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RawCall {
     pub callee_name: String,
     pub qualifier: Option<String>,
@@ -68,6 +73,48 @@ pub struct RawCall {
     pub byte: usize,
     pub is_method_call: bool,
     pub is_constructor_call: bool,
+}
+
+impl RawDef {
+    /// The function `func` as bound at `span` (itself, or the statement that names it): the
+    /// position and signature are `span`'s, the byte range is `func`'s. Callers fill in the rest.
+    pub(crate) fn of_function(source: &str, span: TsNode<'_>, func: TsNode<'_>) -> Self {
+        let (start, end) = (span.start_position(), span.end_position());
+        let body = func.child_by_field_name("body");
+        Self {
+            line: start.row + 1,
+            end_line: end.row + 1,
+            col: start.column + 1,
+            signature: format_signature(header(source, span, span, body)),
+            start_byte: func.start_byte(),
+            end_byte: func.end_byte(),
+            ..Self::default()
+        }
+    }
+}
+
+impl RawCall {
+    /// A call reported at the start of `at` and attributed to the expression starting at `byte`.
+    pub(crate) fn new(
+        at: TsNode<'_>,
+        byte: usize,
+        callee_name: String,
+        qualifier: Option<String>,
+        raw_target: String,
+        is_method_call: bool,
+    ) -> Self {
+        let pos = at.start_position();
+        Self {
+            callee_name,
+            qualifier,
+            raw_target,
+            line: pos.row + 1,
+            col: pos.column + 1,
+            byte,
+            is_method_call,
+            is_constructor_call: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +145,25 @@ pub struct ExtractedFile {
     pub line_count: usize,
 }
 
+impl ExtractedFile {
+    /// An extraction with no symbols yet; extractors fill in what they find.
+    pub(crate) fn new(path: &str, language: Language, source: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            language,
+            defs: Vec::new(),
+            imports: Vec::new(),
+            calls: Vec::new(),
+            class_bases: HashMap::new(),
+            defined_types: HashMap::new(),
+            declared_mods: Vec::new(),
+            package_name: None,
+            allow_module_entry: true,
+            line_count: source.lines().count().max(1),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RustWorkspaceInfo {
     /// Maps normalized crate name (`-` -> `_`) to `<manifest_dir>/src` (or `<manifest_dir>`).
@@ -113,17 +179,17 @@ pub trait LanguageExtractor: Sync {
     fn extract(&self, path: &str, source: &str, tree: &tree_sitter::Tree) -> ExtractedFile;
 }
 
-pub fn extractor_for(language: Language) -> Option<&'static dyn LanguageExtractor> {
+pub fn extractor_for(language: Language) -> &'static dyn LanguageExtractor {
     match language {
-        Language::Rust => Some(&rust::RustExtractor),
-        Language::Python => Some(&python::PythonExtractor),
-        Language::TypeScript => Some(&jsts::TsExtractor),
-        Language::Tsx => Some(&jsts::TsxExtractor),
-        Language::JavaScript | Language::Jsx => Some(&jsts::JsExtractor),
-        Language::Go => Some(&go::GoExtractor),
-        Language::Lua => Some(&lua::LuaExtractor),
-        Language::C => Some(&ccpp::CExtractor),
-        Language::Cpp => Some(&ccpp::CppExtractor),
+        Language::Rust => &rust::RustExtractor,
+        Language::Python => &python::PythonExtractor,
+        Language::TypeScript => &jsts::TsExtractor,
+        Language::Tsx => &jsts::TsxExtractor,
+        Language::JavaScript | Language::Jsx => &jsts::JsExtractor,
+        Language::Go => &go::GoExtractor,
+        Language::Lua => &lua::LuaExtractor,
+        Language::C => &ccpp::CExtractor,
+        Language::Cpp => &ccpp::CppExtractor,
     }
 }
 
@@ -131,106 +197,78 @@ pub fn analyze_files(
     root: &Path,
     files: &[FileInfo],
     rust_ws: &RustWorkspaceInfo,
-) -> (Vec<Node>, Vec<Edge>, Vec<String>) {
-    let mut extracted: Vec<ExtractedFile> = files
+) -> (Vec<Node>, Vec<Edge>, Vec<String>, bool) {
+    // Parallel collection keeps file order, so warnings print sorted by path.
+    let results: Vec<_> = files
         .par_iter()
-        .filter_map(|file| parse_single_file(root, file))
+        .map(|file| parse_single_file(root, file))
         .collect();
+    let mut complete = true;
+    let mut extracted = Vec::with_capacity(results.len());
+    for result in results {
+        match result {
+            Ok(file) => extracted.push(file),
+            Err((transient, msg)) => {
+                complete &= !transient;
+                crate::walker::warn(msg);
+            }
+        }
+    }
 
     extracted.sort_by(|a, b| a.path.cmp(&b.path));
-    resolver::resolve_graph(&extracted, rust_ws)
+    let (nodes, edges, entry_points) = resolver::resolve_graph(&extracted, rust_ws);
+    (nodes, edges, entry_points, complete)
 }
 
 /// Discovers Cargo package/`[lib]` names, manifest directories, and a deterministic cache fingerprint.
 pub fn discover_rust_crates(root: &Path, files: &[FileInfo]) -> (RustWorkspaceInfo, String) {
     let mut info = RustWorkspaceInfo::default();
-    let mut checked_manifests: HashSet<String> = HashSet::new();
-    let mut checked_go_mods: HashSet<String> = HashSet::new();
-    let mut fingerprint_entries: BTreeMap<String, String> = BTreeMap::new();
+    let mut fingerprint: BTreeMap<String, String> = BTreeMap::new();
+    // Files in one directory share the same nearest manifest, so walk each directory once.
+    let mut walked: HashSet<(&str, &Path)> = HashSet::new();
+    let mut read: HashSet<(&str, String)> = HashSet::new();
 
     for file in files {
-        if file.language == Language::Go {
-            let mut candidate_dirs: Vec<String> = Vec::new();
-            let mut curr = Path::new(&file.path).parent();
-            while let Some(p) = curr {
-                candidate_dirs.push(p.to_string_lossy().into_owned());
-                curr = p.parent();
-            }
-            if candidate_dirs.is_empty() {
-                candidate_dirs.push(String::new());
-            }
-            for dir in candidate_dirs {
-                let go_mod = if dir.is_empty() {
-                    root.join("go.mod")
-                } else {
-                    root.join(&dir).join("go.mod")
-                };
-                if !go_mod.is_file() {
-                    continue;
-                }
-                if checked_go_mods.insert(dir.clone()) {
-                    if let Ok(content) = fs::read_to_string(&go_mod) {
-                        if let Some(mod_path) = parse_go_module_path(&content) {
-                            fingerprint_entries.insert(format!("go.mod:{dir}"), mod_path.clone());
-                            info.go_modules.push((mod_path, dir.clone()));
-                        }
-                    }
-                }
-                break;
-            }
+        let manifest = match file.language {
+            Language::Go => "go.mod",
+            Language::Rust => "Cargo.toml",
+            _ => continue,
+        };
+        let parent = Path::new(&file.path).parent().unwrap_or(Path::new(""));
+        if !walked.insert((manifest, parent)) {
             continue;
         }
-        if file.language != Language::Rust {
+        let Some(dir) = parent
+            .ancestors()
+            .find(|dir| root.join(dir).join(manifest).is_file())
+        else {
+            continue;
+        };
+        let dir = dir.to_string_lossy().into_owned();
+        if !read.insert((manifest, dir.clone())) {
             continue;
         }
-        let mut candidate_dirs: Vec<String> = Vec::new();
-        let mut curr = Path::new(&file.path).parent();
-        while let Some(p) = curr {
-            candidate_dirs.push(p.to_string_lossy().into_owned());
-            curr = p.parent();
-        }
-        if candidate_dirs.is_empty() {
-            candidate_dirs.push(String::new());
-        }
+        let content = fs::read_to_string(root.join(&dir).join(manifest));
 
-        for dir in candidate_dirs {
-            let cargo_toml = if dir.is_empty() {
-                root.join("Cargo.toml")
-            } else {
-                root.join(&dir).join("Cargo.toml")
-            };
-            if !cargo_toml.is_file() {
-                continue;
+        if file.language == Language::Go {
+            if let Some(module) = content.ok().as_deref().and_then(parse_go_module_path) {
+                fingerprint.insert(format!("go.mod:{dir}"), module.clone());
+                info.go_modules.push((module, dir));
             }
-            if checked_manifests.insert(dir.clone()) {
-                info.manifest_dirs.insert(dir.clone());
-                if let Ok(content) = fs::read_to_string(&cargo_toml) {
-                    let names = parse_cargo_crate_names(&content);
-                    if !names.is_empty() {
-                        let src_dir = if dir.is_empty() {
-                            if root.join("src").is_dir() {
-                                "src".to_string()
-                            } else {
-                                String::new()
-                            }
-                        } else if root.join(&dir).join("src").is_dir() {
-                            format!("{dir}/src")
-                        } else {
-                            dir.clone()
-                        };
-                        let mut norm_names: Vec<String> =
-                            names.into_iter().map(|n| n.replace('-', "_")).collect();
-                        norm_names.sort();
-                        norm_names.dedup();
-                        fingerprint_entries
-                            .insert(dir.clone(), format!("{}={src_dir}", norm_names.join(",")));
-                        for name in norm_names {
-                            info.crate_srcs.insert(name, src_dir.clone());
-                        }
-                    }
-                }
-            }
-            break;
+            continue;
+        }
+        info.manifest_dirs.insert(dir.clone());
+        let names = content
+            .map(|c| parse_cargo_crate_names(&c))
+            .unwrap_or_default();
+        let src_dir = if root.join(&dir).join("src").is_dir() {
+            join_prefix(&dir, "src")
+        } else {
+            dir.clone()
+        };
+        fingerprint.insert(dir, format!("{}={src_dir}", names.join(",")));
+        for name in names {
+            info.crate_srcs.insert(name, src_dir.clone());
         }
     }
 
@@ -238,15 +276,10 @@ pub fn discover_rust_crates(root: &Path, files: &[FileInfo]) -> (RustWorkspaceIn
         .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
 
     let mut hasher = Sha256::new();
-    for (dir, val) in &fingerprint_entries {
-        hasher.update(dir.as_bytes());
-        hasher.update(b":");
-        hasher.update(val.as_bytes());
-        hasher.update(b"\n");
+    for (dir, val) in &fingerprint {
+        hasher.update(format!("{dir}:{val}\n"));
     }
-    let digest = hasher.finalize();
-    let fp: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    (info, fp)
+    (info, format!("{:x}", hasher.finalize()))
 }
 
 #[derive(Debug, Clone)]
@@ -266,151 +299,71 @@ pub(crate) fn rust_crate_context(
     manifest_dirs: &HashSet<String>,
     all_files: &HashMap<String, usize>,
 ) -> RustCrateContext {
-    // Find nearest Cargo.toml manifest directory, or infer crate root from `/src/` when no Cargo.toml exists.
-    let manifest_dir = find_nearest_manifest_dir(file_path, manifest_dirs).unwrap_or_else(|| {
-        if let Some(pos) = file_path.rfind("/src/") {
-            file_path[..pos].to_string()
-        } else {
-            String::new()
-        }
-    });
+    // Nearest Cargo.toml directory, or infer the crate root from `/src/` when there is none.
+    let manifest_dir = Path::new(file_path)
+        .ancestors()
+        .skip(1)
+        .filter_map(Path::to_str)
+        .find(|dir| manifest_dirs.contains(*dir))
+        .unwrap_or_else(|| file_path.rfind("/src/").map_or("", |pos| &file_path[..pos]));
+    let rel = file_path
+        .strip_prefix(manifest_dir)
+        .and_then(|rel| rel.strip_prefix('/'))
+        .unwrap_or(file_path);
 
-    let rel = if manifest_dir.is_empty() {
-        file_path
-    } else {
-        file_path
-            .strip_prefix(&format!("{manifest_dir}/"))
-            .unwrap_or(file_path)
-    };
-
-    // 1. `build.rs` directly beside Cargo.toml (NEVER `src/cmd/build.rs` or `src/build.rs`).
+    // `build.rs` directly beside Cargo.toml (NEVER `src/cmd/build.rs` or `src/build.rs`).
     if rel == "build.rs" {
-        return RustCrateContext {
-            crate_dir: manifest_dir.clone(),
-            explicit_root_file: Some(file_path.to_string()),
-            is_crate_root_file: true,
-            child_mod_dir: manifest_dir,
+        return crate_context(manifest_dir.to_string(), Some(file_path), file_path);
+    }
+
+    // `src/bin`, `tests`, `examples` and `benches` directly under the manifest directory.
+    let target = ["src/bin", "tests", "examples", "benches"]
+        .into_iter()
+        .find_map(|dir| Some((dir, rel.strip_prefix(dir)?.strip_prefix('/')?)));
+    if let Some((dir, after)) = target {
+        let base_dir = join_prefix(manifest_dir, dir);
+        // A single file is its own crate root; `<dir>/<name>/main.rs` roots a multi-file target.
+        let Some((name, _)) = after.split_once('/') else {
+            return crate_context(base_dir, Some(file_path), file_path);
         };
+        let sub_dir = format!("{base_dir}/{name}");
+        let main_rs = format!("{sub_dir}/main.rs");
+        if all_files.contains_key(&main_rs) {
+            return crate_context(sub_dir, Some(&main_rs), file_path);
+        }
+        // Shared helper module such as `tests/common/mod.rs`.
+        return crate_context(base_dir, None, file_path);
     }
 
-    // 2. `src/bin/...` directly under the manifest directory.
-    if let Some(after) = rel.strip_prefix("src/bin/") {
-        let parts: Vec<&str> = after.split('/').collect();
-        let bin_dir = join_prefix(&manifest_dir, "src/bin");
-        if parts.len() == 1 {
-            return RustCrateContext {
-                crate_dir: bin_dir.clone(),
-                explicit_root_file: Some(file_path.to_string()),
-                is_crate_root_file: true,
-                child_mod_dir: bin_dir,
-            };
-        }
-        let tool_dir = format!("{bin_dir}/{}", parts[0]);
-        let root_file = format!("{tool_dir}/main.rs");
-        if all_files.contains_key(&root_file) {
-            let is_root = file_path == root_file;
-            let child_dir = if is_root {
-                tool_dir.clone()
-            } else {
-                rust_non_root_child_dir(file_path)
-            };
-            return RustCrateContext {
-                crate_dir: tool_dir,
-                explicit_root_file: Some(root_file),
-                is_crate_root_file: is_root,
-                child_mod_dir: child_dir,
-            };
-        }
-        // Shared helper module directory under `src/bin/`, e.g. `src/bin/common/{mod,a,b}.rs`.
-        return RustCrateContext {
-            crate_dir: bin_dir,
-            explicit_root_file: None,
-            is_crate_root_file: false,
-            child_mod_dir: rust_non_root_child_dir(file_path),
-        };
-    }
-
-    // 3. `tests/`, `examples/`, `benches/` directly under the manifest directory (NEVER inside `src/`).
-    for target_kind in ["tests", "examples", "benches"] {
-        let prefix_marker = format!("{target_kind}/");
-        if let Some(after) = rel.strip_prefix(&prefix_marker) {
-            let parts: Vec<&str> = after.split('/').collect();
-            let base_dir = join_prefix(&manifest_dir, target_kind);
-            if parts.len() == 1 {
-                return RustCrateContext {
-                    crate_dir: base_dir.clone(),
-                    explicit_root_file: Some(file_path.to_string()),
-                    is_crate_root_file: true,
-                    child_mod_dir: base_dir,
-                };
-            }
-            let sub_dir = format!("{base_dir}/{}", parts[0]);
-            let candidate_main = format!("{sub_dir}/main.rs");
-            if all_files.contains_key(&candidate_main) {
-                let is_root = file_path == candidate_main;
-                let child_dir = if is_root {
-                    sub_dir.clone()
-                } else {
-                    rust_non_root_child_dir(file_path)
-                };
-                return RustCrateContext {
-                    crate_dir: sub_dir,
-                    explicit_root_file: Some(candidate_main),
-                    is_crate_root_file: is_root,
-                    child_mod_dir: child_dir,
-                };
-            }
-            // Shared helper module like `tests/common/mod.rs`.
-            return RustCrateContext {
-                crate_dir: base_dir,
-                explicit_root_file: None,
-                is_crate_root_file: false,
-                child_mod_dir: rust_non_root_child_dir(file_path),
-            };
-        }
-    }
-
-    // 4. Normal crate source under `<manifest>/src/...` (or flat directory without `src/`).
+    // Normal crate source under `<manifest>/src/...` (or a flat directory without `src/`).
     let crate_src = if rel.starts_with("src/") {
-        join_prefix(&manifest_dir, "src")
+        join_prefix(manifest_dir, "src")
     } else {
-        manifest_dir
+        manifest_dir.to_string()
     };
-    let is_lib_root = file_path == join_prefix(&crate_src, "lib.rs");
-    let is_main_root = file_path == join_prefix(&crate_src, "main.rs");
-    let is_root = is_lib_root || is_main_root;
-    let explicit_root_file = if is_root {
-        Some(file_path.to_string())
-    } else {
-        None
-    };
-    let child_dir = if is_root {
-        crate_src.clone()
-    } else {
-        rust_non_root_child_dir(file_path)
-    };
-
-    RustCrateContext {
-        crate_dir: crate_src,
-        explicit_root_file,
-        is_crate_root_file: is_root,
-        child_mod_dir: child_dir,
-    }
+    let root_file = ["lib.rs", "main.rs"]
+        .into_iter()
+        .map(|name| join_prefix(&crate_src, name))
+        .find(|root_file| root_file == file_path);
+    crate_context(crate_src, root_file.as_deref(), file_path)
 }
 
-fn find_nearest_manifest_dir(file_path: &str, manifest_dirs: &HashSet<String>) -> Option<String> {
-    let mut curr = Path::new(file_path).parent();
-    while let Some(p) = curr {
-        let s = p.to_string_lossy();
-        if manifest_dirs.contains(s.as_ref()) {
-            return Some(s.into_owned());
-        }
-        curr = p.parent();
+/// A file is a crate root when it is the explicit root; roots resolve child `mod foo;` in the
+/// crate directory, every other file in the directory named after itself.
+fn crate_context(crate_dir: String, root_file: Option<&str>, file_path: &str) -> RustCrateContext {
+    let is_crate_root_file = root_file == Some(file_path);
+    let child_mod_dir = if is_crate_root_file {
+        crate_dir.clone()
+    } else {
+        let stem = file_path.strip_suffix(".rs").unwrap_or(file_path);
+        stem.strip_suffix("/mod").unwrap_or(stem).to_string()
+    };
+    RustCrateContext {
+        crate_dir,
+        explicit_root_file: root_file.map(str::to_string),
+        is_crate_root_file,
+        child_mod_dir,
     }
-    if manifest_dirs.contains("") {
-        return Some(String::new());
-    }
-    None
 }
 
 fn join_prefix(prefix: &str, tail: &str) -> String {
@@ -421,159 +374,146 @@ fn join_prefix(prefix: &str, tail: &str) -> String {
     }
 }
 
-fn rust_non_root_child_dir(file_path: &str) -> String {
-    let without_ext = file_path.strip_suffix(".rs").unwrap_or(file_path);
-    if let Some(parent) = without_ext.strip_suffix("/mod") {
-        parent.to_string()
-    } else {
-        without_ext.to_string()
-    }
-}
-
+/// Returns the sorted, deduplicated `[package]`/`[lib]` names with `-` normalized to `_`.
 fn parse_cargo_crate_names(content: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut section = "";
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
+    for line in content.lines().map(str::trim) {
         if line.starts_with('[') {
-            section = line;
-            continue;
-        }
-        if section != "[package]" && section != "[lib]" {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("name") {
-            let rest = rest.trim();
-            if let Some(val) = rest.strip_prefix('=') {
-                let val = val.trim();
-                if let Some(stripped) = val.strip_prefix('"').and_then(|s| s.split('"').next()) {
-                    if !stripped.is_empty() {
-                        names.push(stripped.to_string());
-                    }
-                }
-            }
+            let header = line.split('#').next().unwrap_or_default();
+            section = header
+                .trim_end()
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .map_or("", str::trim);
+        } else if matches!(section, "package" | "lib") {
+            let name = line
+                .strip_prefix("name")
+                .and_then(|rest| rest.trim_start().strip_prefix('='))
+                .map(str::trim_start)
+                .and_then(|val| {
+                    let quote = val.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+                    val[1..].split(quote).next()
+                })
+                .filter(|name| !name.is_empty());
+            names.extend(name.map(|name| name.replace('-', "_")));
         }
     }
+    names.sort();
+    names.dedup();
     names
 }
 
-fn parse_single_file(root: &Path, file: &FileInfo) -> Option<ExtractedFile> {
-    let extractor = extractor_for(file.language)?;
+/// Reads a file as text. Invalid UTF-8 bytes (Latin-1 text in old C/C++) become `_`, one per
+/// byte, so offsets, lines and columns stay unchanged; valid UTF-8 is not copied.
+fn read_source(path: &Path) -> io::Result<String> {
+    String::from_utf8(fs::read(path)?).or_else(|err| {
+        let mut bytes = err.into_bytes();
+        // Binary data (video named `.ts`, UTF-16 text) is not source: skip it as before.
+        if bytes.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ));
+        }
+        let mut at = 0;
+        while let Err(e) = std::str::from_utf8(&bytes[at..]) {
+            let start = at + e.valid_up_to();
+            at = e.error_len().map_or(bytes.len(), |len| start + len);
+            bytes[start..at].fill(b'_');
+        }
+        String::from_utf8(bytes).map_err(io::Error::other)
+    })
+}
+
+/// Parses one file. The error is `(transient, warning)`: a transient failure (unreadable file,
+/// parser failure) may succeed next time, so the scan must not be cached; an oversized or
+/// binary file is skipped the same way every time.
+fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, (bool, String)> {
+    let extractor = extractor_for(file.language);
     if file.size > MAX_FILE_BYTES {
-        warn(format!(
-            "skipping '{}' ({} bytes exceeds {} byte limit)",
-            file.path, file.size, MAX_FILE_BYTES
+        return Err((
+            false,
+            format!(
+                "skipping '{}' ({} bytes exceeds {} byte limit)",
+                file.path, file.size, MAX_FILE_BYTES
+            ),
         ));
-        return None;
     }
 
-    let full_path = root.join(&file.path);
-    let source = match fs::read_to_string(&full_path) {
-        Ok(src) => src,
-        Err(err) => {
-            warn(format!("cannot read '{}': {err}", file.path));
-            return None;
-        }
-    };
-
-    let is_dot_h = file.language == Language::C && file.path.to_ascii_lowercase().ends_with(".h");
-    if is_dot_h && looks_like_cpp_header(&source) {
-        let mut cpp_parser = Parser::new();
-        if cpp_parser
-            .set_language(&ccpp::CppExtractor.ts_language())
-            .is_ok()
-        {
-            if let Some((_, ext)) =
-                extract_cpp_best(&file.path, &source, Language::C, &mut cpp_parser)
-            {
-                return Some(ext);
-            }
-        }
-    }
+    let source = read_source(&root.join(&file.path)).map_err(|err| {
+        let transient = err.kind() != io::ErrorKind::InvalidData;
+        (transient, format!("cannot read '{}': {err}", file.path))
+    })?;
 
     let mut parser = Parser::new();
-    if let Err(err) = parser.set_language(&extractor.ts_language()) {
-        warn(format!(
-            "cannot load {} grammar for '{}': {err}",
-            file.language.as_str(),
-            file.path
-        ));
-        return None;
-    }
-
-    if file.language == Language::Cpp {
-        if let Some((_, ext)) = extract_cpp_best(&file.path, &source, Language::Cpp, &mut parser) {
-            return Some(ext);
+    let is_cpp = file.language == Language::Cpp;
+    let is_dot_h = file.language == Language::C && file.path.to_ascii_lowercase().ends_with(".h");
+    if is_cpp || (is_dot_h && looks_like_cpp_header(&source)) {
+        if let Some((_, ext)) = extract_cpp_best(file, &source, &mut parser) {
+            return Ok(ext);
         }
-        warn(format!("tree-sitter failed to parse '{}'", file.path));
-        return None;
+        if is_cpp {
+            return Err((true, format!("tree-sitter failed to parse '{}'", file.path)));
+        }
     }
 
-    let Some(tree) = parser.parse(&source, None) else {
-        warn(format!("tree-sitter failed to parse '{}'", file.path));
-        return None;
-    };
+    parser
+        .set_language(&extractor.ts_language())
+        .map_err(|err| {
+            let language = file.language.as_str();
+            let msg = format!("cannot load {language} grammar for '{}': {err}", file.path);
+            (true, msg)
+        })?;
+    let tree = parser
+        .parse(&source, None)
+        .ok_or_else(|| (true, format!("tree-sitter failed to parse '{}'", file.path)))?;
 
     // `.h` headers that didn't trip the C++ heuristic may still fail C parsing (e.g. macros,
     // templates, or C++ syntax); fall back to C++ when C++ parses with fewer errors.
     if is_dot_h && tree.root_node().has_error() {
-        let mut cpp_parser = Parser::new();
-        if cpp_parser
-            .set_language(&ccpp::CppExtractor.ts_language())
-            .is_ok()
-        {
-            if let Some((cpp_tree, cpp_ext)) =
-                extract_cpp_best(&file.path, &source, Language::C, &mut cpp_parser)
+        if let Some((cpp_tree, cpp_ext)) = extract_cpp_best(file, &source, &mut parser) {
+            let cpp_root = cpp_tree.root_node();
+            if !cpp_root.has_error()
+                || count_tree_errors(cpp_root) < count_tree_errors(tree.root_node())
             {
-                if !cpp_tree.root_node().has_error()
-                    || count_tree_errors(cpp_tree.root_node()) < count_tree_errors(tree.root_node())
-                {
-                    return Some(cpp_ext);
-                }
+                return Ok(cpp_ext);
             }
         }
     }
 
-    Some(extractor.extract(&file.path, &source, &tree))
+    Ok(extractor.extract(&file.path, &source, &tree))
 }
 
 /// Parses C++ source with `sanitize_cpp_macros`, and when sanitization modifies the file,
 /// compares extracted definition counts against the raw parse so error-recovery regressions
 /// (e.g. complex macro-heavy headers like `doctest.h`) never lose definitions.
 fn extract_cpp_best(
-    path: &str,
+    file: &FileInfo,
     source: &str,
-    lang_for_output: Language,
     parser: &mut Parser,
 ) -> Option<(tree_sitter::Tree, ExtractedFile)> {
-    if let Some(sanitized) = sanitize_cpp_macros(source) {
-        let san_pair = parser.parse(&sanitized, None).map(|tree| {
-            let ext = ccpp::extract_ccpp(path, source, &tree, lang_for_output);
-            (tree, ext)
-        });
-        let raw_pair = parser.parse(source, None).map(|tree| {
-            let ext = ccpp::extract_ccpp(path, source, &tree, lang_for_output);
-            (tree, ext)
-        });
-        return match (san_pair, raw_pair) {
-            (Some(san), Some(raw)) => {
-                let san_methods = san.1.defs.iter().filter(|d| d.container.is_some()).count();
-                let raw_methods = raw.1.defs.iter().filter(|d| d.container.is_some()).count();
-                if raw.1.defs.len() > san.1.defs.len() && raw_methods >= san_methods {
-                    Some(raw)
-                } else {
-                    Some(san)
-                }
-            }
-            (Some(san), None) => Some(san),
-            (None, Some(raw)) => Some(raw),
-            (None, None) => None,
-        };
+    parser
+        .set_language(&ccpp::CppExtractor.ts_language())
+        .ok()?;
+    let mut parse = |text: &str| {
+        let tree = parser.parse(text, None)?;
+        let ext = ccpp::extract_ccpp(&file.path, source, &tree, file.language);
+        Some((tree, ext))
+    };
+    let Some(sanitized) = sanitize_cpp_macros(source) else {
+        return parse(source);
+    };
+    match (parse(&sanitized), parse(source)) {
+        (Some(san), Some(raw)) => {
+            let methods =
+                |ext: &ExtractedFile| ext.defs.iter().filter(|d| d.container.is_some()).count();
+            let raw_wins =
+                raw.1.defs.len() > san.1.defs.len() && methods(&raw.1) >= methods(&san.1);
+            Some(if raw_wins { raw } else { san })
+        }
+        (san, raw) => san.or(raw),
     }
-
-    let tree = parser.parse(source, None)?;
-    let ext = ccpp::extract_ccpp(path, source, &tree, lang_for_output);
-    Some((tree, ext))
 }
 
 /// Blanks out C++ export macros (`class MY_API Name`, `struct MY_API Name`) and bare Qt
@@ -584,337 +524,364 @@ fn extract_cpp_best(
 fn sanitize_cpp_macros(source: &str) -> Option<String> {
     let bytes = source.as_bytes();
     let mut out: Option<Vec<u8>> = None;
-    let mut pos = 0usize;
-
-    while pos < bytes.len() {
-        let line_start = pos;
-        while pos < bytes.len() && bytes[pos] != b'\n' {
-            pos += 1;
+    let mut line_start = 0;
+    for line in bytes.split(|&b| b == b'\n') {
+        for range in export_macro_ranges(line) {
+            let buf = out.get_or_insert_with(|| bytes.to_vec());
+            buf[line_start + range.start..line_start + range.end].fill(b' ');
         }
-        let line_end = pos;
-        if pos < bytes.len() && bytes[pos] == b'\n' {
-            pos += 1;
-        }
-
-        let line_bytes = &bytes[line_start..line_end];
-
-        // Skip leading whitespace on the line.
-        let mut ws = 0usize;
-        while ws < line_bytes.len() && line_bytes[ws].is_ascii_whitespace() {
-            ws += 1;
-        }
-        if ws >= line_bytes.len() || line_bytes[ws] == b'#' || line_bytes[ws..].starts_with(b"//") {
-            continue;
-        }
-
-        // 1. Standalone `Q_OBJECT` / `Q_GADGET` / `Q_NAMESPACE` (optionally followed by a comment).
-        let qt_len = if line_bytes[ws..].starts_with(b"Q_OBJECT")
-            || line_bytes[ws..].starts_with(b"Q_GADGET")
-        {
-            Some(8)
-        } else if line_bytes[ws..].starts_with(b"Q_NAMESPACE") {
-            Some(11)
-        } else {
-            None
-        };
-        if let Some(mlen) = qt_len {
-            let after_macro = ws + mlen;
-            let mut rest = after_macro;
-            while rest < line_bytes.len() && line_bytes[rest].is_ascii_whitespace() {
-                rest += 1;
-            }
-            if rest >= line_bytes.len()
-                || line_bytes[rest..].starts_with(b"//")
-                || line_bytes[rest..].starts_with(b"/*")
-            {
-                let buf = out.get_or_insert_with(|| bytes.to_vec());
-                for b in &mut buf[(line_start + ws)..(line_start + after_macro)] {
-                    *b = b' ';
-                }
-                continue;
-            }
-        }
-
-        // 2. `class MACRO Name` / `struct MACRO Name` / `union MACRO Name` export macros
-        // (including two consecutive macros or `MACRO(...)` call-like export macros).
-        let mut i = ws;
-        while i < line_bytes.len() {
-            if line_bytes[i..].starts_with(b"//") {
-                break;
-            }
-            let kw_len = if line_bytes[i..].starts_with(b"class") {
-                5
-            } else if line_bytes[i..].starts_with(b"struct") {
-                6
-            } else if line_bytes[i..].starts_with(b"union") {
-                5
-            } else {
-                i += 1;
-                continue;
-            };
-            let prev_ok = i == 0 || !is_c_ident_char(line_bytes[i - 1]);
-            let after_kw = i + kw_len;
-            let next_ws = after_kw < line_bytes.len() && line_bytes[after_kw].is_ascii_whitespace();
-            if !prev_ok || !next_ws {
-                i += 1;
-                continue;
-            }
-
-            // Collect up to 3 tokens (`[MACRO1] [MACRO2] ClassName`), so an all-caps class name
-            // like `class MY_API URL {` or `class MY_API HTTP final : public Base` is recognized
-            // as the final class name rather than swallowed as a second macro.
-            // Each entry is `(start, full_end, is_macro_like, has_parens)`.
-            let mut tokens: Vec<(usize, usize, bool, bool)> = Vec::new();
-            let mut j = after_kw;
-            let mut unclosed_paren = false;
-            for _ in 0..3 {
-                while j < line_bytes.len() && line_bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                let t_start = j;
-                while j < line_bytes.len() && is_c_ident_char(line_bytes[j]) {
-                    j += 1;
-                }
-                let t_ident_end = j;
-                if t_ident_end == t_start {
-                    break;
-                }
-                let ident = &line_bytes[t_start..t_ident_end];
-                if ident == b"final" || ident == b"alignas" {
-                    break;
-                }
-                let is_macro = is_export_macro_bytes(ident);
-                if tokens.is_empty() && !is_macro {
-                    break;
-                }
-                let mut has_parens = false;
-                if is_macro && j < line_bytes.len() && line_bytes[j] == b'(' {
-                    // Bound macro argument scan so repeated unclosed `class AA(` stays O(N).
-                    let limit = (j + 256).min(line_bytes.len());
-                    let mut depth = 0usize;
-                    let mut closed = false;
-                    while j < limit {
-                        if line_bytes[j] == b'(' {
-                            depth += 1;
-                        } else if line_bytes[j] == b')' {
-                            depth = depth.saturating_sub(1);
-                            j += 1;
-                            if depth == 0 {
-                                closed = true;
-                                break;
-                            }
-                            continue;
-                        }
-                        j += 1;
-                    }
-                    if !closed {
-                        unclosed_paren = true;
-                        break;
-                    }
-                    has_parens = true;
-                }
-                tokens.push((t_start, j, is_macro, has_parens));
-                if !is_macro {
-                    break;
-                }
-            }
-
-            if !unclosed_paren && tokens.len() >= 2 {
-                let &(_, name_end, _, last_has_parens) = tokens.last().unwrap();
-                if !last_has_parens {
-                    let mut k = name_end;
-                    while k < line_bytes.len() && line_bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    let final_kw = line_bytes[k..].starts_with(b"final")
-                        && (k + 5 >= line_bytes.len() || !is_c_ident_char(line_bytes[k + 5]));
-                    let after_name_ok = k >= line_bytes.len()
-                        || matches!(line_bytes[k], b'{' | b':' | b';' | b'<' | b'/')
-                        || final_kw;
-                    if after_name_ok {
-                        let buf = out.get_or_insert_with(|| bytes.to_vec());
-                        for &(ms, me, _, _) in &tokens[..tokens.len() - 1] {
-                            for b in &mut buf[(line_start + ms)..(line_start + me)] {
-                                *b = b' ';
-                            }
-                        }
-                        i = name_end;
-                        continue;
-                    }
-                }
-            }
-            i = after_kw;
-        }
+        line_start += line.len() + 1;
     }
-
     out.map(|v| String::from_utf8(v).expect("ASCII space replacement preserves UTF-8"))
 }
 
-fn is_c_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn is_export_macro_bytes(ident: &[u8]) -> bool {
-    if ident.len() < 2 {
-        return false;
+/// Byte ranges within one line that `sanitize_cpp_macros` blanks.
+fn export_macro_ranges(line: &[u8]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let ws = skip(line, 0, u8::is_ascii_whitespace);
+    let rest = &line[ws..];
+    if rest.is_empty() || rest[0] == b'#' || rest.starts_with(b"//") {
+        return ranges;
     }
-    let mut has_upper = false;
-    for &b in ident {
-        if b.is_ascii_uppercase() {
-            has_upper = true;
-        } else if !b.is_ascii_digit() && b != b'_' {
-            return false;
+
+    // Standalone `Q_OBJECT` / `Q_GADGET` / `Q_NAMESPACE`, optionally followed by a comment.
+    if let Some(qt) = ["Q_OBJECT", "Q_GADGET", "Q_NAMESPACE"]
+        .into_iter()
+        .find(|qt| rest.starts_with(qt.as_bytes()))
+    {
+        let after = ws + qt.len();
+        let tail = line[after..].trim_ascii_start();
+        if tail.is_empty() || tail.starts_with(b"//") || tail.starts_with(b"/*") {
+            ranges.push(ws..after);
+            return ranges;
         }
     }
-    has_upper
-}
 
-fn looks_like_cpp_header(source: &str) -> bool {
-    let mut in_block_comment = false;
-    for raw_line in source.lines() {
-        let mut cleaned = String::with_capacity(raw_line.len());
-        let bytes = raw_line.as_bytes();
-        let mut i = 0;
-        let mut in_str = false;
-        let mut in_char = false;
-        while i < bytes.len() {
-            if in_block_comment {
-                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    in_block_comment = false;
-                    i += 2;
-                    cleaned.push(' ');
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_str {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    in_str = false;
-                }
-                i += 1;
-                continue;
-            }
-            if in_char {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    in_char = false;
-                }
-                i += 1;
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                break;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                in_block_comment = true;
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_str = true;
-                cleaned.push(' ');
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                in_char = true;
-                cleaned.push(' ');
-                i += 1;
-                continue;
-            }
-            cleaned.push(bytes[i] as char);
+    // `class MACRO Name` / `struct MACRO Name` / `union MACRO Name`.
+    let mut i = ws;
+    while i < line.len() {
+        if line[i..].starts_with(b"//") {
+            break;
+        }
+        let Some(keyword) = ["class", "struct", "union"]
+            .into_iter()
+            .find(|kw| line[i..].starts_with(kw.as_bytes()))
+        else {
             i += 1;
-        }
-
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        };
+        let after_keyword = i + keyword.len();
+        let word_start = i == 0 || !is_ident_byte(&line[i - 1]);
+        let space_follows = line.get(after_keyword).is_some_and(u8::is_ascii_whitespace);
+        if !word_start || !space_follows {
+            i += 1;
             continue;
         }
-        if trimmed.contains("::") {
-            return true;
-        }
-        if matches!(trimmed, "public:" | "private:" | "protected:")
-            || trimmed.starts_with("public:")
-            || trimmed.starts_with("private:")
-            || trimmed.starts_with("protected:")
-            || trimmed.starts_with("namespace ")
-            || trimmed.starts_with("namespace{")
-            || trimmed == "namespace"
-            || trimmed.starts_with("template<")
-            || trimmed.starts_with("template ")
-            || trimmed.starts_with("using namespace ")
-            || trimmed.starts_with("class ")
-            || trimmed.contains(" class ")
-            || trimmed.starts_with("virtual ")
-            || trimmed.starts_with("constexpr ")
-        {
-            return true;
-        }
+        i = export_macros_before_name(line, after_keyword, &mut ranges).unwrap_or(after_keyword);
     }
-    false
+    ranges
 }
 
+/// Reads up to three tokens after a class keyword (`[MACRO1] [MACRO2] ClassName`), so an
+/// all-caps class name like `class MY_API URL {` is the class name rather than a second macro.
+/// When the name is followed by something that can continue a class head, pushes the macro
+/// token ranges to blank onto `blank` and returns the end of the class name.
+fn export_macros_before_name(
+    line: &[u8],
+    after_keyword: usize,
+    blank: &mut Vec<Range<usize>>,
+) -> Option<usize> {
+    let mut tokens: Vec<Range<usize>> = Vec::new();
+    let mut last_has_parens = false;
+    let mut end = after_keyword;
+    for _ in 0..3 {
+        let start = skip(line, end, u8::is_ascii_whitespace);
+        end = skip(line, start, is_ident_byte);
+        let ident = &line[start..end];
+        if ident.is_empty() || ident == b"final" || ident == b"alignas" {
+            break;
+        }
+        let is_macro = is_export_macro(ident);
+        if tokens.is_empty() && !is_macro {
+            break;
+        }
+        last_has_parens = is_macro && line.get(end) == Some(&b'(');
+        if last_has_parens {
+            end = macro_args_end(line, end)?;
+        }
+        tokens.push(start..end);
+        if !is_macro {
+            break;
+        }
+    }
+
+    let name = tokens
+        .pop()
+        .filter(|_| !tokens.is_empty() && !last_has_parens)?;
+    let after_name = skip(line, name.end, u8::is_ascii_whitespace);
+    let final_keyword = line[after_name..].starts_with(b"final")
+        && line.get(after_name + 5).is_none_or(|b| !is_ident_byte(b));
+    let continues = line
+        .get(after_name)
+        .is_none_or(|b| matches!(b, b'{' | b':' | b';' | b'<' | b'/'));
+    (continues || final_keyword).then(|| {
+        blank.extend(tokens);
+        name.end
+    })
+}
+
+/// End of the balanced `(...)` starting at `open`. The scan is bounded so repeated unclosed
+/// `class AA(` stays O(N).
+fn macro_args_end(line: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (offset, &b) in line[open..line.len().min(open + 256)].iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Index of the first byte at or after `from` that fails `pred`.
+fn skip(line: &[u8], from: usize, pred: impl Fn(&u8) -> bool) -> usize {
+    from + line[from..].iter().take_while(|b| pred(b)).count()
+}
+
+fn is_ident_byte(b: &u8) -> bool {
+    b.is_ascii_alphanumeric() || *b == b'_'
+}
+
+/// `ALL_CAPS_WITH_DIGITS` identifiers of two or more characters, e.g. `MY_API`.
+fn is_export_macro(ident: &[u8]) -> bool {
+    ident.len() >= 2
+        && ident.iter().any(u8::is_ascii_uppercase)
+        && ident
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Heuristic for `.h` files that are really C++: looks for `::`, access specifiers,
+/// `namespace`, `template`, `class`, etc. outside comments, strings and preprocessor lines.
+fn looks_like_cpp_header(source: &str) -> bool {
+    const LINE_PREFIXES: [&str; 11] = [
+        "public:",
+        "private:",
+        "protected:",
+        "namespace ",
+        "namespace{",
+        "template<",
+        "template ",
+        "using namespace ",
+        "class ",
+        "virtual ",
+        "constexpr ",
+    ];
+    let mut in_block_comment = false;
+    source.lines().any(|line| {
+        let cleaned = strip_comments_and_literals(line, &mut in_block_comment);
+        let code = cleaned.trim();
+        !code.starts_with('#')
+            && (code.contains("::")
+                || code == "namespace"
+                || code.contains(" class ")
+                || LINE_PREFIXES.iter().any(|prefix| code.starts_with(prefix)))
+    })
+}
+
+/// Drops comments from one line and replaces string/char literals with a single space.
+/// `in_block_comment` carries an unterminated `/* ... */` over to the next line.
+fn strip_comments_and_literals(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let (b, next) = (bytes[i], bytes.get(i + 1));
+        if *in_block_comment {
+            if (b, next) == (b'*', Some(&b'/')) {
+                *in_block_comment = false;
+                out.push(' ');
+                i += 1;
+            }
+        } else if (b, next) == (b'/', Some(&b'/')) {
+            break;
+        } else if (b, next) == (b'/', Some(&b'*')) {
+            *in_block_comment = true;
+            i += 1;
+        } else if b == b'"' || b == b'\'' {
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() && bytes[i] != b {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+        } else {
+            out.push(b as char);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Counts `ERROR`/`MISSING` nodes iteratively (deeply nested generated code would overflow
+/// the stack if this recursed).
 fn count_tree_errors(root: tree_sitter::Node<'_>) -> usize {
-    let mut errors = 0usize;
+    let mut errors = 0;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.is_error() || node.is_missing() {
             errors += 1;
-            continue;
-        }
-        if node.has_error() {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.has_error() || child.is_error() || child.is_missing() {
-                    stack.push(child);
-                }
-            }
+        } else if node.has_error() {
+            stack.extend(node.children(&mut node.walk()).filter(|c| c.has_error()));
         }
     }
     errors
 }
 
 fn parse_go_module_path(content: &str) -> Option<String> {
-    for raw_line in content.lines() {
-        let line = raw_line.split("//").next().unwrap_or("").trim();
-        if let Some(rest) = line.strip_prefix("module") {
-            if rest.starts_with(char::is_whitespace) {
-                let mod_path = rest.trim().trim_matches('"').trim_matches('`').trim();
-                if !mod_path.is_empty() {
-                    return Some(mod_path.to_string());
+    content.lines().find_map(|line| {
+        let line = line.split("//").next().unwrap_or_default().trim();
+        let rest = line.strip_prefix("module")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let path = rest.trim().trim_matches('"').trim_matches('`').trim();
+        (!path.is_empty()).then(|| path.to_string())
+    })
+}
+
+pub(crate) fn node_text<'a>(node: TsNode<'_>, source: &'a str) -> &'a str {
+    source.get(node.byte_range()).unwrap_or("")
+}
+
+/// `node_text` without surrounding whitespace.
+pub(crate) fn text<'a>(node: TsNode<'_>, source: &'a str) -> &'a str {
+    node_text(node, source).trim()
+}
+
+/// Trimmed text of `node`'s `field` child; `None` when the field is missing or empty.
+pub(crate) fn field_text<'a>(node: TsNode<'_>, field: &str, source: &'a str) -> Option<&'a str> {
+    let text = text(node.child_by_field_name(field)?, source);
+    (!text.is_empty()).then_some(text)
+}
+
+/// The text of a definition's `name` field.
+pub(crate) fn name_of<'a>(node: TsNode<'_>, source: &'a str) -> Option<&'a str> {
+    field_text(node, "name", source)
+}
+
+pub(crate) fn named_children(node: TsNode<'_>) -> Vec<TsNode<'_>> {
+    node.named_children(&mut node.walk()).collect()
+}
+
+/// Records the type `name` as declared in `scope` (an `ExtractedFile::defined_types` entry).
+pub(crate) fn define_type(types: &mut HashMap<String, HashSet<String>>, scope: &str, name: &str) {
+    types
+        .entry(scope.to_string())
+        .or_default()
+        .insert(name.to_string());
+}
+
+/// `name` under the innermost scopes, joined with `sep`.
+pub(crate) fn qualify(scopes: &[String], sep: &str, name: &str) -> String {
+    if scopes.is_empty() {
+        return name.to_string();
+    }
+    let start = scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
+    format!("{}{sep}{name}", scopes[start..].join(sep))
+}
+
+/// `raw` without surrounding whitespace and without one pair of any of the given `quotes`.
+pub(crate) fn strip_quotes<'a>(raw: &'a str, quotes: &[char]) -> &'a str {
+    let trimmed = raw.trim();
+    quotes
+        .iter()
+        .find_map(|&q| trimmed.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(trimmed)
+}
+
+/// The first named child of `node` of the given kind.
+pub(crate) fn named_child_of_kind<'a>(node: TsNode<'a>, kind: &str) -> Option<TsNode<'a>> {
+    node.named_children(&mut node.walk())
+        .find(|child| child.kind() == kind)
+}
+
+/// Source text of the definition `def` from the start of `span` (`def`, or the part of it that
+/// names the function) to the start of its `body`. A `{` left in it (`interface{}`,
+/// `({ x }) =>`, `= {}`) belongs to the signature; when the grammar exposes no body
+/// (declarations) the text runs to the end of `span`.
+pub(crate) fn header<'a>(
+    source: &'a str,
+    def: TsNode<'_>,
+    span: TsNode<'_>,
+    body: Option<TsNode<'_>>,
+) -> &'a str {
+    let start = span.start_byte();
+    let end = body
+        .map(|body| body.start_byte())
+        .filter(|&end| end >= start)
+        .unwrap_or(span.end_byte());
+    let text = source.get(start..end).unwrap_or("");
+    if !def.has_error() {
+        return text;
+    }
+    // Error recovery can leave the real body's `{` in the header and report a later block (or
+    // none) as the body. That brace is the outermost one still open at the first brace inside
+    // an ERROR node (later braces may be closed by another function's), or at the header's end.
+    let in_error = first_error_brace(def, source, start..end).map(|at| at - start);
+    let mut open = Vec::new();
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'{' => open.push(at),
+            b'}' => drop(open.pop()),
+            _ => {}
+        }
+        if in_error == Some(at) {
+            break;
+        }
+    }
+    open.first().map_or(text, |&at| &text[..at])
+}
+
+/// Byte offset of the first `{` that lies in an `ERROR` node of `def` and in `range`.
+fn first_error_brace(def: TsNode<'_>, source: &str, range: Range<usize>) -> Option<usize> {
+    let mut cursor = def.walk();
+    loop {
+        let node = cursor.node();
+        // `has_error` is also true for `MISSING` nodes, which valid `Options o = {}` produces.
+        let relevant = node.start_byte() < range.end && node.has_error();
+        if relevant && node.is_error() {
+            let from = node.start_byte().max(range.start);
+            let text = source.get(from..node.end_byte().min(range.end));
+            if let Some(at) = text.and_then(|text| text.find('{')) {
+                return Some(from + at);
+            }
+        }
+        if !(relevant && !node.is_error() && cursor.goto_first_child()) {
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return None;
                 }
             }
         }
     }
-    None
 }
 
-pub(crate) fn node_text<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> &'a str {
-    source.get(node.byte_range()).unwrap_or("")
-}
-
-pub(crate) fn format_signature(raw: &str, split_at_brace: bool) -> String {
-    let header_src = if split_at_brace {
-        raw.split('{').next().unwrap_or(raw)
-    } else {
-        raw
-    };
-    let header = header_src
+/// Collapses a definition header (see `header`) to one line of at most `MAX_SIGNATURE_LEN`.
+pub(crate) fn format_signature(raw: &str) -> String {
+    let joined = raw
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
 
-    let trimmed = header.trim_end_matches(':').trim_end_matches(';').trim();
+    let trimmed = joined.trim_end_matches(':').trim_end_matches(';').trim();
     if trimmed.chars().count() <= MAX_SIGNATURE_LEN {
         trimmed.to_string()
     } else {
@@ -924,10 +891,26 @@ pub(crate) fn format_signature(raw: &str, split_at_brace: bool) -> String {
     }
 }
 
-pub(crate) fn line_count(source: &str) -> usize {
-    source.lines().count().max(1)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn warn(msg: impl std::fmt::Display) {
-    let _ = writeln!(io::stderr(), "viz: warning: {msg}");
+    #[test]
+    fn cargo_names_accept_valid_toml_spellings() {
+        for text in [
+            "[package]\nname = \"my-core\"\n",
+            "[package]\nname = 'my-core'\n",
+            "[package] # the crate\nname = \"my-core\" # trailing\n",
+            "  [ package ]\n\tname\t=\t'my-core'\n",
+            "[package]\nname=\"my-core\"\n",
+        ] {
+            assert_eq!(parse_cargo_crate_names(text), ["my_core"], "{text:?}");
+        }
+        assert_eq!(
+            parse_cargo_crate_names(
+                "[lib]\nname = 'b'\n[[bin]]\nname = 'c'\n[package.metadata]\nname = 'd'\n"
+            ),
+            ["b"]
+        );
+    }
 }

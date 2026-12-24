@@ -2,7 +2,7 @@ use crate::schema::{FileInfo, Language};
 use ignore::WalkBuilder;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, MAIN_SEPARATOR};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ALWAYS_SKIPPED_DIRS: &[&str] = &[
@@ -14,12 +14,8 @@ const ALWAYS_SKIPPED_DIRS: &[&str] = &[
     ".direnv",
 ];
 
-fn warn(msg: impl std::fmt::Display) {
+pub(crate) fn warn(msg: impl std::fmt::Display) {
     let _ = writeln!(io::stderr(), "viz: warning: {msg}");
-}
-
-fn has_git_ancestor(root: &Path) -> bool {
-    root.ancestors().any(|dir| dir.join(".git").exists())
 }
 
 pub fn collect_files(root: &Path) -> io::Result<Vec<FileInfo>> {
@@ -30,34 +26,30 @@ pub fn collect_files(root: &Path) -> io::Result<Vec<FileInfo>> {
         )
     })?;
 
-    let in_git_repo = has_git_ancestor(root);
+    // Only honor .gitignore files from parent directories when inside a git repo.
+    let in_git_repo = root.ancestors().any(|dir| dir.join(".git").exists());
     let mut files = Vec::new();
-    let mut builder = WalkBuilder::new(root);
-    builder
-        .standard_filters(true)
+    let walker = WalkBuilder::new(root)
         .hidden(false)
         .require_git(in_git_repo)
         .parents(in_git_repo)
         .filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                return !should_skip_dir(entry.path());
-            }
-            true
-        });
+            entry.depth() == 0
+                || !entry.file_type().is_some_and(|ft| ft.is_dir())
+                || !should_skip_dir(entry.path())
+        })
+        .build();
 
-    for result in builder.build() {
+    for result in walker {
         let entry = match result {
             Ok(entry) => entry,
+            Err(err) if err.depth() == Some(0) => {
+                return Err(io::Error::other(format!(
+                    "cannot scan '{}': {err}",
+                    root.display()
+                )));
+            }
             Err(err) => {
-                if err.depth() == Some(0) {
-                    return Err(io::Error::other(format!(
-                        "cannot scan '{}': {err}",
-                        root.display()
-                    )));
-                }
                 warn(err);
                 continue;
             }
@@ -75,7 +67,7 @@ pub fn collect_files(root: &Path) -> io::Result<Vec<FileInfo>> {
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
-        let Some(rel_str) = normalize_rel_path(rel) else {
+        let Some(rel_str) = rel.to_str() else {
             warn(format!("skipping non-UTF-8 path {}", path.display()));
             continue;
         };
@@ -89,14 +81,10 @@ pub fn collect_files(root: &Path) -> io::Result<Vec<FileInfo>> {
                 continue;
             }
         };
-        let (mtime_secs, mtime_nanos) = meta
-            .modified()
-            .ok()
-            .map(system_time_to_unix)
-            .unwrap_or((None, None));
+        let (mtime_secs, mtime_nanos) = meta.modified().map_or((None, None), system_time_to_unix);
 
         files.push(FileInfo {
-            path: rel_str,
+            path: rel_str.replace(MAIN_SEPARATOR, "/"),
             language,
             mtime_secs,
             mtime_nanos,
@@ -104,7 +92,8 @@ pub fn collect_files(root: &Path) -> io::Result<Vec<FileInfo>> {
         });
     }
 
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    // Paths are unique, so an unstable sort gives the same order.
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
 
@@ -112,54 +101,29 @@ fn should_skip_dir(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if ALWAYS_SKIPPED_DIRS.contains(&name) {
-        return true;
-    }
-    if path.join("pyvenv.cfg").is_file() {
-        return true;
-    }
-    if name == "target" {
-        if path.join("CACHEDIR.TAG").is_file() {
-            return true;
-        }
-        if let Some(parent) = path.parent() {
-            if parent.join("Cargo.toml").is_file() {
-                return true;
-            }
-        }
-    }
-    false
+    ALWAYS_SKIPPED_DIRS.contains(&name)
+        || path.join("pyvenv.cfg").is_file()
+        || (name == "target"
+            && (path.join("CACHEDIR.TAG").is_file() || path.with_file_name("Cargo.toml").is_file()))
 }
 
+/// Splits a timestamp into whole seconds and a non-negative nanosecond part,
+/// so distinct pre-epoch instants never collapse onto the same pair.
 fn system_time_to_unix(time: SystemTime) -> (Option<i64>, Option<u32>) {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(d) => match i64::try_from(d.as_secs()) {
-            Ok(secs) => (Some(secs), Some(d.subsec_nanos())),
-            Err(_) => (None, None),
-        },
-        Err(err) => {
-            let d = err.duration();
-            let Ok(secs) = i64::try_from(d.as_secs()) else {
-                return (None, None);
-            };
-            if d.subsec_nanos() == 0 {
-                (Some(-secs), Some(0))
-            } else {
-                (
-                    secs.checked_neg().and_then(|s| s.checked_sub(1)),
-                    Some(1_000_000_000 - d.subsec_nanos()),
-                )
-            }
-        }
-    }
-}
-
-fn normalize_rel_path(path: &Path) -> Option<String> {
-    let mut parts = Vec::new();
-    for component in path.components() {
-        parts.push(component.as_os_str().to_str()?);
-    }
-    Some(parts.join("/"))
+    let (duration, before_epoch) = match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d, false),
+        Err(err) => (err.duration(), true),
+    };
+    let Ok(secs) = i64::try_from(duration.as_secs()) else {
+        return (None, None);
+    };
+    let nanos = duration.subsec_nanos();
+    let (secs, nanos) = match (before_epoch, nanos) {
+        (false, _) => (secs, nanos),
+        (true, 0) => (-secs, 0),
+        (true, _) => (-secs - 1, 1_000_000_000 - nanos),
+    };
+    (Some(secs), Some(nanos))
 }
 
 #[cfg(test)]

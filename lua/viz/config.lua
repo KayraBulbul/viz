@@ -44,99 +44,105 @@ local function clamp(val, lo, hi, fallback)
   if type(val) ~= "number" or val ~= val then
     return fallback
   end
-  if val < lo then
-    return lo
+  return math.min(math.max(val, lo), hi)
+end
+
+local function is(kind)
+  return function(v)
+    return type(v) == kind
   end
-  if val > hi then
-    return hi
+end
+
+local function positive(v)
+  return type(v) == "number" and v > 0
+end
+
+--- A key string or a list of them; `false`, `""` and `{}` disable the key.
+local function keys(v)
+  return v == false or type(v) == "string" or (type(v) == "table" and vim.islist(v) and vim.iter(v):all(is("string")))
+end
+
+-- Every accepted option and its validator; nested tables mirror `defaults`. Unknown or invalid
+-- options are reported by `setup` and dropped, so the default applies. `border` is the UI's to check.
+local schema = {
+  bin = is("string"),
+  cache = is("boolean"),
+  show_external = is("boolean"),
+  lsp = is("boolean"),
+  lsp_timeout_ms = is("number"),
+  scan_timeout_ms = is("number"),
+  root_markers = is("table"),
+  window = { width = positive, height = positive, tree_ratio = is("number"), border = function() return true end },
+  keymaps = vim.tbl_map(function() return keys end, M.defaults.keymaps),
+}
+
+local function warn(msg)
+  vim.notify("viz: " .. msg, vim.log.levels.WARN)
+end
+
+--- Drop (and warn about) every entry of `opts` that `spec` does not accept.
+local function validate(opts, spec, prefix)
+  for key, val in pairs(opts) do
+    local check = spec[key]
+    if check == nil then
+      warn("unknown option '" .. prefix .. key .. "'")
+      opts[key] = nil
+    elseif type(check) == "table" and type(val) == "table" then
+      validate(val, check, prefix .. key .. ".")
+    elseif type(check) == "table" or not check(val) then
+      warn("invalid option '" .. prefix .. key .. "'; using the default")
+      opts[key] = nil
+    end
   end
-  return val
+end
+
+--- Keep the non-empty string markers; fall back to the defaults when none remain.
+function M.clean_markers(markers)
+  local clean = {}
+  for _, m in ipairs(type(markers) == "table" and markers or {}) do
+    if type(m) == "string" and m ~= "" then
+      clean[#clean + 1] = m
+    end
+  end
+  return #clean > 0 and clean or vim.deepcopy(M.defaults.root_markers)
 end
 
 local function sanitize(cfg)
-  if type(cfg.cache) ~= "boolean" then
-    cfg.cache = M.defaults.cache
-  end
-  if type(cfg.show_external) ~= "boolean" then
-    cfg.show_external = M.defaults.show_external
-  end
-  if type(cfg.lsp) ~= "boolean" then
-    cfg.lsp = M.defaults.lsp
-  end
-  cfg.lsp_timeout_ms = clamp(cfg.lsp_timeout_ms, 50, 30000, M.defaults.lsp_timeout_ms)
-  cfg.scan_timeout_ms = clamp(cfg.scan_timeout_ms, 500, 300000, M.defaults.scan_timeout_ms)
-
-  if type(cfg.root_markers) ~= "table" then
-    cfg.root_markers = vim.deepcopy(M.defaults.root_markers)
-  else
-    local valid_markers = {}
-    for _, m in ipairs(cfg.root_markers) do
-      if type(m) == "string" and m ~= "" then
-        valid_markers[#valid_markers + 1] = m
-      end
-    end
-    if #valid_markers == 0 then
-      cfg.root_markers = vim.deepcopy(M.defaults.root_markers)
-    else
-      cfg.root_markers = valid_markers
-    end
-  end
-
-  if type(cfg.window) ~= "table" then
-    cfg.window = vim.deepcopy(M.defaults.window)
-  end
-  if type(cfg.window.width) ~= "number" or cfg.window.width <= 0 or cfg.window.width ~= cfg.window.width then
-    cfg.window.width = M.defaults.window.width
-  end
-  if type(cfg.window.height) ~= "number" or cfg.window.height <= 0 or cfg.window.height ~= cfg.window.height then
-    cfg.window.height = M.defaults.window.height
-  end
-  cfg.window.tree_ratio = clamp(cfg.window.tree_ratio, 0.15, 0.85, M.defaults.window.tree_ratio)
-
-  if type(cfg.keymaps) ~= "table" then
-    cfg.keymaps = vim.deepcopy(M.defaults.keymaps)
-  end
-
+  local d = M.defaults
+  cfg.lsp_timeout_ms = clamp(cfg.lsp_timeout_ms, 50, 30000, d.lsp_timeout_ms)
+  cfg.scan_timeout_ms = clamp(cfg.scan_timeout_ms, 500, 300000, d.scan_timeout_ms)
+  cfg.window.tree_ratio = clamp(cfg.window.tree_ratio, 0.15, 0.85, d.window.tree_ratio)
   return cfg
 end
 
 function M.setup(opts)
-  local user_opts = type(opts) == "table" and opts or {}
-  local merged = vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), user_opts)
-  active = sanitize(merged)
+  local user_opts = vim.deepcopy(type(opts) == "table" and opts or {})
+  validate(user_opts, schema, "")
+  local markers = user_opts.root_markers
+  if markers and not vim.deep_equal(M.clean_markers(markers), markers) then
+    warn("ignoring entries of 'root_markers' that are not non-empty strings")
+  end
+  active = sanitize(vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), user_opts))
+  active.root_markers = M.clean_markers(active.root_markers)
   return active
 end
 
 function M.get()
-  if not active then
-    active = vim.deepcopy(M.defaults)
-  end
+  active = active or vim.deepcopy(M.defaults)
   return active
 end
 
-function M.plugin_root()
-  local info = debug.getinfo(1, "S")
-  local src = info and info.source or ""
-  if src:sub(1, 1) == "@" then
-    src = src:sub(2)
-  end
-  if src == "" then
-    return nil
-  end
-  local real = uv.fs_realpath(src) or vim.fs.normalize(vim.fn.fnamemodify(src, ":p"))
-  -- <plugin_root>/lua/viz/config.lua -> <plugin_root>
-  local dir = vim.fs.dirname(real)
-  dir = vim.fs.dirname(dir)
-  dir = vim.fs.dirname(dir)
-  return dir
+-- <plugin_root>/lua/viz/config.lua -> <plugin_root>
+local function plugin_root()
+  local src = debug.getinfo(1, "S").source:gsub("^@", "")
+  return vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(uv.fs_realpath(src) or vim.fs.normalize(src))))
 end
 
-local function expand_leading_tilde(path)
-  if path == "~" or path:sub(1, 2) == "~/" then
-    local home = uv.os_homedir()
-    if home and home ~= "" then
-      return home .. path:sub(2)
-    end
+--- Expand a leading `~` / `~/` only (no `$VAR`, `~user` or wildcard expansion).
+function M.expand_leading_tilde(path)
+  local home = uv.os_homedir()
+  if home and home ~= "" and (path == "~" or path:sub(1, 2) == "~/") then
+    return home .. path:sub(2)
   end
   return path
 end
@@ -147,32 +153,23 @@ function M.resolve_bin(cfg)
     if type(cfg.bin) ~= "string" then
       return nil, "configured viz binary must be a string"
     end
-    local expanded = expand_leading_tilde(cfg.bin)
-    if vim.fn.executable(expanded) == 1 then
-      local exe = vim.fn.exepath(expanded)
-      return (exe ~= "" and exe) or expanded, nil
+    local expanded = M.expand_leading_tilde(cfg.bin)
+    local exe = vim.fn.exepath(expanded)
+    if exe ~= "" then
+      return exe
     end
     return nil, "configured viz binary is not executable: " .. expanded
   end
 
-  if vim.fn.executable("viz") == 1 then
-    local exe = vim.fn.exepath("viz")
-    if exe ~= "" then
-      return exe, nil
-    end
-    return "viz", nil
+  local exe = vim.fn.exepath("viz")
+  if exe ~= "" then
+    return exe
   end
 
-  local root = M.plugin_root()
-  if root then
-    local candidates = {
-      root .. "/target/release/viz",
-      root .. "/target/debug/viz",
-    }
-    for _, path in ipairs(candidates) do
-      if vim.fn.executable(path) == 1 then
-        return path, nil
-      end
+  local root = plugin_root()
+  for _, path in ipairs({ root .. "/target/release/viz", root .. "/target/debug/viz" }) do
+    if vim.fn.executable(path) == 1 then
+      return path
     end
   end
 

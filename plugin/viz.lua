@@ -4,9 +4,7 @@ end
 vim.g.loaded_viz = true
 
 vim.api.nvim_create_user_command("Viz", function(cmd_opts)
-  local arg = vim.trim(cmd_opts.args or "")
-  local root = arg ~= "" and arg or nil
-  require("viz").open({ root = root })
+  require("viz").open({ root = vim.trim(cmd_opts.args) })
 end, {
   nargs = "?",
   complete = "dir",
@@ -15,14 +13,8 @@ end, {
 
 vim.api.nvim_create_user_command("VizCursor", function()
   require("viz").open_cursor()
-end, {
-  nargs = 0,
-  desc = "Open viz call graph rooted at the function under the cursor",
-})
+end, { desc = "Open viz call graph rooted at the function under the cursor" })
 
 vim.api.nvim_create_user_command("VizRefresh", function()
   require("viz").refresh()
-end, {
-  nargs = 0,
-  desc = "Re-scan the project without cache and refresh viz",
-})
+end, { desc = "Re-scan the project without cache and refresh viz" })

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const ANALYZER_VERSION: &str = "0.1.0-ts-5";
+pub const ANALYZER_VERSION: &str = "0.1.0-ts-6";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LanguageFamily {
@@ -31,18 +31,23 @@ pub enum Language {
 
 impl Language {
     pub fn from_path(path: &Path) -> Option<Self> {
+        // Longest known extension is 3 bytes: lowercase on the stack, not the heap.
         let ext = path.extension()?.to_str()?;
-        match ext.to_ascii_lowercase().as_str() {
-            "rs" => Some(Self::Rust),
-            "py" => Some(Self::Python),
-            "ts" | "mts" | "cts" => Some(Self::TypeScript),
-            "tsx" => Some(Self::Tsx),
-            "js" | "mjs" | "cjs" => Some(Self::JavaScript),
-            "jsx" => Some(Self::Jsx),
-            "go" => Some(Self::Go),
-            "lua" => Some(Self::Lua),
-            "c" | "h" => Some(Self::C),
-            "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => Some(Self::Cpp),
+        let mut buf = [0u8; 3];
+        let lower = buf.get_mut(..ext.len())?;
+        lower.copy_from_slice(ext.as_bytes());
+        lower.make_ascii_lowercase();
+        match &*lower {
+            b"rs" => Some(Self::Rust),
+            b"py" => Some(Self::Python),
+            b"ts" | b"mts" | b"cts" => Some(Self::TypeScript),
+            b"tsx" => Some(Self::Tsx),
+            b"js" | b"mjs" | b"cjs" => Some(Self::JavaScript),
+            b"jsx" => Some(Self::Jsx),
+            b"go" => Some(Self::Go),
+            b"lua" => Some(Self::Lua),
+            b"c" | b"h" => Some(Self::C),
+            b"cc" | b"cpp" | b"cxx" | b"hh" | b"hpp" | b"hxx" => Some(Self::Cpp),
             _ => None,
         }
     }
@@ -83,9 +88,10 @@ pub struct FileInfo {
     pub size: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SymbolKind {
+    #[default]
     Function,
     Method,
     Closure,

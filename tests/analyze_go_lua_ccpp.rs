@@ -1319,3 +1319,428 @@ void make() { new ::W(1); }
         vec![(global_w.id.as_str(), Confidence::Exact)]
     );
 }
+
+#[test]
+fn go_package_level_initializer_calls_belong_to_module_caller() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.go"),
+        r#"package main
+
+var cmd = &Command{Run: func() { runServe() }}
+var cfg = load()
+
+func runServe() {}
+func load() int { return 1 }
+func main() { cmd.Execute() }
+"#,
+    )
+    .expect("write main.go");
+
+    let graph = scan_no_cache(&dir);
+    let module = find_node(&graph, "main.go", "main.go::<module>");
+    let edges = edges_from(&graph, &module.id);
+    for callee in ["runServe", "load"] {
+        let node = find_node(&graph, "main.go", callee);
+        assert!(!node.is_entry_point, "{callee} has a caller");
+        assert!(edges.iter().any(|(id, _)| *id == node.id), "{callee} edge");
+    }
+    let main = find_node(&graph, "main.go", "main");
+    assert_eq!(graph.entry_points, [main.id.clone(), module.id.clone()]);
+}
+
+#[test]
+fn cpp_qualified_call_written_with_spaces_resolves() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.cpp"),
+        "namespace ns { class Widget { public: static void run(); }; }\n\
+         void ns::Widget::run() {}\n\
+         void f() { ns :: Widget :: run(); }\n",
+    )
+    .expect("write a.cpp");
+
+    let graph = scan_no_cache(&dir);
+    let run = find_node(&graph, "a.cpp", "ns::Widget::run");
+    let f = find_node(&graph, "a.cpp", "f");
+    assert_eq!(
+        edges_from(&graph, &f.id),
+        [(run.id.as_str(), Confidence::Exact)]
+    );
+    assert!(graph.nodes.iter().all(|n| !n.external), "no external node");
+}
+
+#[test]
+fn cpp_new_with_missing_name_part_is_not_a_constructor_call() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.cpp"),
+        "struct Foo { Foo() {} };\nvoid g() { auto p = new Foo::; }\n",
+    )
+    .expect("write a.cpp");
+
+    let graph = scan_no_cache(&dir);
+    let g = find_node(&graph, "a.cpp", "g");
+    assert!(edges_from(&graph, &g.id).is_empty());
+}
+
+#[test]
+fn cpp_macro_prefixed_out_of_line_methods_keep_their_class() {
+    let dir = TempDir::new().expect("temp dir");
+    // `API std::string App::name()` parses with the class inside an `ERROR` node.
+    fs::write(
+        dir.path().join("a.cpp"),
+        "int size() { return 1; }\n\
+         class Opt { public: std::string name() const; };\n\
+         class App { public: std::string name() const; std::string help() const; };\n\
+         API std::string Opt::name() const { return \"o\"; }\n\
+         API std::string App::name() const { return \"a\"; }\n\
+         API std::string App::help() const { return name(); }\n\
+         API std::string Q::size() { return \"q\"; }\n\
+         API std::string R::run() { return size(); }\n",
+    )
+    .expect("write a.cpp");
+
+    let graph = scan_no_cache(&dir);
+    let help = find_node(&graph, "a.cpp", "std::string App::help");
+    let app_name = find_node(&graph, "a.cpp", "std::string App::name");
+    assert_eq!(
+        edges_from(&graph, &help.id),
+        [(app_name.id.as_str(), Confidence::Exact)]
+    );
+    let run = find_node(&graph, "a.cpp", "std::string R::run");
+    let size = find_node(&graph, "a.cpp", "size");
+    assert_eq!(
+        edges_from(&graph, &run.id),
+        [(size.id.as_str(), Confidence::Exact)]
+    );
+}
+
+#[test]
+fn cpp_base_and_delegating_constructors_in_member_initializer_lists_are_calls() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.cpp"),
+        "class Base { public: Base(int x) {} };\n\
+         int member_(int v) { return v; }\n\
+         class Derived : public Base {\n\
+         public:\n\
+         \x20 Derived(int x);\n\
+         \x20 Derived() : Derived(1) {}\n\
+         \x20 Derived(int x, int y) : Base(x), member_(y) {}\n\
+         \x20 int member_;\n\
+         };\n\
+         Derived::Derived(int x) : Base(x), member_(x) {}\n",
+    )
+    .expect("write a.cpp");
+
+    let graph = scan_no_cache(&dir);
+    let callees = |line: usize| -> Vec<String> {
+        let caller = graph
+            .nodes
+            .iter()
+            .find(|n| n.qualified_name == "Derived::Derived" && n.line == line)
+            .unwrap_or_else(|| panic!("no Derived::Derived at line {line}"));
+        let mut ids: Vec<_> = edges_from(&graph, &caller.id)
+            .into_iter()
+            .map(|(id, _)| id.to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    // `Derived() : Derived(1)` delegates to the `(int)` overload defined at line 10.
+    assert!(callees(6).contains(&"a.cpp::Derived::Derived:10".to_string()));
+    // Base constructors are called by both the in-class and the out-of-line constructor.
+    assert_eq!(callees(7), ["a.cpp::Base::Base:1"]);
+    assert_eq!(callees(10), ["a.cpp::Base::Base:1"]);
+    // The bases of a class declared in a header are unknown here: no junk edge for `member_`.
+    fs::write(
+        dir.path().join("b.h"),
+        "class B : public Base { B(int x); int member_; };\n",
+    )
+    .expect("write b.h");
+    fs::write(
+        dir.path().join("b.cpp"),
+        "#include \"b.h\"\nB::B(int x) : Base(x), member_(x) {}\n",
+    )
+    .expect("write b.cpp");
+    let graph = scan_no_cache(&dir);
+    let b_ctor = find_node(&graph, "b.cpp", "B::B");
+    assert!(edges_from(&graph, &b_ctor.id).is_empty());
+    assert!(graph.nodes.iter().all(|n| !n.external), "no external node");
+}
+
+#[test]
+fn cpp_file_scope_initializer_calls_belong_to_module_caller() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.cpp"),
+        "struct Registry {};\n\
+         Registry make_registry() { return Registry(); }\n\
+         int compute() { return 1; }\n\
+         void helper() {}\n\
+         int pick(int) { return 0; }\n\
+         int (*fp)(int) = pick(1);\n\
+         static Registry reg = make_registry();\n\
+         namespace { int x = compute(); }\n\
+         auto cb = [] { helper(); };\n\
+         MODULE_LICENSE(\"GPL\");\n\
+         int main() { return 0; }\n",
+    )
+    .expect("write a.cpp");
+    fs::write(
+        dir.path().join("macro.cpp"),
+        "MODULE_LICENSE(\"GPL\");\nDEFINE_TEST(x);\n",
+    )
+    .expect("write macro.cpp");
+    // Plain C initializers are constant expressions: `SHIFT(5)` there is a macro.
+    fs::write(
+        dir.path().join("tbl.c"),
+        "int t[] = { SHIFT(5) };\nint x = f();\n",
+    )
+    .expect("write tbl.c");
+
+    let graph = scan_no_cache(&dir);
+    let module = find_node(&graph, "a.cpp", "a.cpp::<module>");
+    let edges = edges_from(&graph, &module.id);
+    for callee in ["make_registry", "compute", "helper", "pick"] {
+        let node = find_node(&graph, "a.cpp", callee);
+        assert!(!node.is_entry_point, "{callee} has a caller");
+        assert!(edges.iter().any(|(id, _)| *id == node.id), "{callee} edge");
+    }
+    assert_eq!(edges.len(), 4, "macro invocations are not calls: {edges:?}");
+    let main = find_node(&graph, "a.cpp", "main");
+    assert_eq!(graph.entry_points, [main.id.clone(), module.id.clone()]);
+    let no_module = |file: &str| graph.nodes.iter().all(|n| n.file.as_deref() != Some(file));
+    assert!(no_module("macro.cpp") && no_module("tbl.c"));
+}
+
+#[test]
+fn cpp_file_scope_initializer_scope_and_block_edge_cases() {
+    let dir = TempDir::new().expect("temp dir");
+    // Named-namespace initializers would resolve in the global scope: skipped, no wrong edge.
+    fs::write(
+        dir.path().join("ns.cpp"),
+        "int compute() { return 0; }\n\
+         namespace a { int compute() { return 1; } int x = compute(); }\n",
+    )
+    .expect("write ns.cpp");
+    // Local variables of bodies that are not recognised functions are not file-scope initializers.
+    fs::write(
+        dir.path().join("body.cpp"),
+        "int check() { return 1; }\n\
+         struct T { operator bool() const { int x = check(); return x; } };\n\
+         TEST_CASE(\"adds\") { int y = check(); }\n",
+    )
+    .expect("write body.cpp");
+    // A local inside an initializer's lambda must not end the initializer early.
+    fs::write(
+        dir.path().join("lambda.cpp"),
+        "int one() { return 1; }\nvoid helper() {}\n\
+         auto cb = [] { int x = one(); helper(); };\n",
+    )
+    .expect("write lambda.cpp");
+    let graph = scan_no_cache(&dir);
+    let has_module = |file: &str| {
+        graph
+            .nodes
+            .iter()
+            .any(|n| n.file.as_deref() == Some(file) && n.name == "<module>")
+    };
+    assert!(!has_module("ns.cpp") && !has_module("body.cpp"));
+    let global = find_node(&graph, "ns.cpp", "compute");
+    assert!(global.is_entry_point, "no wrong edge to the global compute");
+
+    let module = find_node(&graph, "lambda.cpp", "lambda.cpp::<module>");
+    let callees = edges_from(&graph, &module.id);
+    for callee in ["one", "helper"] {
+        let node = find_node(&graph, "lambda.cpp", callee);
+        assert!(
+            callees.iter().any(|(id, _)| *id == node.id),
+            "{callee} edge"
+        );
+    }
+}
+
+#[test]
+fn cpp_file_scope_initializer_ignores_qualified_declarators_and_misparsed_bodies() {
+    let dir = TempDir::new().expect("temp dir");
+    // `int a::x = mk();` looks `mk` up in `a` first, which the module caller cannot do.
+    fs::write(
+        dir.path().join("qual.cpp"),
+        "namespace a { extern int x; int mk() { return 2; } }\n\
+         int mk() { return 1; }\n\
+         int a::x = mk();\n",
+    )
+    .expect("write qual.cpp");
+    // A class swallowed by error recovery into the next function: its locals are not initializers.
+    fs::write(
+        dir.path().join("swallow.cpp"),
+        "int size() { return 1; }\n\
+         struct Log {\n\
+         \x20 void first() { size(); }\n\
+         \x20 void add(const char* f, ...) FMTARGS(2) { int old = size(); }\n\
+         \x20 void draw() { size(); }\n\
+         };\n\
+         static void Show() { size(); }\n",
+    )
+    .expect("write swallow.cpp");
+    // A body without a final `;` parses as an initializer of `body(...)`.
+    fs::write(
+        dir.path().join("body.cpp"),
+        "int helper(int) { return 1; }\nstatic void body(int t) { helper(1) }\n",
+    )
+    .expect("write body.cpp");
+
+    // Qualified declarators behind references, arrays and function pointers; operator bodies.
+    fs::write(
+        dir.path().join("shapes.cpp"),
+        "struct S { static int& r; static int t[2]; static int (*fp)(int); static int mk(); };\n\
+         int mk() { return 1; }\n\
+         int& S::r = mk();\n\
+         int S::t[2] = { mk(), 0 };\n\
+         int (*S::fp)(int) = mk();\n\
+         static S& body(int t) { mk() }\n\
+         S operator+(S a, S b) { mk() }\n",
+    )
+    .expect("write shapes.cpp");
+    // Constructor initializer lists and `#ifdef`-split bodies that error recovery turns into
+    // declarations: their `value{ make_node(1) }` / locals are not file-scope initializers.
+    fs::write(
+        dir.path().join("macro_ctor.cpp"),
+        "int make_node(int) { return 1; }\n\
+         struct pair_t {\n\
+         \x20 int key; int value;\n\
+         \x20 template <typename K, typename V>\n\
+         \x20 TOML_NODISCARD_CTOR\n\
+         \x20 pair_t(K&& k, V&& v, int flags = 0)\n\
+         \x20   : key{ static_cast<K&&>(k) },\n\
+         \x20     value{ make_node(flags) }\n\
+         \x20 {}\n\
+         };\n\
+         T_DEC\n\
+         C_DEC::\n\
+         NAME(const int& a) :\n\
+         \x20 Base(a), m_p(make_node(1)), m_size(0)\n\
+         {\n\
+         \x20 init();\n\
+         }\n",
+    )
+    .expect("write macro_ctor.cpp");
+    fs::write(
+        dir.path().join("ifdef.cpp"),
+        "int calc(int) { return 1; }\n\
+         int Stat(int p) {\n\
+         #ifdef _WIN32\n\
+         \x20 int d = calc(p);\n\
+         \x20 return d;\n\
+         #else\n\
+         #ifdef L64\n\
+         \x20 if (p < 0) {\n\
+         #else\n\
+         \x20 if (p < 1) {\n\
+         #endif\n\
+         \x20   return 0;\n\
+         \x20 }\n\
+         \x20 return 1;\n\
+         #endif\n\
+         }\n",
+    )
+    .expect("write ifdef.cpp");
+
+    // A function that recovery closed early spills its remaining locals to file scope.
+    fs::write(
+        dir.path().join("spill.cpp"),
+        "int call(int) { return 1; }\n\
+         int mk() { return 2; }\n\
+         void t(int x) {\n\
+         \x20 if (x) {\n\
+         \x20   call(1);\n\
+         #ifdef A\n\
+         \x20 } else {\n\
+         \x20   call(2);\n\
+         \x20 }\n\
+         #else\n\
+         \x20 }\n\
+         #endif\n\
+         \x20 int a = mk();\n\
+         \x20 call(a);\n\
+         }\n",
+    )
+    .expect("write spill.cpp");
+    fs::write(
+        dir.path().join("spill2.cpp"),
+        "int call(int) { return 1; }\n\
+         int mk() { return 2; }\n\
+         int run() {\n\
+         \x20 ASSIGN_OR_RAISE(ns::Datum d, ns::call(\"x\", {1, 2}));\n\
+         \x20 int b = mk();\n\
+         \x20 return b;\n\
+         }\n",
+    )
+    .expect("write spill2.cpp");
+
+    // A macro in the parameter list (`STACK_OF(X509) *chain`) makes the whole definition a declaration.
+    fs::write(
+        dir.path().join("stack_of.cpp"),
+        "int size() { return 1; }\n\
+         static bool set_chain(CERT *cert, STACK_OF(X509) *chain) {\n\
+         \x20 if (size()) { return false; }\n\
+         \x20 return true;\n\
+         }\n",
+    )
+    .expect("write stack_of.cpp");
+
+    let graph = scan_no_cache(&dir);
+    let module_edges = |file: &str| {
+        graph
+            .nodes
+            .iter()
+            .filter(|n| n.file.as_deref() == Some(file) && n.name == "<module>")
+            .flat_map(|n| edges_from(&graph, &n.id))
+            .count()
+    };
+    for file in [
+        "qual.cpp",
+        "swallow.cpp",
+        "body.cpp",
+        "shapes.cpp",
+        "macro_ctor.cpp",
+        "ifdef.cpp",
+        "spill.cpp",
+        "spill2.cpp",
+        "stack_of.cpp",
+    ] {
+        assert_eq!(module_edges(file), 0, "{file}");
+    }
+    // Methods of a swallowed class keep their calls.
+    let first = (graph.nodes.iter())
+        .find(|n| n.file.as_deref() == Some("swallow.cpp") && n.name == "first");
+    assert_eq!(edges_from(&graph, &first.expect("first").id).len(), 1);
+}
+
+#[test]
+fn cpp_calls_of_macro_prefixed_methods_in_local_class_belong_to_the_outer_function() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.cpp"),
+        "int call(int a) { return a; }\n\
+         void grow(int) {}\n\
+         void outer(int q) {\n\
+         \x20 class Visitor { public:\n\
+         \x20   INLINE Visitor(int in) : mA(call(in)), mB(in) { grow(1); }\n\
+         \x20   INLINE bool ok() const { return mA; }\n\
+         \x20   int mA; int mB;\n\
+         \x20 };\n\
+         }\n",
+    )
+    .expect("write a.cpp");
+
+    let graph = scan_no_cache(&dir);
+    let outer = find_node(&graph, "a.cpp", "outer");
+    let edges = edges_from(&graph, &outer.id);
+    for callee in ["call", "grow"] {
+        let node = find_node(&graph, "a.cpp", callee);
+        assert!(edges.iter().any(|(id, _)| *id == node.id), "{callee} edge");
+    }
+}

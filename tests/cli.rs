@@ -172,3 +172,30 @@ fn cli_rejects_non_utf8_root_and_warns_on_non_utf8_file() {
     assert_eq!(graph.files.len(), 1);
     assert_eq!(graph.files[0].path, "good.rs");
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_prints_warnings_sorted_by_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = TempDir::new().expect("project dir");
+    let mut paths = Vec::new();
+    for idx in 0..40 {
+        let path = project.path().join(format!("f{idx:02}.py"));
+        fs::write(&path, "def f(): pass\n").expect("write file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("chmod");
+        paths.push(path);
+    }
+    if fs::read(&paths[0]).is_ok() {
+        return; // permissions are not enforced (e.g. running as root)
+    }
+
+    let output = viz_bin()
+        .args(["scan", project.path().to_str().expect("utf8"), "--no-cache"])
+        .output()
+        .expect("run viz");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warnings: Vec<&str> = stderr.lines().collect();
+    assert_eq!(warnings.len(), 40, "stderr was: {stderr}");
+    assert!(warnings.is_sorted(), "stderr was: {stderr}");
+}

@@ -1,8 +1,6 @@
 use crate::schema::{FileInfo, Graph, ANALYZER_VERSION, SCHEMA_VERSION};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::env;
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,47 +8,72 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Serialize, Deserialize)]
-struct CacheEnvelope {
-    analyzer_version: String,
-    #[serde(default)]
-    manifest_fingerprint: String,
-    graph: Graph,
+/// Length of the hex SHA-256 key that ends every cache file.
+const KEY_LEN: usize = 64;
+
+/// Hex digest of everything a cached graph depends on, including the stored JSON itself.
+///
+/// A cache file is the compact graph JSON, a newline, then this key. Checking
+/// freshness is therefore one hash plus a compare, and a hit can be printed as
+/// stored without parsing it; a damaged body no longer matches its key.
+fn freshness_key(
+    version: u32,
+    root: &str,
+    files: &[FileInfo],
+    fingerprint: &str,
+    stored_json: &[u8],
+) -> String {
+    let inputs = serde_json::to_vec(&(ANALYZER_VERSION, version, root, fingerprint, files))
+        .expect("plain data always serializes");
+    let mut hasher = Sha256::new();
+    hasher.update(inputs);
+    hasher.update(stored_json);
+    format!("{:x}", hasher.finalize())
 }
 
 pub fn default_cache_dir() -> Option<PathBuf> {
-    resolve_cache_dir(env::var_os("XDG_CACHE_HOME"), env::var_os("HOME"))
+    resolve_cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
 }
 
-fn resolve_cache_dir(
-    xdg_cache_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_cache_home {
-        let path = PathBuf::from(xdg);
-        if path.is_absolute() {
-            return Some(path.join("viz"));
-        }
-    }
-    if let Some(home_dir) = home {
-        let path = PathBuf::from(home_dir);
-        if path.is_absolute() {
-            return Some(path.join(".cache").join("viz"));
-        }
-    }
-    None
+fn resolve_cache_dir(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |dir: Option<OsString>| dir.map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute(xdg_cache_home)
+        .map(|dir| dir.join("viz"))
+        .or_else(|| absolute(home).map(|dir| dir.join(".cache/viz")))
 }
 
 pub fn cache_path_for(root: &Path, cache_dir: &Path) -> PathBuf {
-    let mut hasher = Sha256::new();
-    hasher.update(os_str_bytes(root.as_os_str()));
-    let digest = hasher.finalize();
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    cache_dir.join(format!("{hex}.json"))
+    let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    cache_dir.join(format!("{digest:x}.json"))
 }
 
-fn os_str_bytes(value: &OsStr) -> &[u8] {
-    value.as_encoded_bytes()
+/// Returns the cached graph as compact, newline-terminated JSON if it is still fresh.
+pub fn load_json_if_fresh(
+    cache_path: &Path,
+    expected_root: &str,
+    current_files: &[FileInfo],
+    manifest_fingerprint: &str,
+) -> Option<String> {
+    if current_files
+        .iter()
+        .any(|f| f.mtime_secs.is_none() || f.mtime_nanos.is_none())
+    {
+        return None;
+    }
+    let mut raw = fs::read_to_string(cache_path).ok()?;
+    let key_start = raw.len().checked_sub(KEY_LEN)?;
+    let key = freshness_key(
+        SCHEMA_VERSION,
+        expected_root,
+        current_files,
+        manifest_fingerprint,
+        &raw.as_bytes()[..key_start],
+    );
+    if raw.as_bytes()[key_start..] != *key.as_bytes() {
+        return None;
+    }
+    raw.truncate(key_start);
+    Some(raw)
 }
 
 pub fn load_if_fresh(
@@ -59,30 +82,13 @@ pub fn load_if_fresh(
     current_files: &[FileInfo],
     manifest_fingerprint: &str,
 ) -> Option<Graph> {
-    if current_files
-        .iter()
-        .any(|f| f.mtime_secs.is_none() || f.mtime_nanos.is_none())
-    {
-        return None;
-    }
-    let raw = fs::read_to_string(cache_path).ok()?;
-    let envelope: CacheEnvelope = serde_json::from_str(&raw).ok()?;
-    if envelope.analyzer_version != ANALYZER_VERSION {
-        return None;
-    }
-    if envelope.manifest_fingerprint != manifest_fingerprint {
-        return None;
-    }
-    if envelope.graph.version != SCHEMA_VERSION {
-        return None;
-    }
-    if envelope.graph.root != expected_root {
-        return None;
-    }
-    if envelope.graph.files != current_files {
-        return None;
-    }
-    Some(envelope.graph)
+    let json = load_json_if_fresh(
+        cache_path,
+        expected_root,
+        current_files,
+        manifest_fingerprint,
+    )?;
+    serde_json::from_str(&json).ok()
 }
 
 pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io::Result<()> {
@@ -91,42 +97,31 @@ pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io:
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache path has no parent"))?;
     fs::create_dir_all(parent)?;
 
-    let envelope = CacheEnvelope {
-        analyzer_version: ANALYZER_VERSION.to_string(),
-        manifest_fingerprint: manifest_fingerprint.to_string(),
-        graph: graph.clone(),
-    };
-    let serialized = serde_json::to_vec(&envelope)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        cache_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("cache"),
-        std::process::id(),
-        seq
+    let mut contents = serde_json::to_vec(graph)?;
+    contents.push(b'\n');
+    let key = freshness_key(
+        graph.version,
+        &graph.root,
+        &graph.files,
+        manifest_fingerprint,
+        &contents,
     );
-    let tmp_path = parent.join(tmp_name);
+    contents.extend_from_slice(key.as_bytes());
 
-    if let Err(err) = fs::write(&tmp_path, serialized) {
+    // Write to a unique temp file and rename so readers never see a partial cache.
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let result = fs::write(&tmp_path, contents).and_then(|()| fs::rename(&tmp_path, cache_path));
+    if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp_path, cache_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::schema::Language;
-    use std::ffi::OsString;
     use tempfile::TempDir;
 
     fn sample_files() -> Vec<FileInfo> {
@@ -241,9 +236,27 @@ mod tests {
         assert_eq!(load_if_fresh(&path, "/tmp/project-b", &files, "fp1"), None);
     }
 
+    #[test]
+    fn damaged_cache_body_is_a_miss() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = cache_path_for(Path::new("/tmp/project-c"), dir.path());
+        let files = sample_files();
+        save(&path, &sample_graph("/tmp/project-c", files.clone()), "fp1").expect("save cache");
+        assert!(load_json_if_fresh(&path, "/tmp/project-c", &files, "fp1").is_some());
+
+        let mut raw = fs::read(&path).expect("read cache");
+        raw[10] ^= 1;
+        fs::write(&path, raw).expect("damage cache");
+        assert_eq!(
+            load_json_if_fresh(&path, "/tmp/project-c", &files, "fp1"),
+            None
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn distinct_non_utf8_roots_produce_distinct_cache_paths() {
+        use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
         let dir = TempDir::new().expect("temp dir");

@@ -4,11 +4,12 @@ local config = require("viz.config")
 local M = {}
 
 local state = {
-  pending_scan = nil,
-  pending_opts = nil,
+  -- The running scan: `{ handle = <cli handle>, opts = <options it was started with> }`.
+  pending = nil,
   scan_seq = 0,
-  last_root = nil,
   last_index = nil,
+  -- The session `ui.open` returned for `last_index`; its tree follows in-place refreshes.
+  session = nil,
 }
 
 local function notify(msg, level)
@@ -17,33 +18,27 @@ end
 
 local function load_ui()
   local ok, ui = pcall(require, "viz.ui")
-  if ok and type(ui) == "table" then
-    return ui, nil
-  end
   if not ok then
-    local msg = tostring(ui)
-    if msg:find("module 'viz%.ui' not found", 1, false) then
-      return nil, nil
-    end
-    return nil, "failed to load viz.ui: " .. msg
+    notify("failed to load viz.ui: " .. tostring(ui), vim.log.levels.ERROR)
+    return nil
   end
-  return nil, nil
+  return ui
 end
 
 function M.setup(opts)
   return config.setup(opts)
 end
 
+--- The index last scanned, or the one the modal shows now (an in-place refresh replaces it).
 function M.get_last_index()
-  return state.last_index
+  return state.session and state.session.tree.index or state.last_index
 end
 
 function M.cancel_pending()
   state.scan_seq = state.scan_seq + 1
-  state.pending_opts = nil
-  if state.pending_scan then
-    state.pending_scan:cancel()
-    state.pending_scan = nil
+  if state.pending then
+    state.pending.handle:cancel()
+    state.pending = nil
   end
 end
 
@@ -59,6 +54,14 @@ function M.open(opts)
   local cursor = vim.api.nvim_win_get_cursor(origin_win)
   local cursor_line = opts.line or cursor[1]
   local cursor_col = opts.col or (cursor[2] + 1)
+  local scan_line = cursor_line -- the cursor line in the saved file
+  if opts.cursor and origin_buf_path ~= "" and vim.bo[origin_buf].modified then
+    local exact
+    scan_line, exact = cli.map_line(origin_buf, cursor_line)
+    if not exact then
+      notify("the cursor is on unsaved changes; using the nearest line of the saved file", vim.log.levels.WARN)
+    end
+  end
 
   local root = opts.root
   if type(root) ~= "string" or root == "" then
@@ -69,7 +72,7 @@ function M.open(opts)
 
   M.cancel_pending()
   local seq = state.scan_seq
-  state.pending_opts = {
+  local pending_opts = {
     root = root,
     cursor = opts.cursor == true,
     win = origin_win,
@@ -90,8 +93,7 @@ function M.open(opts)
     if seq ~= state.scan_seq then
       return
     end
-    state.pending_scan = nil
-    state.pending_opts = nil
+    state.pending = nil
 
     if err then
       if type(opts.on_error) == "function" then
@@ -102,17 +104,15 @@ function M.open(opts)
       return
     end
 
-    state.last_root = index.root
-    state.last_index = index
+    state.last_index, state.session = index, nil
 
-    local root_node_ids = nil
-    local focus_node = nil
+    local root_node_ids, focus_node
     if opts.cursor then
-      focus_node = cli.find_node_at_cursor(index, origin_buf_path, cursor_line, cursor_col)
+      focus_node = cli.find_node_at_cursor(index, origin_buf_path, scan_line, cursor_col)
       if focus_node then
         root_node_ids = { focus_node.id }
       else
-        notify("no function found at cursor; showing project entry points", vim.log.levels.INFO)
+        notify("no function found at cursor; showing project entry points")
       end
     end
 
@@ -120,15 +120,11 @@ function M.open(opts)
       opts.on_ready(index, focus_node)
     end
 
-    local ui, ui_err = load_ui()
-    if ui_err then
-      notify(ui_err, vim.log.levels.ERROR)
-      return
-    end
-    if ui and type(ui.open) == "function" then
+    local ui = load_ui()
+    if ui then
       local valid_win = vim.api.nvim_win_is_valid(origin_win) and origin_win or vim.api.nvim_get_current_win()
       local valid_buf = vim.api.nvim_buf_is_valid(origin_buf) and origin_buf or vim.api.nvim_win_get_buf(valid_win)
-      ui.open(index, {
+      state.session = ui.open(index, {
         origin_win = valid_win,
         origin_buf = valid_buf,
         root_node_ids = root_node_ids,
@@ -136,22 +132,10 @@ function M.open(opts)
         show_external = opts.show_external,
         filter = opts.filter,
       })
-    elseif type(opts.on_ready) ~= "function" then
-      local edge_count = #(index.graph.edges or {})
-      notify(
-        string.format(
-          "scanned %s (%d nodes, %d edges, %d entry points)",
-          index.root,
-          #index.all_project_nodes,
-          edge_count,
-          #index.entry_points
-        ),
-        vim.log.levels.INFO
-      )
     end
   end)
 
-  state.pending_scan = handle
+  state.pending = handle and { handle = handle, opts = pending_opts }
   return handle
 end
 
@@ -161,29 +145,24 @@ end
 
 function M.refresh(opts)
   opts = opts or {}
-  local ui, ui_err = load_ui()
-  if ui_err then
-    notify(ui_err, vim.log.levels.ERROR)
+  local ui = load_ui()
+  if not ui then
     return nil
   end
-  if ui and type(ui.is_open) == "function" and ui.is_open() and type(ui.refresh) == "function" then
+  if ui.is_open() then
     return ui.refresh(opts)
   end
+
   local refresh_opts = vim.tbl_extend("force", opts, { no_cache = true })
   if type(refresh_opts.root) ~= "string" or refresh_opts.root == "" then
-    if state.pending_scan and state.pending_opts then
-      refresh_opts = vim.tbl_extend("keep", refresh_opts, state.pending_opts)
+    if state.pending then
+      refresh_opts = vim.tbl_extend("keep", refresh_opts, state.pending.opts)
     else
-      local cur_buf = refresh_opts.bufnr or vim.api.nvim_get_current_buf()
-      local is_normal_buf = vim.api.nvim_buf_is_valid(cur_buf) and vim.bo[cur_buf].buftype == ""
-      local buf_name = is_normal_buf and vim.api.nvim_buf_get_name(cur_buf) or ""
-      if buf_name ~= "" and not buf_name:match("^[%w+.-]+://") then
-        refresh_opts.root = cli.find_root(cur_buf)
-      elseif state.last_root then
-        refresh_opts.root = state.last_root
-      else
-        refresh_opts.root = cli.find_root(cur_buf)
-      end
+      -- A named, regular buffer decides the root; otherwise reuse the last scanned root.
+      local buf = refresh_opts.bufnr or vim.api.nvim_get_current_buf()
+      local name = vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == "" and vim.api.nvim_buf_get_name(buf) or ""
+      local is_file = name ~= "" and not name:match("^[%w+.-]+://")
+      refresh_opts.root = (not is_file and state.last_index and state.last_index.root) or cli.find_root(buf)
     end
   end
   return M.open(refresh_opts)

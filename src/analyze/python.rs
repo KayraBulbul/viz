@@ -1,10 +1,13 @@
 use crate::analyze::{
-    format_signature, line_count, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall,
-    RawDef, RawImport,
+    name_of, qualify, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
+    RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::HashMap;
-use tree_sitter::{Node, Tree};
+use tree_sitter::{Node, Tree, TreeCursor};
+
+/// Receiver/target text is cut to this length in a call, so long method chains stay linear.
+const MAX_TARGET_LEN: usize = 256;
 
 pub struct PythonExtractor;
 
@@ -16,38 +19,28 @@ impl LanguageExtractor for PythonExtractor {
     fn extract(&self, path: &str, source: &str, tree: &Tree) -> ExtractedFile {
         let mut ctx = ExtractCtx {
             source,
-            defs: Vec::new(),
-            imports: Vec::new(),
-            calls: Vec::new(),
-            class_bases: HashMap::new(),
-            scopes: Vec::new(),
-            class_stack: Vec::new(),
-            fn_ranges: Vec::new(),
+            ..Default::default()
         };
-        ctx.walk_iterative(tree.root_node());
+        ctx.walk(tree.root_node());
         ExtractedFile {
-            path: path.to_string(),
-            language: Language::Python,
             defs: ctx.defs,
             imports: ctx.imports,
             calls: ctx.calls,
             class_bases: ctx.class_bases,
-            defined_types: HashMap::new(),
-            declared_mods: Vec::new(),
-            package_name: None,
-            allow_module_entry: true,
-            line_count: line_count(source),
+            ..ExtractedFile::new(path, Language::Python, source)
         }
     }
 }
 
-enum WalkEvent<'a> {
+enum Walk<'a> {
     Enter(Node<'a>),
-    PopScope,
-    PopClass,
-    PopFnRange,
+    /// Pops the scope pushed by a class or function definition.
+    Leave {
+        is_class: bool,
+    },
 }
 
+#[derive(Default)]
 struct ExtractCtx<'a> {
     source: &'a str,
     defs: Vec<RawDef>,
@@ -60,300 +53,179 @@ struct ExtractCtx<'a> {
 }
 
 impl<'a> ExtractCtx<'a> {
-    fn walk_iterative(&mut self, root: Node<'a>) {
-        let mut stack = vec![WalkEvent::Enter(root)];
+    fn walk(&mut self, root: Node<'a>) {
+        let mut stack = vec![Walk::Enter(root)];
+        let mut cursor = root.walk();
         while let Some(event) = stack.pop() {
             match event {
-                WalkEvent::PopScope => {
+                Walk::Leave { is_class } => {
                     self.scopes.pop();
+                    if is_class {
+                        self.class_stack.pop();
+                    } else {
+                        self.fn_ranges.pop();
+                    }
                 }
-                WalkEvent::PopClass => {
-                    self.class_stack.pop();
-                }
-                WalkEvent::PopFnRange => {
-                    self.fn_ranges.pop();
-                }
-                WalkEvent::Enter(node) => self.handle_node(node, &mut stack),
+                Walk::Enter(node) => self.visit(node, &mut stack, &mut cursor),
             }
         }
     }
 
-    fn push_children(&self, node: Node<'a>, stack: &mut Vec<WalkEvent<'a>>) {
-        let mut cursor = node.walk();
-        let children: Vec<Node<'a>> = node.children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
-            stack.push(WalkEvent::Enter(child));
-        }
-    }
-
-    fn handle_node(&mut self, node: Node<'a>, stack: &mut Vec<WalkEvent<'a>>) {
+    fn visit(&mut self, node: Node<'a>, stack: &mut Vec<Walk<'a>>, cursor: &mut TreeCursor<'a>) {
         match node.kind() {
             "class_definition" => {
-                let class_name = node
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, self.source).trim().to_string())
-                    .filter(|s| !s.is_empty());
-                if let Some(name) = class_name {
-                    let bases = extract_superclasses(node, self.source);
+                if let Some(name) = name_of(node, self.source) {
+                    let bases = superclasses(node, self.source);
                     if !bases.is_empty() {
                         self.class_bases
-                            .entry(name.clone())
+                            .entry(name.to_string())
                             .or_default()
                             .extend(bases);
                     }
-                    self.scopes.push(name.clone());
-                    self.class_stack.push(name);
-                    stack.push(WalkEvent::PopClass);
-                    stack.push(WalkEvent::PopScope);
+                    self.scopes.push(name.to_string());
+                    self.class_stack.push(name.to_string());
+                    stack.push(Walk::Leave { is_class: true });
                 }
-                self.push_children(node, stack);
             }
             "function_definition" => {
                 if let Some(name) = self.record_function(node) {
-                    self.scopes.push(name);
+                    self.scopes.push(name.to_string());
                     self.fn_ranges.push((node.start_byte(), node.end_byte()));
-                    stack.push(WalkEvent::PopFnRange);
-                    stack.push(WalkEvent::PopScope);
+                    stack.push(Walk::Leave { is_class: false });
                 }
-                self.push_children(node, stack);
             }
-            "import_statement" => {
-                self.record_import_statement(node);
-            }
-            "import_from_statement" => {
-                self.record_import_from(node);
-            }
-            "call" => {
-                self.record_call(node);
-                self.push_children(node, stack);
-            }
-            _ => self.push_children(node, stack),
+            "import_statement" | "import_from_statement" => return self.record_import(node),
+            "call" => self.record_call(node),
+            _ => {}
         }
+        let start = stack.len();
+        stack.extend(node.children(cursor).map(Walk::Enter));
+        stack[start..].reverse();
     }
 
-    fn record_function(&mut self, node: Node<'_>) -> Option<String> {
-        let name_node = node.child_by_field_name("name")?;
-        let name = node_text(name_node, self.source).trim().to_string();
-        if name.is_empty() {
-            return None;
-        }
+    fn record_function(&mut self, node: Node<'_>) -> Option<&'a str> {
+        let name = name_of(node, self.source)?;
+        let container = self.class_stack.last();
+        let in_class_directly = container.is_some_and(|c| self.scopes.last() == Some(c));
+        let qualified_name = qualify(&self.scopes, ".", name);
 
-        let in_class_directly =
-            !self.class_stack.is_empty() && self.scopes.last() == self.class_stack.last();
-        let kind = if in_class_directly {
-            SymbolKind::Method
-        } else {
-            SymbolKind::Function
-        };
-        let container = self.class_stack.last().cloned();
-
-        let qualified_name = if self.scopes.is_empty() {
-            name.clone()
-        } else {
-            format!("{}.{}", self.scopes.join("."), name)
-        };
-
-        let is_exported = self.scopes.is_empty() && !name.starts_with('_');
-        let is_main = self.scopes.is_empty() && name == "main";
-
-        let sig_source = match node.child_by_field_name("body") {
-            Some(body) if body.start_byte() >= node.start_byte() => self
-                .source
-                .get(node.start_byte()..body.start_byte())
-                .unwrap_or(""),
-            _ => node_text(node, self.source),
-        };
-
-        let start = node.start_position();
-        let end = node.end_position();
         self.defs.push(RawDef {
-            name: name.clone(),
+            name: name.to_string(),
             qualified_name,
-            container,
-            module_scope: String::new(),
+            container: container.cloned(),
             lexical_parent_range: self.fn_ranges.last().copied(),
-            kind,
-            line: start.row + 1,
-            end_line: end.row + 1,
-            col: start.column + 1,
-            signature: format_signature(sig_source, false),
-            is_exported,
-            is_export_only: false,
-            inner_self_name: None,
-            in_anon_wrapper: false,
-            is_main,
-            start_byte: node.start_byte(),
-            end_byte: node.end_byte(),
+            kind: if in_class_directly {
+                SymbolKind::Method
+            } else {
+                SymbolKind::Function
+            },
+            is_exported: self.scopes.is_empty() && !name.starts_with('_'),
+            is_main: self.scopes.is_empty() && name == "main",
+            ..RawDef::of_function(self.source, node, node)
         });
-
         Some(name)
     }
 
-    fn record_import_statement(&mut self, node: Node<'_>) {
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            match child.kind() {
-                "dotted_name" => {
-                    let mod_path = node_text(child, self.source).trim();
-                    let local = mod_path.split('.').next().unwrap_or(mod_path);
-                    if !local.is_empty() {
-                        self.imports.push(RawImport {
-                            local_name: local.to_string(),
-                            imported_name: None,
-                            source_hint: mod_path.to_string(),
-                            kind: ImportKind::Module,
-                            relative_dots: 0,
-                            module_scope: String::new(),
-                            is_reexport: false,
-                            is_aliased: false,
-                        });
-                    }
-                }
-                "aliased_import" => {
-                    let orig = child
-                        .child_by_field_name("name")
-                        .map(|n| node_text(n, self.source).trim().to_string());
-                    let alias = child
-                        .child_by_field_name("alias")
-                        .map(|n| node_text(n, self.source).trim().to_string());
-                    if let (Some(orig), Some(alias)) = (orig, alias) {
-                        if !alias.is_empty() {
-                            self.imports.push(RawImport {
-                                local_name: alias,
-                                imported_name: None,
-                                source_hint: orig,
-                                kind: ImportKind::Module,
-                                relative_dots: 0,
-                                module_scope: String::new(),
-                                is_reexport: false,
-                                is_aliased: true,
-                            });
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn record_import_from(&mut self, node: Node<'_>) {
-        let raw_module = node
-            .child_by_field_name("module_name")
-            .map(|n| node_text(n, self.source).trim().to_string())
-            .unwrap_or_default();
+    /// Handles both `import a.b as c` and `from .m import x as y, *`.
+    fn record_import(&mut self, node: Node<'_>) {
+        let source = self.source;
+        let is_from = node.kind() == "import_from_statement";
+        let module = node.child_by_field_name("module_name");
+        let raw_module = module.map_or("", |m| text(m, source));
         let relative_dots = raw_module.chars().take_while(|&c| c == '.').count();
-        let module_hint = raw_module[relative_dots..].to_string();
+        let module_hint = &raw_module[relative_dots..];
 
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            if node
-                .child_by_field_name("module_name")
-                .is_some_and(|m| m.id() == child.id())
-            {
+            if Some(child) == module {
                 continue;
             }
-            match child.kind() {
-                "dotted_name" => {
-                    let name = node_text(child, self.source).trim();
-                    if !name.is_empty() {
-                        self.imports.push(RawImport {
-                            local_name: name.to_string(),
-                            imported_name: Some(name.to_string()),
-                            source_hint: module_hint.clone(),
-                            kind: ImportKind::Symbol,
-                            relative_dots,
-                            module_scope: String::new(),
-                            is_reexport: false,
-                            is_aliased: false,
-                        });
+            let (local_name, imported_name, source_hint, kind) = match (child.kind(), is_from) {
+                ("dotted_name", true) => {
+                    let name = text(child, source);
+                    (name, Some(name), module_hint, ImportKind::Symbol)
+                }
+                ("dotted_name", false) => {
+                    let path = text(child, source);
+                    let local = path.split('.').next().unwrap_or(path);
+                    (local, None, path, ImportKind::Module)
+                }
+                ("aliased_import", _) => {
+                    let (Some(orig), Some(alias)) = (
+                        child.child_by_field_name("name"),
+                        child.child_by_field_name("alias"),
+                    ) else {
+                        continue;
+                    };
+                    let (orig, alias) = (text(orig, source), text(alias, source));
+                    if is_from {
+                        (alias, Some(orig), module_hint, ImportKind::Symbol)
+                    } else {
+                        (alias, None, orig, ImportKind::Module)
                     }
                 }
-                "aliased_import" => {
-                    let orig = child
-                        .child_by_field_name("name")
-                        .map(|n| node_text(n, self.source).trim().to_string());
-                    let alias = child
-                        .child_by_field_name("alias")
-                        .map(|n| node_text(n, self.source).trim().to_string());
-                    if let (Some(orig), Some(alias)) = (orig, alias) {
-                        if !alias.is_empty() {
-                            self.imports.push(RawImport {
-                                local_name: alias,
-                                imported_name: Some(orig),
-                                source_hint: module_hint.clone(),
-                                kind: ImportKind::Symbol,
-                                relative_dots,
-                                module_scope: String::new(),
-                                is_reexport: false,
-                                is_aliased: true,
-                            });
-                        }
-                    }
-                }
-                "wildcard_import" => {
-                    self.imports.push(RawImport {
-                        local_name: "*".to_string(),
-                        imported_name: None,
-                        source_hint: module_hint.clone(),
-                        kind: ImportKind::Glob,
-                        relative_dots,
-                        module_scope: String::new(),
-                        is_reexport: false,
-                        is_aliased: false,
-                    });
-                }
-                _ => {}
+                ("wildcard_import", _) => ("*", None, module_hint, ImportKind::Glob),
+                _ => continue,
+            };
+            if local_name.is_empty() {
+                continue;
             }
+            self.imports.push(RawImport {
+                local_name: local_name.to_string(),
+                imported_name: imported_name.map(str::to_string),
+                source_hint: source_hint.to_string(),
+                kind,
+                relative_dots,
+                is_aliased: child.kind() == "aliased_import",
+                ..Default::default()
+            });
         }
     }
 
     fn record_call(&mut self, node: Node<'_>) {
-        let Some(func_node) = node.child_by_field_name("function") else {
+        let source = self.source;
+        let Some(function) = node.child_by_field_name("function") else {
             return;
         };
-        let raw_target = node_text(func_node, self.source).trim().to_string();
-        if raw_target.is_empty() {
-            return;
-        }
-
-        let (qualifier, callee_name, is_method_call, pos) = match func_node.kind() {
-            "identifier" => {
-                if raw_target == "super" {
-                    return;
-                }
-                (None, raw_target.clone(), false, func_node.start_position())
-            }
+        let raw_target = text(function, source);
+        let (qualifier, name_node, is_method_call) = match function.kind() {
+            "identifier" if raw_target != "super" => (None, function, false),
             "attribute" => {
-                let Some(attr) = func_node.child_by_field_name("attribute") else {
+                let Some(attribute) = function.child_by_field_name("attribute") else {
                     return;
                 };
-                let name = node_text(attr, self.source).trim().to_string();
-                let obj = func_node.child_by_field_name("object").map(|o| {
-                    if is_super_call(o, self.source) {
-                        "super".to_string()
+                let qualifier = function.child_by_field_name("object").map(|obj| {
+                    if is_super_call(obj, source) {
+                        "super"
                     } else {
-                        node_text(o, self.source).trim().to_string()
+                        text(obj, source)
                     }
                 });
-                (obj, name, true, attr.start_position())
+                // Truncate rather than drop: the resolver matches the qualifier's root against imports.
+                let qualifier = qualifier.map(|q| &q[..q.floor_char_boundary(MAX_TARGET_LEN)]);
+                (qualifier, attribute, true)
             }
             _ => return,
         };
-
+        let callee_name = text(name_node, source);
         if callee_name.is_empty() {
             return;
         }
 
-        self.calls.push(RawCall {
-            callee_name,
-            qualifier,
-            raw_target,
-            line: pos.row + 1,
-            col: pos.column + 1,
-            byte: node.start_byte(),
+        // Over-long targets get the callee-name label (see `format_external_label`).
+        let raw_target = if raw_target.len() > MAX_TARGET_LEN {
+            callee_name
+        } else {
+            raw_target
+        };
+        self.calls.push(RawCall::new(
+            name_node,
+            node.start_byte(),
+            callee_name.to_string(),
+            qualifier.map(str::to_string),
+            raw_target.to_string(),
             is_method_call,
-            is_constructor_call: false,
-        });
+        ));
     }
 }
 
@@ -361,29 +233,23 @@ fn is_super_call(node: Node<'_>, source: &str) -> bool {
     node.kind() == "call"
         && node
             .child_by_field_name("function")
-            .is_some_and(|f| f.kind() == "identifier" && node_text(f, source).trim() == "super")
+            .is_some_and(|f| f.kind() == "identifier" && text(f, source) == "super")
 }
 
 /// Preserves full base expression (e.g. `httpx.Client` vs `Base`) so external bases do not collide with local classes.
-fn extract_superclasses(class_node: Node<'_>, source: &str) -> Vec<String> {
-    let mut bases = Vec::new();
+fn superclasses(class_node: Node<'_>, source: &str) -> Vec<String> {
     let Some(args) = class_node.child_by_field_name("superclasses") else {
-        return bases;
+        return Vec::new();
     };
     let mut cursor = args.walk();
-    for child in args.named_children(&mut cursor) {
-        let base_expr = match child.kind() {
-            "identifier" | "attribute" => Some(node_text(child, source).trim().to_string()),
-            "subscript" => child
-                .child_by_field_name("value")
-                .map(|v| node_text(v, source).trim().to_string()),
+    args.named_children(&mut cursor)
+        .filter_map(|child| match child.kind() {
+            "identifier" | "attribute" => Some(child),
+            "subscript" => child.child_by_field_name("value"),
             _ => None,
-        };
-        if let Some(expr) = base_expr {
-            if !expr.is_empty() && expr != "object" {
-                bases.push(expr);
-            }
-        }
-    }
-    bases
+        })
+        .map(|base| text(base, source))
+        .filter(|base| !base.is_empty() && *base != "object")
+        .map(str::to_string)
+        .collect()
 }
