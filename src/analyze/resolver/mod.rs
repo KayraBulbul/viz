@@ -299,11 +299,11 @@ impl DefIndexes {
                 is_export_only: false,
                 inner_self_name: None,
                 in_anon_wrapper: false,
-                // A script's top level is where it starts; Go and Rust initializers only
-                // run before the real `main`, which must stay the first entry point.
-                is_main: !matches!(
+                // A script's top level is where it starts; elsewhere initializers only run
+                // before the real `main`, which must stay the first entry point.
+                is_main: matches!(
                     file.language.family(),
-                    LanguageFamily::Go | LanguageFamily::Rust
+                    LanguageFamily::Python | LanguageFamily::JsTs | LanguageFamily::Lua
                 ),
                 start_byte: 0,
                 end_byte: usize::MAX,
