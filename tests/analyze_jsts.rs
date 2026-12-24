@@ -1863,3 +1863,212 @@ fn member_function_assignments_in_wrappers_and_global_scripts() {
         vec![(load.id.as_str(), Confidence::Heuristic)]
     );
 }
+
+#[test]
+fn ts_namespaces_scope_their_functions() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.ts"),
+        r#"
+namespace Util {
+  export function fmt() {}
+  export function run() { fmt(); helper(); }
+  function helper() {}
+}
+const other = { fmt() {} };
+namespace A.B { export function deep() {} }
+namespace C { export namespace D { export function inner() {} } }
+declare module M { export function m1(): void; }
+module N { export function n1() {} }
+Util.fmt();
+A.B.deep();
+C.D.inner();
+N.n1();
+"#,
+    )
+    .expect("write a.ts");
+
+    let graph = scan_no_cache(&dir);
+
+    let fmt = find_node(&graph, "a.ts", "Util.fmt");
+    let run = find_node(&graph, "a.ts", "Util.run");
+    let helper = find_node(&graph, "a.ts", "Util.helper");
+    let deep = find_node(&graph, "a.ts", "A.B.deep");
+    let inner = find_node(&graph, "a.ts", "C.D.inner");
+    let n1 = find_node(&graph, "a.ts", "N.n1");
+    let module = find_node(&graph, "a.ts", "a.ts::<module>");
+    assert_eq!(
+        edges_from(&graph, &run.id),
+        vec![
+            (fmt.id.as_str(), Confidence::Exact),
+            (helper.id.as_str(), Confidence::Exact),
+        ]
+    );
+    assert_eq!(
+        edges_from(&graph, &module.id),
+        vec![
+            (fmt.id.as_str(), Confidence::Exact),
+            (deep.id.as_str(), Confidence::Exact),
+            (inner.id.as_str(), Confidence::Exact),
+            (n1.id.as_str(), Confidence::Exact),
+        ]
+    );
+}
+
+#[test]
+fn ts_namespace_members_resolve_through_imports() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("other.ts"),
+        "export const o = { fmt() {} };\n",
+    )
+    .expect("write");
+    fs::write(
+        dir.path().join("a.ts"),
+        r#"
+export namespace Util { export function fmt() {} }
+export namespace A.B { export function f() {} }
+export namespace Outer /* c */ . Inner { export function g() {} }
+export function fn() {}
+export namespace fn { export const x = 1; }
+"#,
+    )
+    .expect("write a.ts");
+    fs::write(
+        dir.path().join("b.ts"),
+        "export namespace Util { export function fmt() {} }\n",
+    )
+    .expect("write b.ts");
+    fs::write(
+        dir.path().join("use.ts"),
+        r#"
+import { Util, A, Outer, fn } from './a';
+import { Util as U } from './a';
+import * as ns from './a';
+export function t1() { Util.fmt(); }
+export function t2() { U.fmt(); }
+export function t3() { ns.Util.fmt(); }
+export function t4() { A.B.f(); }
+export function t5() { Outer.Inner.g(); }
+export function t6() { new fn(); }
+"#,
+    )
+    .expect("write use.ts");
+
+    let graph = scan_no_cache(&dir);
+
+    let target = |t: &str, q: &str| {
+        let callee = find_node(&graph, "a.ts", q);
+        let caller = find_node(&graph, "use.ts", t);
+        assert_eq!(
+            edges_from(&graph, &caller.id),
+            vec![(callee.id.as_str(), Confidence::Exact)],
+            "{t}"
+        );
+    };
+    target("t1", "Util.fmt");
+    target("t2", "Util.fmt");
+    target("t3", "Util.fmt");
+    target("t4", "A.B.f");
+    target("t5", "Outer.Inner.g");
+    target("t6", "fn");
+}
+
+#[test]
+fn bare_assignments_in_namespaces_use_the_scoped_name() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.ts"),
+        r#"
+function q() {}
+namespace N {
+  let f = () => {};
+  if (1) f = () => {};
+  export function g() { f(); }
+}
+namespace P {
+  let q: any;
+  q = () => {};
+  export function r() { q(); }
+}
+"#,
+    )
+    .expect("write a.ts");
+
+    let graph = scan_no_cache(&dir);
+
+    let f = find_node(&graph, "a.ts", "N.f");
+    let g = find_node(&graph, "a.ts", "N.g");
+    assert_eq!(
+        edges_from(&graph, &g.id),
+        vec![(f.id.as_str(), Confidence::Exact)]
+    );
+    // Not skipped because of the unrelated top-level `q`.
+    find_node(&graph, "a.ts", "P.q");
+}
+
+#[test]
+fn class_without_constructor_is_not_a_namespace_function() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("b.ts"),
+        r#"
+namespace A { export function X() {} }
+class X {}
+function v() { new X(); }
+"#,
+    )
+    .expect("write b.ts");
+
+    let graph = scan_no_cache(&dir);
+
+    let v = find_node(&graph, "b.ts", "v");
+    assert!(edges_from(&graph, &v.id)
+        .iter()
+        .all(|&(_, confidence)| confidence != Confidence::Exact));
+}
+
+#[test]
+fn namespaced_constructors_and_module_augmentations() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.ts"),
+        r#"
+namespace A {
+  export function Ctor(this: any) {}
+  Ctor.prototype.m = function () {};
+  export function u() { new Ctor(); }
+}
+"#,
+    )
+    .expect("write a.ts");
+    fs::write(
+        dir.path().join("foo.ts"),
+        "export class Foo { constructor() {} }\n",
+    )
+    .expect("write foo.ts");
+    fs::write(
+        dir.path().join("b.ts"),
+        r#"
+import { Foo } from './foo';
+declare module './foo' { namespace Foo { let q: number; } }
+export function t() { new Foo(); }
+"#,
+    )
+    .expect("write b.ts");
+
+    let graph = scan_no_cache(&dir);
+
+    let u = find_node(&graph, "a.ts", "A.u");
+    let ctor = find_node(&graph, "a.ts", "A.Ctor");
+    assert_eq!(
+        edges_from(&graph, &u.id),
+        vec![(ctor.id.as_str(), Confidence::Exact)]
+    );
+    let t = find_node(&graph, "b.ts", "t");
+    let foo = find_node(&graph, "foo.ts", "Foo.constructor");
+    assert_eq!(
+        edges_from(&graph, &t.id),
+        vec![(foo.id.as_str(), Confidence::Exact)]
+    );
+}

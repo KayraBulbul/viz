@@ -161,6 +161,7 @@ impl<'a> ExtractCtx<'a> {
             "arrow_function" | "function_expression" | "generator_function" => {
                 self.enter_anon_fn(node)
             }
+            "internal_module" | "module" if node.is_named() => self.handle_namespace(node),
             "method_definition" => self.handle_method_def(node),
             "public_field_definition" | "field_definition" if self.handle_class_field_fn(node) => {}
             "variable_declarator" if self.handle_variable_declarator(node) => {}
@@ -225,6 +226,35 @@ impl<'a> ExtractCtx<'a> {
             leave |= SCOPE;
         }
         self.stack.push(WalkEvent::Leave(leave));
+        self.push_children(node);
+    }
+
+    /// `namespace A.B { ... }` / `module X { ... }`: members are scoped under the dotted name,
+    /// and `A` and `A.B` are types, so `A.B.f()` resolves through an import of `A`.
+    /// String-named ambient modules (`declare module "x"`) are not scoped.
+    fn handle_namespace(&mut self, node: Node<'a>) {
+        if let Some(name) = node
+            .child_by_field_name("name")
+            .filter(|n| n.kind() != "string")
+        {
+            let name = dotted_name(name, self.source);
+            // An augmentation of an import (`declare module './foo' { namespace Foo {} }`) is no
+            // local type, and deep nesting would make the paths quadratic.
+            let first = name.split('.').next().unwrap_or_default();
+            if self.named_fn_depth == 0
+                && self.scopes.len() < MAX_QUALIFIED_SCOPES
+                && !self.imported.contains(first)
+            {
+                let mut path = self.scopes.join(".");
+                for part in name.split('.').take(MAX_QUALIFIED_SCOPES) {
+                    path.push_str(if path.is_empty() { "" } else { "." });
+                    path.push_str(part);
+                    self.add_defined_type(&path);
+                }
+            }
+            self.scopes.push(name);
+            self.stack.push(WalkEvent::Leave(SCOPE));
+        }
         self.push_children(node);
     }
 
@@ -1062,6 +1092,21 @@ impl<'a> ExtractCtx<'a> {
 /// `this` binding of a function value: arrows inherit it, other functions bind `owner`.
 fn binds_this(func: Node<'_>, owner: Option<String>) -> Option<Option<String>> {
     (func.kind() != "arrow_function").then_some(owner)
+}
+
+/// `A.B` of a `nested_identifier`, without any whitespace or comments between the parts.
+fn dotted_name(mut node: Node<'_>, source: &str) -> String {
+    let mut parts = Vec::new();
+    while let (Some(object), Some(property)) = (
+        node.child_by_field_name("object"),
+        node.child_by_field_name("property"),
+    ) {
+        parts.push(trimmed(property, source));
+        node = object;
+    }
+    parts.push(trimmed(node, source));
+    parts.reverse();
+    parts.join(".")
 }
 
 fn trimmed<'s>(node: Node<'_>, source: &'s str) -> &'s str {

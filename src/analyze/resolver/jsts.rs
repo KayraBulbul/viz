@@ -26,7 +26,13 @@ impl<'a> ResolverCtx<'a> {
             .copied()
             .filter(|&i| {
                 let info = &self.indexed[i];
-                info.kind == SymbolKind::Method && info.container.as_deref() == Some(class)
+                // A function inside `namespace <class>` is a member too.
+                let in_namespace = info.lexical_parent_range.is_none()
+                    && (info.qualified_name.strip_prefix(class))
+                        .and_then(|rest| rest.strip_prefix('.'))
+                        == Some(method);
+                in_namespace
+                    || info.kind == SymbolKind::Method && info.container.as_deref() == Some(class)
             })
             .collect();
         if !own.is_empty() || !self.file_has_class(file_idx, class) {

@@ -1095,8 +1095,14 @@ impl<'a> ResolverCtx<'a> {
             if let Some(found) = exact(ctors) {
                 return Some(found);
             }
-            // Members assigned to a name (`Ctor.make = ...`) do not make it a class.
-            if family == LanguageFamily::JsTs && self.file_declares_type(file_idx, name) {
+            // A same-file function of that name (`function Ctor` next to `Ctor.make = ...`) is
+            // still the constructor.
+            if family == LanguageFamily::JsTs
+                && self.file_declares_type(file_idx, name)
+                && !(self.same_file_in_scope(file_idx, family, call, site.mod_scope))
+                    .iter()
+                    .any(|&i| self.indexed[i].qualified_name == *name)
+            {
                 return Some((Vec::new(), false));
             }
         }
