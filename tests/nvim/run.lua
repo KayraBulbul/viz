@@ -1355,6 +1355,28 @@ run_test("lsp merge skips malformed items and keeps the rest", function()
   cleanup_dir(tmp)
 end)
 
+run_test("ui accepts any border Neovim does and falls back to rounded with one warning", function()
+  local idx = cli.index_graph({ version = 1, root = "/proj", files = {}, nodes = {}, edges = {}, entry_points = {} })
+  local warnings, orig_notify = {}, vim.notify
+  vim.notify = function(msg) warnings[#warnings + 1] = msg end
+  config.setup({ window = { border = vim.fn.has("nvim-0.11") == 1 and "bold" or "double" } })
+  local s = ui.open(idx)
+  assert_eq(vim.api.nvim_win_get_config(s.tree_win).border[1], vim.fn.has("nvim-0.11") == 1 and "┏" or "╔", "configured border is used")
+  assert_eq(#warnings, 0, "valid border does not warn")
+  config.setup({ window = { border = "bogus" } })
+  s = ui.open(idx)
+  assert_eq(vim.api.nvim_win_get_config(s.tree_win).border[1], "╭", "unknown border falls back to rounded")
+  assert_eq(#warnings, 1, "one warning")
+  vim.api.nvim_exec_autocmds("VimResized", {})
+  assert(ui.is_open(), "resize keeps the fallback border")
+  config.setup({ window = { border = false } })
+  s = ui.open(idx)
+  assert_eq(vim.api.nvim_win_get_config(s.tree_win).border[1], "╭", "a non-string, non-table border means rounded")
+  vim.notify = orig_notify
+  ui.close()
+  config.setup({})
+end)
+
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")

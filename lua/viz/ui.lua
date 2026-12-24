@@ -25,8 +25,6 @@ local HIGHLIGHT_LINKS = {
   VizBorder = "FloatBorder",
 }
 
-local BORDER_NAMES = { none = true, single = true, double = true, rounded = true, solid = true, shadow = true }
-
 local WIN_OPTS = {
   cursorline = true,
   wrap = false,
@@ -58,40 +56,17 @@ vim.api.nvim_set_decoration_provider(NS_TREE, {
   end,
 })
 
-local function valid_border_char(val)
-  return type(val) == "string" and vim.fn.strchars(val) <= 1 and vim.fn.strdisplaywidth(val) <= 1
-end
-
-local function valid_border_item(item)
-  if type(item) == "table" then
-    return valid_border_char(item[1]) and (item[2] == nil or type(item[2]) == "string")
-  end
-  return valid_border_char(item)
-end
-
-local function normalize_border(border)
-  if BORDER_NAMES[border] then
-    return border
-  end
-  if type(border) == "table" and (#border == 1 or #border == 2 or #border == 4 or #border == 8) then
-    for i = 1, #border do
-      if not valid_border_item(border[i]) then
-        return "rounded"
-      end
-    end
-    return border
-  end
-  return "rounded"
-end
-
 local function resolve_dim(spec, total, min_val)
   local val = math.floor(spec <= 1 and total * spec or spec)
   return math.max(math.min(val, total), math.min(min_val, total))
 end
 
-function M.compute_layout(cfg)
+function M.compute_layout(cfg, border)
   local win_cfg = (cfg or config.get()).window
-  local border = normalize_border(win_cfg.border)
+  border = border or win_cfg.border
+  if type(border) ~= "string" and type(border) ~= "table" then
+    border = "rounded" -- Neovim would accept `false` or a number and draw no border
+  end
   local has_frame = border ~= "none"
   local pad = has_frame and 2 or 0
   local gap = 1
@@ -648,14 +623,25 @@ function M.open(index, opts)
 
   local tree_buf = scratch_buf("viz_tree")
   local preview_buf = scratch_buf()
-  local ok, preview_win = pcall(vim.api.nvim_open_win, preview_buf, false, float_config(layout, "preview", " Preview "))
-  local tree_win
-  if ok then
-    ok, tree_win = pcall(vim.api.nvim_open_win, tree_buf, true, float_config(layout, "tree", " viz "))
-  end
-  if not ok then
+  local ok, preview_win, tree_win
+  repeat
+    ok, preview_win = pcall(vim.api.nvim_open_win, preview_buf, false, float_config(layout, "preview", " Preview "))
+    tree_win = nil
+    if ok then
+      ok, tree_win = pcall(vim.api.nvim_open_win, tree_buf, true, float_config(layout, "tree", " viz "))
+    end
+    if ok then
+      break
+    end
     -- `tree_win` is only set when the preview opened and the tree failed.
     pcall(vim.api.nvim_win_close, tree_win and preview_win, true)
+    if tree_win or layout.border == "rounded" then -- a bad border fails the preview first
+      break
+    end
+    vim.notify("viz: " .. tostring(tree_win or preview_win) .. "; using the rounded border", vim.log.levels.WARN)
+    layout = M.compute_layout(cfg, "rounded")
+  until false
+  if not ok then
     pcall(vim.api.nvim_buf_delete, tree_buf, { force = true })
     pcall(vim.api.nvim_buf_delete, preview_buf, { force = true })
     vim.notify(
@@ -789,7 +775,7 @@ function M.open(index, opts)
       if session ~= s then
         return
       end
-      s.layout = M.compute_layout(config.get())
+      s.layout = M.compute_layout(config.get(), s.layout.border)
       pcall(vim.api.nvim_win_set_config, s.tree_win, s.layout.tree)
       pcall(vim.api.nvim_win_set_config, s.preview_win, s.layout.preview)
       refresh_tree_title(s)
