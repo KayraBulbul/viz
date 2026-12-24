@@ -831,7 +831,9 @@ pub(crate) fn header<'a>(
         return text;
     }
     // Error recovery can leave the real body's `{` in the header and report a later block (or
-    // none) as the body. Such a brace never closes within the header, or sits in an ERROR node.
+    // none) as the body. That brace is the outermost one still open at the first brace inside
+    // an ERROR node (later braces may be closed by another function's), or at the header's end.
+    let in_error = first_error_brace(def, source, start..end).map(|at| at - start);
     let mut open = Vec::new();
     for (at, byte) in text.bytes().enumerate() {
         match byte {
@@ -839,10 +841,11 @@ pub(crate) fn header<'a>(
             b'}' => drop(open.pop()),
             _ => {}
         }
+        if in_error == Some(at) {
+            break;
+        }
     }
-    let in_error = first_error_brace(def, source, start..end).map(|at| at - start);
-    let cut = open.first().copied().into_iter().chain(in_error).min();
-    cut.map_or(text, |at| &text[..at])
+    open.first().map_or(text, |&at| &text[..at])
 }
 
 /// Byte offset of the first `{` that lies in an `ERROR` node of `def` and in `range`.

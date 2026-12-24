@@ -176,6 +176,19 @@ fn signatures_of_code_that_does_not_parse_stop_at_the_first_brace() {
             ("save", "function save(user: User)"),
         ],
     );
+    // The recovered type can swallow later functions, whose braces then close the body's.
+    check(
+        &[(
+            "c.ts",
+            "function toIndex(token: string): {\n  if (!/^(0|[1-9]\\d*)$/.test(token)) {\n    return undefined\n  }\n  \
+             return Number(token)\n}\n\
+             function addAt(doc: Json, pointer: string, val: Json): Json {\n  if (pointer === \"\") return val\n  \
+             if (isJsonObject(parent)) {\n    go(parent)\n  }\n\n  \
+             throw new Error(`Cannot add at \"${pointer}\" (parent not found or not a container).`)\n}\n\n\
+             function setAt(\n  doc: Json\n): Json {\n  if (pointer === \"\") {\n    return null\n  }\n  return doc\n}\n",
+        )],
+        &[("toIndex", "function toIndex(token: string)")], // the swallowed ones are not defined
+    );
     check(
         &[(
             "a.go",
