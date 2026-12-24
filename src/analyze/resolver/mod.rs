@@ -792,7 +792,7 @@ struct ResolverCtx<'a> {
     /// Memoizes `(file_idx, scope, sym) -> bool` for `scope_has_external_named_import` at depth 0.
     external_import_cache: RefCell<HashMap<VisitKey, bool>>,
     /// Memoizes what a dotted path called in a Lua file resolves to through its imports.
-    lua_lookups: RefCell<HashMap<(usize, String), ImportLookup>>,
+    lua_lookups: RefCell<HashMap<(usize, usize, String), ImportLookup>>,
 }
 
 impl<'a> ResolverCtx<'a> {

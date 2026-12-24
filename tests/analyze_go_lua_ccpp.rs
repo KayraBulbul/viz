@@ -1871,6 +1871,52 @@ gone()
 }
 
 #[test]
+fn lua_names_are_bound_per_block() {
+    let files = [
+        ("t.lua", "local M = {}\nfunction M.eq() end\nreturn M\n"),
+        ("u.lua", "local M = {}\nfunction M.eq() end\nreturn M\n"),
+        (
+            "main.lua",
+            r#"local t = require("t")
+local eq = t.eq
+local function param(eq) eq() end
+for _, eq in ipairs({}) do eq() end
+for eq = 1, 2 do eq() end
+local function other_local() local eq = make() eq() end
+local function rebound()
+  local ok, t = pcall(require, "u")
+  local eq = t.eq
+  eq()
+end
+local function missing() local ok, t = pcall(require, "not.here") t.eq() end
+repeat local eq = require("u").eq until eq()
+do local t = require("u") t.eq() end
+local t = t
+t.eq()
+eq()
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            external("eq"),
+            external("ipairs"),
+            external("eq"),
+            external("eq"),
+            external("make"),
+            external("eq"),
+            exact("u.lua::M.eq:2"),
+            external("t.eq"),
+            exact("u.lua::M.eq:2"),
+            exact("u.lua::M.eq:2"),
+            exact("t.lua::M.eq:2"),
+            exact("t.lua::M.eq:2"),
+        ]
+    );
+}
+
+#[test]
 fn lua_names_match_only_what_the_calling_file_can_reach() {
     let files = [
         (

@@ -32,6 +32,14 @@ const LUA_STRING_METHODS: &[&str] = &[
     "packsize", "rep", "reverse", "sub", "unpack", "upper",
 ];
 
+/// The search for what one name leads to.
+#[derive(Default)]
+struct LuaWalk {
+    /// File, binding and path of each step.
+    visited: HashSet<(usize, usize, String)>,
+    scan: ImportScan,
+}
+
 impl<'a> ResolverCtx<'a> {
     /// Files that a `require(spec)` in `importing_fidx` can load: the first module path that
     /// matches, trying `<ancestor>/lua/<spec>` (Neovim plugin layout) nearest-first, then
@@ -68,13 +76,15 @@ impl<'a> ResolverCtx<'a> {
 
     /// The functions `path` (`f`, `M.sub.f`) names in file `fidx`: defined under that name, or
     /// bound to it by reference (`M.f = f`, `M.sub = require("sub")`, `local f = require("m").f`).
+    /// `binding` is the one its first name refers to.
     fn resolve_lua_path(
         &self,
         fidx: usize,
         path: &str,
-        visited: &mut HashSet<VisitKey>,
+        binding: usize,
+        walk: &mut LuaWalk,
     ) -> Vec<usize> {
-        if !visited.insert((fidx, "lua".to_string(), path.to_string())) {
+        if !walk.visited.insert((fidx, binding, path.to_string())) {
             return Vec::new();
         }
         let own: Vec<usize> = match path.rsplit_once('.') {
@@ -84,20 +94,34 @@ impl<'a> ResolverCtx<'a> {
         if !own.is_empty() {
             return own;
         }
+        self.resolve_lua_bindings(fidx, path, binding, walk)
+    }
+
+    /// The functions that `path` leads to through what file `fidx` binds by reference.
+    fn resolve_lua_bindings(
+        &self,
+        fidx: usize,
+        path: &str,
+        binding: usize,
+        walk: &mut LuaWalk,
+    ) -> Vec<usize> {
         let mut hits = Vec::new();
         for imp in &self.files[fidx].imports {
-            if visited.len() >= MAX_LUA_STEPS {
+            if walk.visited.len() >= MAX_LUA_STEPS {
                 break;
             }
-            let Some(target) = lua_target(imp, path) else {
+            let Some(target) = lua_target(imp, path).filter(|_| imp.binding == binding) else {
                 continue;
             };
             if imp.source_hint.is_empty() {
-                hits.extend(self.resolve_lua_path(fidx, &target, visited));
-                continue;
-            }
-            for module in self.files_matching_lua_import(fidx, &imp.source_hint) {
-                hits.extend(self.resolve_lua_module_path(module, &target, visited));
+                hits.extend(self.resolve_lua_path(fidx, &target, imp.target, walk));
+            } else {
+                let modules = self.files_matching_lua_import(fidx, &imp.source_hint);
+                walk.scan.external |= modules.is_empty();
+                walk.scan.project |= !modules.is_empty();
+                for module in modules {
+                    hits.extend(self.resolve_lua_module_path(module, &target, walk));
+                }
             }
         }
         hits
@@ -105,13 +129,8 @@ impl<'a> ResolverCtx<'a> {
 
     /// The functions `path` names in what `require` returns for file `fidx` (empty for that value
     /// itself), falling back to the global functions the file defines.
-    fn resolve_lua_module_path(
-        &self,
-        fidx: usize,
-        path: &str,
-        visited: &mut HashSet<VisitKey>,
-    ) -> Vec<usize> {
-        let mut hits = self.resolve_lua_path(fidx, &join_dot("default", path), visited);
+    fn resolve_lua_module_path(&self, fidx: usize, path: &str, walk: &mut LuaWalk) -> Vec<usize> {
+        let mut hits = self.resolve_lua_path(fidx, &join_dot("default", path), 0, walk);
         if hits.is_empty() {
             let globals = self.package_level_named(fidx, path);
             hits.extend(globals.filter(|&i| self.indexed[i].is_exported));
@@ -121,35 +140,18 @@ impl<'a> ResolverCtx<'a> {
 
     pub(super) fn resolve_lua_imports(&self, site: &CallSite) -> ImportLookup {
         let (file_idx, call) = (site.file_idx, site.call);
-        if call.is_method_call && call.qualifier.is_none() {
+        if call.binding == 0 {
             return ImportLookup::NotImported;
         }
         let path = join_dot(call.qualifier.as_deref().unwrap_or(""), &call.callee_name);
-        let key = (file_idx, path);
+        let key = (file_idx, call.binding, path);
         if let Some(lookup) = self.lua_lookups.borrow().get(&key) {
             return lookup.clone();
         }
-        let mut scan = ImportScan::default();
-        let mut visited = HashSet::new();
-        let is_return = |imp: &RawImport| imp.is_reexport && imp.local_name == "default";
-        for imp in site.file.imports.iter().filter(|imp| !is_return(imp)) {
-            let Some(target) = lua_target(imp, &key.1) else {
-                continue;
-            };
-            if imp.source_hint.is_empty() {
-                let hits = self.resolve_lua_path(file_idx, &target, &mut visited);
-                scan.exact.extend(hits);
-                continue;
-            }
-            let modules = self.files_matching_lua_import(file_idx, &imp.source_hint);
-            scan.external |= modules.is_empty();
-            scan.project |= !modules.is_empty();
-            for fidx in modules {
-                let hits = self.resolve_lua_module_path(fidx, &target, &mut visited);
-                scan.exact.extend(hits);
-            }
-        }
-        let lookup = scan.finish();
+        let mut walk = LuaWalk::default();
+        let hits = self.resolve_lua_bindings(file_idx, &key.2, call.binding, &mut walk);
+        walk.scan.exact.extend(hits);
+        let lookup = walk.scan.finish();
         self.lua_lookups.borrow_mut().insert(key, lookup.clone());
         lookup
     }

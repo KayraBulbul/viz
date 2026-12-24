@@ -64,6 +64,10 @@ pub struct RawImport {
     pub module_scope: String,
     pub is_reexport: bool,
     pub is_aliased: bool,
+    /// Lua: which of the file's bindings `local_name` belongs to, and `imported_name` when that
+    /// is a path in the same file.
+    pub binding: usize,
+    pub target: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -76,6 +80,8 @@ pub struct RawCall {
     pub byte: usize,
     pub is_method_call: bool,
     pub is_constructor_call: bool,
+    /// Lua: the binding that the first name of the callee refers to; `0` if it has none.
+    pub binding: usize,
 }
 
 impl RawDef {
@@ -116,6 +122,7 @@ impl RawCall {
             byte,
             is_method_call,
             is_constructor_call: false,
+            binding: 0,
         }
     }
 }
