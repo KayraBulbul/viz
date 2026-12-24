@@ -67,7 +67,7 @@ function M.compute_layout(cfg, border)
   if type(border) ~= "string" and type(border) ~= "table" then
     border = "rounded" -- Neovim would accept `false` or a number and draw no border
   end
-  local has_frame = border ~= "none"
+  local has_frame = border ~= "none" and border ~= ""
   local pad = has_frame and 2 or 0
   local gap = 1
 
@@ -648,7 +648,8 @@ function M.open(index, opts)
     end
     -- `tree_win` is only set when the preview opened and the tree failed.
     pcall(vim.api.nvim_win_close, tree_win and preview_win, true)
-    if tree_win or layout.border == "rounded" then -- a bad border fails the preview first
+    -- A bad border fails the preview first, with an error that names it.
+    if tree_win or layout.border == "rounded" or not tostring(preview_win):lower():find("border") then
       break
     end
     vim.notify("viz: " .. tostring(tree_win or preview_win) .. "; using the rounded border", vim.log.levels.WARN)
