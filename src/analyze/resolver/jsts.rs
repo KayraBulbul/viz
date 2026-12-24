@@ -192,7 +192,7 @@ impl<'a> ResolverCtx<'a> {
         }
 
         // Propagate external re-exports on qualified calls (e.g. `export { z } from 'zod';`
-        // followed by `z.string()`), so they stay External instead of falling through to Step 7.
+        // followed by `z.string()`), so they stay External instead of falling through to the project-wide guess.
         if exact.is_empty() && !saw_external {
             let mut visited = HashSet::new();
             saw_external = targets.iter().any(|&target| {
