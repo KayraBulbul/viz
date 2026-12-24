@@ -237,22 +237,22 @@ local function collect_filtered_roots(state, needle_lower)
       add(node)
     end
   end
-  if state.show_external then
-    local ext_nodes = {}
-    for _, node in pairs(index.nodes_by_id) do
-      if node.external and not seen[node.id] and node_matches_filter(node, needle_lower) then
-        ext_nodes[#ext_nodes + 1] = node
-      end
+  -- Nodes the language server added are in no list, so find them (and externals) by id.
+  local rest = {}
+  for id, node in pairs(index.nodes_by_id) do
+    local wanted = node.external and state.show_external or not node.external and id:find("^lsp::")
+    if wanted and not seen[id] and node_matches_filter(node, needle_lower) then
+      rest[#rest + 1] = node
     end
-    table.sort(ext_nodes, function(a, b)
-      if a.qualified_name ~= b.qualified_name then
-        return a.qualified_name < b.qualified_name
-      end
-      return a.id < b.id
-    end)
-    for _, node in ipairs(ext_nodes) do
-      add(node)
+  end
+  table.sort(rest, function(a, b)
+    if a.qualified_name ~= b.qualified_name then
+      return a.qualified_name < b.qualified_name
     end
+    return a.id < b.id
+  end)
+  for _, node in ipairs(rest) do
+    add(node)
   end
   return matched
 end

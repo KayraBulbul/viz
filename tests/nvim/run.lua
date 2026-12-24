@@ -1328,6 +1328,8 @@ run_test("lsp-synthesized nodes never become fallback roots", function()
   })
   assert_eq(merged[1].callee_id, "lsp::a.py::Klass:5", "Klass synthesized")
   assert_eq(tree_mod.get_root_ids(state), before, "root list unchanged by LSP-synthesized nodes")
+  tree_mod.set_filter(state, "klass")
+  assert_eq(tree_mod.get_root_ids(state), { "lsp::a.py::Klass:5" }, "the project filter still finds them")
   cleanup_dir(tmp)
 end)
 

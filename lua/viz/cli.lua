@@ -174,7 +174,7 @@ local function build_index(graph, warnings)
     end
   end)
 
-  -- `all_project_nodes` is the per-file lists in file order (`lsp.lua` appends to it later).
+  -- `all_project_nodes` is the per-file lists in file order.
   local files, all_project_nodes = {}, {}
   for file in pairs(nodes_by_file) do
     files[#files + 1] = file
