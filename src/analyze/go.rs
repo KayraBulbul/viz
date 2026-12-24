@@ -1,13 +1,11 @@
 use crate::analyze::{
-    format_signature, name_of, named_child_of_kind, named_children, node_text, text, ExtractedFile,
-    ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    format_signature, name_of, named_child_of_kind, named_children, node_text, qualify,
+    strip_quotes, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct GoExtractor;
-
-const MAX_QUALIFIED_SCOPES: usize = 12;
 
 #[rustfmt::skip]
 const PRIMITIVE_TYPES: [&str; 21] = [
@@ -126,7 +124,7 @@ impl<'a> ExtractCtx<'a> {
     fn record_import_spec(&mut self, node: Node<'a>) {
         let Some(path) = node
             .child_by_field_name("path")
-            .map(|p| strip_go_quotes(node_text(p, self.source)))
+            .map(|p| strip_quotes(node_text(p, self.source), &['"', '`']))
             .filter(|p| !p.is_empty())
         else {
             return;
@@ -352,12 +350,7 @@ impl<'a> ExtractCtx<'a> {
         kind: SymbolKind,
         container: Option<String>,
     ) {
-        let qualified_name = if self.scopes.is_empty() {
-            name.to_string()
-        } else {
-            let start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
-            format!("{}.{}", self.scopes[start..].join("."), name)
-        };
+        let qualified_name = qualify(&self.scopes, ".", name);
 
         let span_start = span_node.start_byte();
         let sig_end = fn_node
@@ -499,14 +492,6 @@ fn default_go_import_name(path: &str) -> &str {
         Some((prefix, version)) if !prefix.is_empty() && is_number(version) => prefix,
         _ => last,
     }
-}
-
-fn strip_go_quotes(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    ['"', '`']
-        .into_iter()
-        .find_map(|q| trimmed.strip_prefix(q)?.strip_suffix(q))
-        .unwrap_or(trimmed)
 }
 
 fn is_go_exported(name: &str) -> bool {

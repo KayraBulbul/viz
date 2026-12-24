@@ -1,13 +1,10 @@
 use crate::analyze::{
-    format_signature, name_of, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
-    RawImport,
+    format_signature, name_of, qualify, text, ExtractedFile, ImportKind, LanguageExtractor,
+    RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::HashMap;
 use tree_sitter::{Node, Tree};
-
-/// Enclosing scopes kept in a qualified name, so deep nesting does not make output quadratic.
-const MAX_QUALIFIED_SCOPES: usize = 12;
 
 /// Receiver/target text is cut to this length in a call, so long method chains stay linear.
 const MAX_TARGET_LEN: usize = 256;
@@ -110,12 +107,7 @@ impl<'a> ExtractCtx<'a> {
         let name = name_of(node, self.source)?;
         let container = self.class_stack.last();
         let in_class_directly = container.is_some_and(|c| self.scopes.last() == Some(c));
-        let qualified_name = if self.scopes.is_empty() {
-            name.to_string()
-        } else {
-            let start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
-            format!("{}.{name}", self.scopes[start..].join("."))
-        };
+        let qualified_name = qualify(&self.scopes, ".", name);
         let body_start = node
             .child_by_field_name("body")
             .map_or(node.end_byte(), |body| body.start_byte());

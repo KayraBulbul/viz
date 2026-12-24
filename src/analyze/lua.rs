@@ -1,14 +1,12 @@
 use crate::analyze::{
-    format_signature, named_child_of_kind, named_children, node_text, text, ExtractedFile,
-    ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    format_signature, named_child_of_kind, named_children, node_text, qualify, strip_quotes, text,
+    ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport, MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct LuaExtractor;
-
-const MAX_QUALIFIED_SCOPES: usize = 12;
 
 impl LanguageExtractor for LuaExtractor {
     fn ts_language(&self) -> tree_sitter::Language {
@@ -448,12 +446,7 @@ impl<'a> ExtractCtx<'a> {
         container: Option<String>,
         is_exported: bool,
     ) {
-        let qualified_name = if self.scopes.is_empty() {
-            name.to_string()
-        } else {
-            let start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
-            format!("{}.{}", self.scopes[start..].join("."), name)
-        };
+        let qualified_name = qualify(&self.scopes, ".", name);
 
         let span_start = span_node.start_byte();
         let sig_end = fn_node
@@ -589,10 +582,9 @@ fn extract_lua_require_member<'a>(node: Node<'_>, source: &'a str) -> Option<(&'
 }
 
 fn strip_lua_quotes(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    ['"', '\'']
-        .into_iter()
-        .find_map(|q| trimmed.strip_prefix(q)?.strip_suffix(q))
-        .or_else(|| trimmed.strip_prefix("[[")?.strip_suffix("]]"))
-        .unwrap_or(trimmed)
+    let long = raw
+        .trim()
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"));
+    long.unwrap_or_else(|| strip_quotes(raw, &['"', '\'']))
 }

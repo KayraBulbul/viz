@@ -1,15 +1,12 @@
 use crate::analyze::{
-    format_signature, name_of, node_text, text, ExtractedFile, ImportKind, LanguageExtractor,
-    RawCall, RawDeclaredMod, RawDef, RawImport,
+    format_signature, name_of, node_text, qualify, text, ExtractedFile, ImportKind,
+    LanguageExtractor, RawCall, RawDeclaredMod, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
 pub struct RustExtractor;
-
-/// Enclosing scopes kept in a qualified name, so deep nesting does not make output quadratic.
-const MAX_QUALIFIED_SCOPES: usize = 12;
 
 /// Call targets longer than this are labeled by the callee name (see `format_external_label`), so long method chains
 /// do not copy their whole receiver into every call.
@@ -198,12 +195,7 @@ impl<'a> ExtractCtx<'a> {
         let container = self.containers.last();
         // Direct child of an impl/trait is a method even if the impl lives inside a function.
         let is_direct_method = container.is_some_and(|c| self.scopes.last() == Some(c));
-        let qualified_name = if self.scopes.is_empty() {
-            name.to_string()
-        } else {
-            let start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
-            format!("{}::{name}", self.scopes[start..].join("::"))
-        };
+        let qualified_name = qualify(&self.scopes, "::", name);
         let body_start = node
             .child_by_field_name("body")
             .map_or(node.end_byte(), |body| body.start_byte());

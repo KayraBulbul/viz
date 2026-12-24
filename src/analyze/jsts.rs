@@ -1,6 +1,6 @@
 use crate::analyze::{
-    field_text, format_signature, named_child_of_kind, node_text, text, ExtractedFile, ImportKind,
-    LanguageExtractor, RawCall, RawDef, RawImport,
+    field_text, format_signature, named_child_of_kind, node_text, qualify, strip_quotes, text,
+    ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport, MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -10,7 +10,6 @@ pub struct TsExtractor;
 pub struct TsxExtractor;
 pub struct JsExtractor;
 
-const MAX_QUALIFIED_SCOPES: usize = 12;
 const MODULE_EXPORTS: &str = "module.exports";
 
 impl LanguageExtractor for TsExtractor {
@@ -1022,14 +1021,8 @@ impl<'a> ExtractCtx<'a> {
         })
     }
 
-    /// `name` under the current scopes. The scope chain is capped to prevent quadratic JSON
-    /// growth on pathologically nested code.
     fn qualify(&self, name: &str) -> String {
-        if self.scopes.is_empty() {
-            return name.to_string();
-        }
-        let start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
-        format!("{}.{}", self.scopes[start..].join("."), name)
+        qualify(&self.scopes, ".", name)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1414,13 +1407,7 @@ fn extract_js_qualifier(root: Node<'_>, source: &str) -> Option<String> {
 }
 
 fn strip_js_quotes(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    match trimmed.as_bytes() {
-        [quote @ (b'"' | b'\'' | b'`'), .., last] if quote == last => {
-            &trimmed[1..trimmed.len() - 1]
-        }
-        _ => trimmed,
-    }
+    strip_quotes(raw, &['"', '\'', '`'])
 }
 
 fn clean_property_name(raw: &str) -> &str {

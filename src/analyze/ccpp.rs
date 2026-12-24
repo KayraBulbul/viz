@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, node_text, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall,
-    RawDef, RawImport,
+    format_signature, node_text, qualify, strip_quotes, text, ExtractedFile, ImportKind,
+    LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -8,8 +8,6 @@ use tree_sitter::{Node, Tree};
 
 pub struct CExtractor;
 pub struct CppExtractor;
-
-const MAX_QUALIFIED_SCOPES: usize = 12;
 
 impl LanguageExtractor for CExtractor {
     fn ts_language(&self) -> tree_sitter::Language {
@@ -194,7 +192,7 @@ impl<'a> ExtractCtx<'a> {
         else {
             return;
         };
-        let header = strip_c_quotes(node_text(path_node, self.source));
+        let header = strip_quotes(node_text(path_node, self.source), &['"']);
         if !header.is_empty() {
             self.imports.push(glob_import(header, 1, String::new()));
         }
@@ -363,13 +361,7 @@ impl<'a> ExtractCtx<'a> {
         // Out-of-line `void Foo::bar() { ... }` bodies run inside `Foo`.
         let is_out_of_line = !prefix_segs.is_empty();
         self.scopes.extend(prefix_segs);
-        let scope_start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
-        let qualified_name = self.scopes[scope_start..]
-            .iter()
-            .map(String::as_str)
-            .chain([name.as_str()])
-            .collect::<Vec<_>>()
-            .join("::");
+        let qualified_name = qualify(&self.scopes, "::", &name);
 
         // A constructor `try` block keeps the body on its `try_statement` child.
         let body = node.child_by_field_name("body").or_else(|| {
@@ -719,12 +711,4 @@ fn glob_import(source_hint: &str, relative_dots: usize, module_scope: String) ->
         module_scope,
         ..Default::default()
     }
-}
-
-fn strip_c_quotes(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(trimmed)
 }

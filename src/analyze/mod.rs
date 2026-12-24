@@ -19,6 +19,9 @@ use tree_sitter::{Node as TsNode, Parser};
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SIGNATURE_LEN: usize = 160;
 
+/// Enclosing scopes kept in a qualified name, so deep nesting does not make output quadratic.
+pub(crate) const MAX_QUALIFIED_SCOPES: usize = 12;
+
 /// `SymbolKind` has no default of its own; a plain function is the neutral definition that
 /// `RawDef`'s `..Default::default()` falls back to.
 impl Default for SymbolKind {
@@ -744,6 +747,24 @@ pub(crate) fn name_of<'a>(node: TsNode<'_>, source: &'a str) -> Option<&'a str> 
 
 pub(crate) fn named_children(node: TsNode<'_>) -> Vec<TsNode<'_>> {
     node.named_children(&mut node.walk()).collect()
+}
+
+/// `name` under the innermost scopes, joined with `sep`.
+pub(crate) fn qualify(scopes: &[String], sep: &str, name: &str) -> String {
+    if scopes.is_empty() {
+        return name.to_string();
+    }
+    let start = scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
+    format!("{}{sep}{name}", scopes[start..].join(sep))
+}
+
+/// `raw` without surrounding whitespace and without one pair of any of the given `quotes`.
+pub(crate) fn strip_quotes<'a>(raw: &'a str, quotes: &[char]) -> &'a str {
+    let trimmed = raw.trim();
+    quotes
+        .iter()
+        .find_map(|&q| trimmed.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(trimmed)
 }
 
 /// The first named child of `node` of the given kind.
