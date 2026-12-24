@@ -10,7 +10,7 @@
 - On-disk graph cache invalidated by file mtimes, sizes, and manifest changes, plus `--no-cache` refresh.
 - Two-pane Neovim floating modal with an expandable call tree on the left and live read-only syntax-highlighted source preview on the right.
 - Whole-project entry points with `:Viz` and cursor-rooted exploration with `:VizCursor`.
-- Outgoing and incoming traversal, cycle markers, external-call filtering, live substring search, jump to definition, and in-place refresh.
+- Outgoing and incoming traversal, cycle markers, external-call filtering, substring filter (`/`, applied on `<CR>`), jump to definition, and in-place refresh.
 - Optional LSP call hierarchy enrichment on node expansion with automatic fallback to Tree-sitter edges.
 
 ## Requirements
