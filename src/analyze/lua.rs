@@ -1,5 +1,5 @@
 use crate::analyze::{
-    format_signature, header, named_child_of_kind, named_children, node_text, qualify,
+    define_type, format_signature, header, named_child_of_kind, named_children, node_text, qualify,
     strip_quotes, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
     MAX_QUALIFIED_SCOPES,
 };
@@ -100,16 +100,11 @@ impl<'a> ExtractCtx<'a> {
 
     /// Descends into a table constructor whose fields are owned by `owner`.
     fn enter_table(&mut self, table: Node<'a>, owner: String, scope: String) {
-        self.define_type(&owner);
+        define_type(&mut self.out.defined_types, "", &owner);
         self.table_owners.insert(table.id(), owner);
         self.open_frame();
         self.scopes.push(scope);
         self.push_children(table);
-    }
-
-    fn define_type(&mut self, name: &str) {
-        let types = self.out.defined_types.entry(String::new()).or_default();
-        types.insert(name.to_string());
     }
 
     fn handle_node(&mut self, node: Node<'a>) {
@@ -145,7 +140,7 @@ impl<'a> ExtractCtx<'a> {
         };
         if let Some(owner) = &container {
             if self.fn_ranges.is_empty() {
-                self.define_type(owner);
+                define_type(&mut self.out.defined_types, "", owner);
             }
             // The def itself is qualified under its owner table.
             self.scopes.push(owner.clone());
@@ -295,7 +290,7 @@ impl<'a> ExtractCtx<'a> {
             };
             (Some(path), String::new())
         };
-        self.define_type(owner);
+        define_type(&mut self.out.defined_types, "", owner);
         let (imported_name, source_hint) = target;
         let local_name = format!("{owner}.{field}");
         self.push_import(

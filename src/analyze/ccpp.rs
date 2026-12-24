@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, header, node_text, qualify, strip_quotes, text, ExtractedFile, ImportKind,
-    LanguageExtractor, RawCall, RawDef, RawImport,
+    define_type, format_signature, header, node_text, qualify, strip_quotes, text, ExtractedFile,
+    ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -251,10 +251,8 @@ impl<'a> ExtractCtx<'a> {
         for seg in name.split("::").filter(|s| !s.is_empty()) {
             self.ns_scopes.push(seg.to_string());
             self.scopes.push(seg.to_string());
-            self.defined_types
-                .entry("__ns__".to_string())
-                .or_default()
-                .insert(self.ns_scopes.join("::"));
+            let namespace = self.ns_scopes.join("::");
+            define_type(&mut self.defined_types, "__ns__", &namespace);
         }
         // Anonymous namespace `namespace { ... }` gives internal linkage (translation-unit private).
         if self.ns_scopes.len() == before {
@@ -274,10 +272,7 @@ impl<'a> ExtractCtx<'a> {
         self.class_stack.push(name.clone());
         let Some(name) = name else { return };
 
-        self.defined_types
-            .entry(self.ns_scopes.join("::"))
-            .or_default()
-            .insert(name.clone());
+        define_type(&mut self.defined_types, &self.ns_scopes.join("::"), &name);
 
         // C++ base classes (`class Child : public Base, private Mixin { ... }`).
         let mut cursor = node.walk();

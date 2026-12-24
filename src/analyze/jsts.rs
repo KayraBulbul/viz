@@ -1,6 +1,6 @@
 use crate::analyze::{
-    field_text, format_signature, header, named_child_of_kind, node_text, qualify, strip_quotes,
-    text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    define_type, field_text, format_signature, header, named_child_of_kind, node_text, qualify,
+    strip_quotes, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
     MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
@@ -205,7 +205,7 @@ impl<'a> ExtractCtx<'a> {
         let mut leave = THIS;
         if let Some(name) = name {
             if self.named_fn_depth == 0 {
-                self.add_defined_type(name);
+                define_type(&mut self.defined_types, "", name);
             }
             if let Some(base) = extract_class_base(node, self.source) {
                 self.class_bases
@@ -240,7 +240,7 @@ impl<'a> ExtractCtx<'a> {
                 for part in name.split('.').take(MAX_QUALIFIED_SCOPES) {
                     path.push_str(if path.is_empty() { "" } else { "." });
                     path.push_str(part);
-                    self.add_defined_type(&path);
+                    define_type(&mut self.defined_types, "", &path);
                 }
             }
             self.scopes.push(name);
@@ -951,16 +951,9 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
-    fn add_defined_type(&mut self, name: &str) {
-        self.defined_types
-            .entry(String::new())
-            .or_default()
-            .insert(name.to_string());
-    }
-
     /// Walks an owned object literal: its direct properties become members of `owner`.
     fn enter_object(&mut self, obj: Node<'a>, owner: &str, scope: &str) {
-        self.add_defined_type(owner);
+        define_type(&mut self.defined_types, "", owner);
         self.object_owners.insert(obj.id(), owner.to_string());
         self.scopes.push(scope.to_string());
         self.stack.push(WalkEvent::Leave(SCOPE));

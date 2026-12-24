@@ -773,6 +773,14 @@ pub(crate) fn named_children(node: TsNode<'_>) -> Vec<TsNode<'_>> {
     node.named_children(&mut node.walk()).collect()
 }
 
+/// Records the type `name` as declared in `scope` (an `ExtractedFile::defined_types` entry).
+pub(crate) fn define_type(types: &mut HashMap<String, HashSet<String>>, scope: &str, name: &str) {
+    types
+        .entry(scope.to_string())
+        .or_default()
+        .insert(name.to_string());
+}
+
 /// `name` under the innermost scopes, joined with `sep`.
 pub(crate) fn qualify(scopes: &[String], sep: &str, name: &str) -> String {
     if scopes.is_empty() {

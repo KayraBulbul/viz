@@ -1,6 +1,7 @@
 use crate::analyze::{
-    format_signature, header, name_of, named_child_of_kind, named_children, node_text, qualify,
-    strip_quotes, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    define_type, format_signature, header, name_of, named_child_of_kind, named_children, node_text,
+    qualify, strip_quotes, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
+    RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use tree_sitter::{Node, Tree, TreeCursor};
@@ -152,17 +153,12 @@ impl<'a> ExtractCtx<'a> {
         });
     }
 
-    fn define_type(&mut self, name: &str) {
-        let types = self.out.defined_types.entry(String::new()).or_default();
-        types.insert(name.to_string());
-    }
-
     fn record_type_spec(&mut self, node: Node<'a>) {
         let Some(name) = name_of(node, self.source) else {
             return;
         };
         if self.fn_ranges.is_empty() {
-            self.define_type(name);
+            define_type(&mut self.out.defined_types, "", name);
         }
 
         // Embedded struct fields (`type Admin struct { Base; *Logger }`) so promoted methods resolve.
@@ -205,7 +201,7 @@ impl<'a> ExtractCtx<'a> {
 
         // The def itself is qualified under its receiver type.
         if let Some(ty) = &container {
-            self.define_type(ty);
+            define_type(&mut self.out.defined_types, "", ty);
             self.scopes.push(ty.clone());
         }
         self.push_def(node, node, name, kind, container.clone());

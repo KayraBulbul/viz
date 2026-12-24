@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, header, name_of, node_text, qualify, text, ExtractedFile, ImportKind,
-    LanguageExtractor, RawCall, RawDeclaredMod, RawDef, RawImport,
+    define_type, format_signature, header, name_of, node_text, qualify, text, ExtractedFile,
+    ImportKind, LanguageExtractor, RawCall, RawDeclaredMod, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -146,10 +146,8 @@ impl<'a> ExtractCtx<'a> {
             "struct_item" | "enum_item" | "type_item" | "trait_item" => {
                 if let Some(name) = name_of(node, source) {
                     if self.fn_ranges.is_empty() {
-                        self.defined_types
-                            .entry(self.module_scope().to_string())
-                            .or_default()
-                            .insert(name.to_string());
+                        let scope = self.mod_scopes.last().map_or("", String::as_str);
+                        define_type(&mut self.defined_types, scope, name);
                     }
                     if node.kind() == "trait_item" {
                         self.enter_scope(name, node, Scope::Container, stack);
