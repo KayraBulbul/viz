@@ -488,6 +488,13 @@ impl<'a> ExtractCtx<'a> {
         ));
     }
 
+    fn takes_self(&self, func: Node<'a>) -> bool {
+        let field = |name| func.child_by_field_name(name);
+        let first_param = field("parameters").and_then(|params| params.named_child(0));
+        field("name").is_some_and(|name| name.kind() == "method_index_expression")
+            || first_param.is_some_and(|param| text(param, self.source) == "self")
+    }
+
     /// `span_node` gives the def's position and signature start, `fn_node` its body and byte range.
     fn push_def(
         &mut self,
@@ -507,6 +514,7 @@ impl<'a> ExtractCtx<'a> {
             lexical_parent_range: self.fn_ranges.last().copied(),
             kind,
             is_exported,
+            takes_self: self.takes_self(fn_node),
             is_main: fn_node.kind() == "function_declaration"
                 && kind == SymbolKind::Function
                 && name == "main"

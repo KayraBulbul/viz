@@ -62,6 +62,7 @@ struct IndexedNode {
     is_export_only: bool,
     inner_self_name: Option<String>,
     in_anon_wrapper: bool,
+    takes_self: bool,
     is_main: bool,
     start_byte: usize,
     end_byte: usize,
@@ -341,6 +342,7 @@ impl DefIndexes {
                     is_export_only: def.is_export_only,
                     inner_self_name: def.inner_self_name.clone(),
                     in_anon_wrapper: def.in_anon_wrapper,
+                    takes_self: def.takes_self,
                     is_main: def.is_main,
                     start_byte: def.start_byte,
                     end_byte: def.end_byte,
@@ -419,6 +421,7 @@ impl DefIndexes {
                 is_export_only: false,
                 inner_self_name: None,
                 in_anon_wrapper: false,
+                takes_self: false,
                 // A script's top level is where it starts; elsewhere initializers only run
                 // before the real `main`, which must stay the first entry point.
                 is_main: matches!(
@@ -1128,7 +1131,11 @@ impl<'a> ResolverCtx<'a> {
             .named(site.family, &site.call.callee_name)
             .iter()
             .copied();
-        capped_heuristic(named.filter(|&i| self.indexed[i].kind == SymbolKind::Method))
+        let hits = capped_heuristic(named.filter(|&i| self.indexed[i].kind == SymbolKind::Method));
+        if site.family == LanguageFamily::Lua {
+            return self.likely_lua_methods(site, hits);
+        }
+        hits
     }
 
     fn resolve_self_call(&self, site: &CallSite) -> Vec<(usize, Confidence)> {

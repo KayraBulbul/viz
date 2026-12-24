@@ -1913,3 +1913,48 @@ M.run()
         ]
     );
 }
+
+#[test]
+fn lua_method_guesses_skip_string_methods_and_prefer_functions_taking_self() {
+    let files = [
+        (
+            "defs.lua",
+            r#"local M = {}
+function M.format(opts) end
+function M:gsub() end
+function M.expect(text) end
+local Screen = {}
+function Screen:expect() end
+function Screen.resize(self) end
+local function patch(screen)
+  function screen.expect(self) end
+end
+function M.find() end
+return M
+"#,
+        ),
+        (
+            "main.lua",
+            r#"local s, screen = ...
+("%s"):format(s)
+s:gsub("a", "b")
+screen:expect()
+screen:resize()
+s.find()
+function screen:own() self:gsub() end
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            external(".format"),
+            external(".gsub"),
+            heuristic("defs.lua::Screen.expect:6"),
+            heuristic("defs.lua::Screen.resize:7"),
+            heuristic("defs.lua::M.find:11"),
+            // `self` is an object, so this may be inherited.
+            heuristic("defs.lua::M.gsub:3"),
+        ]
+    );
+}

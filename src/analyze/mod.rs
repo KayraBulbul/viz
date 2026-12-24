@@ -39,6 +39,8 @@ pub struct RawDef {
     pub is_export_only: bool,
     pub inner_self_name: Option<String>,
     pub in_anon_wrapper: bool,
+    /// Lua: declared as `T:f()` or with a first parameter called `self`.
+    pub takes_self: bool,
     pub is_main: bool,
     pub start_byte: usize,
     pub end_byte: usize,

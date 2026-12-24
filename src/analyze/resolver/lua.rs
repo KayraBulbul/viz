@@ -23,6 +23,15 @@ const LUA_BUILTINS: &[&str] = &[
     "unpack", "xpcall",
 ];
 
+/// The `string` library, sorted. Every Lua string has these as methods, and strings are by far
+/// their most common receiver, so when the `x` of `x:gsub()` is unknown the name says nothing
+/// about which project function is meant.
+#[rustfmt::skip]
+const LUA_STRING_METHODS: &[&str] = &[
+    "byte", "char", "dump", "find", "format", "gmatch", "gsub", "len", "lower", "match", "pack",
+    "packsize", "rep", "reverse", "sub", "unpack", "upper",
+];
+
 impl<'a> ResolverCtx<'a> {
     /// Files that a `require(spec)` in `importing_fidx` can load: the first module path that
     /// matches, trying `<ancestor>/lua/<spec>` (Neovim plugin layout) nearest-first, then
@@ -144,6 +153,30 @@ impl<'a> ResolverCtx<'a> {
         self.lua_lookups.borrow_mut().insert(key, lookup.clone());
         lookup
     }
+
+    /// Narrows the guesses for a method call to the likely ones, if any: not nested in another
+    /// file's functions (`function obj.f() end` on a parameter), and for `x:f()`, taking `self`.
+    pub(super) fn likely_lua_methods(
+        &self,
+        site: &CallSite,
+        mut hits: Vec<(usize, Confidence)>,
+    ) -> Vec<(usize, Confidence)> {
+        let name = site.call.callee_name.as_str();
+        let receiver = site.call.raw_target.strip_suffix(name);
+        let is_colon_call = receiver.is_some_and(|receiver| receiver.ends_with(':'));
+        let may_be_string = is_colon_call && receiver != Some("self:");
+        if may_be_string && LUA_STRING_METHODS.binary_search(&name).is_ok() {
+            return Vec::new();
+        }
+        let likely = |&(i, _): &(usize, Confidence)| {
+            let info = &self.indexed[i];
+            self.visible_from(i, site) && (info.takes_self || !is_colon_call)
+        };
+        if hits.iter().any(likely) {
+            hits.retain(likely);
+        }
+        hits
+    }
 }
 
 /// What the dotted `path` is called in the module or file that `imp` leads to, if `imp` binds
@@ -186,5 +219,6 @@ mod tests {
     fn name_tables_are_sorted() {
         assert!(LUA_GLOBALS.is_sorted());
         assert!(LUA_BUILTINS.is_sorted());
+        assert!(LUA_STRING_METHODS.is_sorted());
     }
 }
