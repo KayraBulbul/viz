@@ -15,10 +15,9 @@ impl<'a> ResolverCtx<'a> {
     /// `coll:dir` (`core:fmt`, `vendor:raylib`) is relative to the scanned root, which is where
     /// an Odin installation keeps its collections; any other path is relative to `file`.
     fn odin_files_for_import(&self, file: &ExtractedFile, path: &str) -> &'a [usize] {
-        let (base, rel) = match path.split_once(':') {
-            Some((collection, rel)) => (collection, rel),
-            None => (parent_dir(&file.path), path),
-        };
+        let (base, rel) = path
+            .split_once(':')
+            .unwrap_or((parent_dir(&file.path), path));
         let mut dir: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
         for seg in rel.split('/') {
             match seg {
