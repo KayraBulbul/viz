@@ -33,6 +33,13 @@ impl<'a> Lookup<'a> {
         }
     }
 
+    /// Records that `tag:path::name` is being searched in `scope` of file `fidx`; false if it
+    /// already was.
+    fn first_visit(&mut self, fidx: usize, scope: &str, tag: &str, path: &str) -> bool {
+        let key = format!("{tag}:{path}::{}", self.name);
+        self.visited.insert((fidx, scope.to_string(), key))
+    }
+
     /// The same lookup one hop deeper.
     fn deeper(&mut self) -> Lookup<'_> {
         self.with(self.name, self.depth + 1)
@@ -209,6 +216,15 @@ impl Target<'_> {
 }
 
 impl SimpleModTarget {
+    /// The module `name` inside this one, keeping its `#[path]` bookkeeping.
+    fn child(&self, name: &str) -> ReexportedModTarget {
+        ReexportedModTarget {
+            mod_path: join_slash(&self.mod_path, name),
+            exp_root: self.exp_root.clone(),
+            min_attr_seg: self.min_attr_seg,
+        }
+    }
+
     /// A module path that needs no further `#[path]` expansion.
     fn leaf(mod_path: String, exp_root: Option<String>) -> Self {
         Self {
@@ -257,6 +273,12 @@ fn extend_unique(out: &mut Vec<SimpleModTarget>, targets: Vec<SimpleModTarget>) 
 impl<'a> ResolverCtx<'a> {
     fn is_known_rust_crate_path(&self, qual: &str) -> bool {
         self.rust_crates.contains_key(crate_name(qual))
+    }
+
+    /// The crate context of the file at `path`, if it is a known Rust file.
+    fn rust_context_of(&self, path: &str) -> Option<&RustCrateContext> {
+        let &fidx = self.by_file_path.get(path)?;
+        self.rust_contexts[fidx].as_ref()
     }
 
     /// The `lib.rs` of a workspace crate rooted at `src_dir`, when it is part of the project.
@@ -629,12 +651,8 @@ impl<'a> ResolverCtx<'a> {
 
                 for variant in &split.file_variants {
                     let full_expanded = join_slash(variant, &tail);
-                    let vkey = (
-                        split.first_fidx,
-                        inline_scope.clone(),
-                        format!("path-attr:{full_expanded}::{}", lk.name),
-                    );
-                    if !lk.visited.insert(vkey) {
+                    if !lk.first_visit(split.first_fidx, &inline_scope, "path-attr", &full_expanded)
+                    {
                         continue;
                     }
                     any_dispatched = true;
@@ -649,12 +667,7 @@ impl<'a> ResolverCtx<'a> {
 
                 let rest_colons = segs[sym_idx..].join("::");
                 for &infidx in &split.inline_fidxs {
-                    let vkey = (
-                        infidx,
-                        inline_scope.clone(),
-                        format!("path-attr-inline:{rest_colons}::{}", lk.name),
-                    );
-                    if !lk.visited.insert(vkey) {
+                    if !lk.first_visit(infidx, &inline_scope, "path-attr-inline", &rest_colons) {
                         continue;
                     }
                     any_dispatched = true;
@@ -705,12 +718,7 @@ impl<'a> ResolverCtx<'a> {
                         let mut tally = Tally::default();
                         for target in targets {
                             let full_expanded = join_slash(&target.mod_path, &tail);
-                            let vkey = (
-                                fidx,
-                                inline_scope.clone(),
-                                format!("2b-mod:{full_expanded}::{}", lk.name),
-                            );
-                            if !lk.visited.insert(vkey) {
+                            if !lk.first_visit(fidx, &inline_scope, "2b-mod", &full_expanded) {
                                 continue;
                             }
                             let found = self.resolve_rust_absolute_path_from(
@@ -739,33 +747,30 @@ impl<'a> ResolverCtx<'a> {
             return nothing();
         }
         let mod_path = mod_segs.join("/");
-        let target_crate_dir = self
+        let Some(target_ctx) = self
             .module_files(LanguageFamily::Rust, &mod_path)
             .first()
             .and_then(|&fidx| self.rust_contexts[fidx].as_ref())
-            .map(|c| &c.crate_dir);
-        let Some(target_crate_dir) = target_crate_dir else {
+        else {
             return nothing();
         };
         let split_matches: Vec<usize> = candidates
             .iter()
             .copied()
             .filter(|&i| {
-                self.by_file_path
-                    .get(&self.indexed[i].file_path)
-                    .and_then(|&fidx| self.rust_contexts[fidx].as_ref())
-                    .is_some_and(|c| c.crate_dir == *target_crate_dir)
+                self.rust_context_of(&self.indexed[i].file_path)
+                    .is_some_and(|c| c.crate_dir == target_ctx.crate_dir)
             })
             .collect();
-        let mod_imports_type_externally = !split_matches.is_empty()
-            && self
-                .rust_files_in(&mod_path, explicit_root_file)
+        let imports_type_externally = || {
+            self.rust_files_in(&mod_path, explicit_root_file)
                 .any(|fidx| {
                     let mut visited = HashSet::new();
                     let mut ext = Lookup::new(type_name, &mut visited);
                     self.scope_has_external_named_import(fidx, "", &mut ext)
-                });
-        if split_matches.is_empty() || mod_imports_type_externally {
+                })
+        };
+        if split_matches.is_empty() || imports_type_externally() {
             return nothing();
         }
         (split_matches, Confidence::Heuristic)
@@ -846,13 +851,11 @@ impl<'a> ResolverCtx<'a> {
         if let Some(cached) = self.reexported_mod_cache.borrow().get(&key) {
             return cached.clone();
         }
-        let mut active = HashSet::new();
-        let result = self.resolve_rust_reexported_module_uncached(
+        let mut visited = HashSet::new();
+        let result = self.reexported_module_walk(
             fidx,
             inline_scope,
-            mod_name,
-            0,
-            &mut active,
+            &mut Lookup::new(mod_name, &mut visited),
         );
         self.reexported_mod_cache
             .borrow_mut()
@@ -860,16 +863,16 @@ impl<'a> ResolverCtx<'a> {
         result
     }
 
-    fn resolve_rust_reexported_module_uncached(
+    /// The uncached walk behind [`Self::resolve_rust_reexported_module`] for `lk.name`.
+    fn reexported_module_walk(
         &self,
         fidx: usize,
         inline_scope: &str,
-        mod_name: &str,
-        depth: usize,
-        active: &mut HashSet<VisitKey>,
+        lk: &mut Lookup,
     ) -> Vec<ReexportedModTarget> {
+        let mod_name = lk.name;
         let key = (fidx, inline_scope.to_string(), mod_name.to_string());
-        if depth >= MAX_REEXPORT_DEPTH || !active.insert(key) {
+        if lk.depth >= MAX_REEXPORT_DEPTH || !lk.visited.insert(key) {
             return Vec::new();
         }
 
@@ -908,13 +911,17 @@ impl<'a> ResolverCtx<'a> {
             if is_rust_stdlib_path(&imp.source_hint) {
                 return out;
             }
-            let mut targets =
+            let targets =
                 self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
-            if targets.iter().any(|t| t.has_inline_variant) {
-                targets.retain(|t| t.has_inline_variant);
-            }
+            // A hybrid inline + `#[path]` module hides its file variants.
+            let any_inline = targets.iter().any(|t| t.has_inline_variant);
             for t in targets {
-                if t.has_inline_variant || self.rust_module_exists(&t.mod_path) {
+                let keep = if any_inline {
+                    t.has_inline_variant
+                } else {
+                    self.rust_module_exists(&t.mod_path)
+                };
+                if keep {
                     push_unique(&mut out, t.into());
                 }
             }
@@ -922,39 +929,33 @@ impl<'a> ResolverCtx<'a> {
         }
 
         // Pass 2: glob imports in `(fidx, inline_scope)`.
-        let mut out: Vec<ReexportedModTarget> = Vec::new();
+        let mut out = Vec::new();
         for imp in imports.iter().filter(in_scope) {
             if imp.kind != ImportKind::Glob || is_rust_stdlib_path(&imp.source_hint) {
                 continue;
             }
             let targets =
                 self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
-            let hybrid = targets.iter().find(|t| t.has_inline_variant).cloned();
-            let in_hybrid = |h: &SimpleModTarget| ReexportedModTarget {
-                mod_path: join_slash(&h.mod_path, mod_name),
-                exp_root: h.exp_root.clone(),
-                min_attr_seg: h.min_attr_seg,
-            };
+            let hybrid = targets
+                .iter()
+                .find(|t| t.has_inline_variant)
+                .map(|h| h.child(mod_name));
             for t in targets.iter().filter(|t| !t.has_inline_variant) {
                 let direct_child = join_slash(&t.mod_path, mod_name);
                 let child_exists = self.rust_module_exists(&direct_child);
                 if let Some(h) = hybrid.as_ref().filter(|_| child_exists) {
-                    push_unique(&mut out, in_hybrid(h));
+                    push_unique(&mut out, h.clone());
                     continue;
                 }
                 if child_exists {
                     push_unique(&mut out, ReexportedModTarget::at(direct_child));
                 }
                 for gfidx in self.rust_files_in(&t.mod_path, t.exp_root.as_deref()) {
-                    let found = self.resolve_rust_reexported_module_uncached(
-                        gfidx,
-                        "",
-                        mod_name,
-                        depth + 1,
-                        active,
-                    );
-                    for found in found {
-                        push_unique(&mut out, hybrid.as_ref().map_or(found, in_hybrid));
+                    let found = self.reexported_module_walk(gfidx, "", &mut lk.deeper());
+                    match &hybrid {
+                        Some(h) if !found.is_empty() => push_unique(&mut out, h.clone()),
+                        Some(_) => {}
+                        None => found.into_iter().for_each(|f| push_unique(&mut out, f)),
                     }
                 }
             }
@@ -1204,10 +1205,7 @@ impl<'a> ResolverCtx<'a> {
                 continue;
             }
             let node_mod = normalize_module_path(&info.file_path, LanguageFamily::Rust);
-            let cand_ctx = self
-                .by_file_path
-                .get(&info.file_path)
-                .and_then(|&cfidx| self.rust_contexts[cfidx].as_ref());
+            let cand_ctx = self.rust_context_of(&info.file_path);
             let mut matched = false;
             for (_, targets) in &glob_targets {
                 if targets.iter().any(|t| t.has_inline_variant) {
