@@ -1497,6 +1497,191 @@ run_test("ui asks the language server again after a missing client or an empty r
   cleanup_dir(tmp)
 end)
 
+run_test("ui refresh asks the language server again for every expanded row, nested ones included", function()
+  local tmp = make_temp_dir("lsp_refresh")
+  vim.fn.writefile({ "def main():", "    pass", "def helper():", "    pass", "def leaf():", "    pass" }, tmp .. "/a.py")
+  local idx
+  cli.scan({ root = tmp, no_cache = true }, function(err, res)
+    assert(not err, err)
+    idx = res
+  end)
+  assert(vim.wait(5000, function() return idx end, 10), "fixture scan timed out")
+  local main_id
+  for id, node in pairs(idx.nodes_by_id) do
+    if node.name == "main" then
+      main_id = id
+    end
+  end
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local items = { main = item("main", 0), helper = item("helper", 2), leaf = item("leaf", 4) }
+  local callee = { main = "helper", helper = "leaf" }
+  local client = lsp_client({
+    id = 904,
+    offset_encoding = "utf-16",
+    config = { root_dir = tmp },
+    is_stopped = function() return false end,
+    supports_method = function() return true end,
+    cancel_request = function() end,
+    request = function(_, method, params, cb)
+      vim.schedule(function()
+        if method:find("prepare") then
+          cb(nil, vim.tbl_values(items))
+        else
+          local to = callee[params.item.name]
+          cb(nil, to and { { to = items[to], fromRanges = { range(1, 4, 5) } } } or {})
+        end
+      end)
+      return true, 1
+    end,
+  })
+  local orig_get_clients = vim.lsp.get_clients
+  vim.lsp.get_clients = function() return { client } end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx, { root_node_ids = { main_id } })
+  assert(vim.wait(2000, function() return #s.rows == 2 end, 10), "main expands to helper")
+  vim.api.nvim_win_set_cursor(s.tree_win, { 2, 0 })
+  vim.api.nvim_feedkeys("l", "tx", false)
+  assert(vim.wait(2000, function() return #s.rows == 3 end, 10), "helper expands to leaf")
+
+  ui.refresh()
+  assert(vim.wait(5000, function() return not s.refreshing end, 10), "refresh finished")
+  assert(vim.wait(2000, function() return #s.rows == 3 end, 10), "LSP subtrees survive a refresh")
+  assert_eq(s.rows[3].node.name, "leaf", "nested LSP child is back")
+  local _, lines = tree_mod.render(s.tree)
+  assert_eq(vim.api.nvim_buf_get_lines(s.tree_buf, 0, -1, false), lines, "buffer equals a fresh render")
+
+  vim.lsp.get_clients = orig_get_clients
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("ui refresh restores LSP subtrees below collapsed, filtered and repeated rows", function()
+  local tmp = make_temp_dir("lsp_refresh2")
+  vim.fn.writefile({ "def r1():", "    mid()", "def r2():", "    mid()", "def mid():", "    pass", "def helper():", "    pass", "def leaf():", "    pass" }, tmp .. "/a.py")
+  local idx
+  cli.scan({ root = tmp, no_cache = true }, function(err, res)
+    assert(not err, err)
+    idx = res
+  end)
+  assert(vim.wait(5000, function() return idx end, 10), "fixture scan timed out")
+  local ids = {}
+  for id, node in pairs(idx.nodes_by_id) do
+    ids[node.name] = id
+  end
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local items = { mid = item("mid", 4), helper = item("helper", 6), leaf = item("leaf", 8) }
+  local callee = { mid = "helper", helper = "leaf" } -- LSP-only edges
+  local client = lsp_client({
+    id = 905,
+    offset_encoding = "utf-16",
+    config = { root_dir = tmp },
+    is_stopped = function() return false end,
+    supports_method = function() return true end,
+    cancel_request = function() end,
+    request = function(_, method, params, cb)
+      vim.schedule(function()
+        if method:find("prepare") then
+          cb(nil, vim.tbl_values(vim.tbl_extend("force", items, { r1 = item("r1", 0), r2 = item("r2", 2) })))
+        else
+          local to = callee[params.item.name]
+          cb(nil, to and { { to = items[to], fromRanges = { range(1, 4, 5) } } } or {})
+        end
+      end)
+      return true, 1
+    end,
+  })
+  local orig_get_clients, orig_input = vim.lsp.get_clients, vim.ui.input
+  vim.lsp.get_clients = function() return { client } end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx, { root_node_ids = { ids.r1, ids.r2 } })
+  local function leaves(prefix) -- shown `leaf` rows below the root with id `prefix`
+    local n = 0
+    for _, row in ipairs(s.rows) do
+      n = n + (row.node.name == "leaf" and vim.startswith(row.path_key, prefix) and 1 or 0)
+    end
+    return n
+  end
+  local function refresh()
+    ui.refresh()
+    assert(vim.wait(5000, function() return not s.refreshing end, 10), "refresh finished")
+  end
+  -- `helper` is expanded below r2 only, but a reply for `mid` arrives through r1's path.
+  local r1, r2, mid, helper = ids.r1, ids.r2, ids.mid, ids.helper
+  s.tree.expanded = { [r1] = true, [r1 .. "\0" .. mid] = true, [r2] = true, [r2 .. "\0" .. mid] = true, [r2 .. "\0" .. mid .. "\0" .. helper] = true }
+  refresh()
+  assert(vim.wait(2000, function() return leaves(r2) == 1 end, 10), "a reply restores the subtree expanded under another path")
+
+  -- Collapse both roots, refresh, expand r1 again: nothing was asked while its rows were hidden.
+  s.tree.expanded[r1 .. "\0" .. mid .. "\0" .. helper] = true
+  for line = 1, 2 do
+    vim.api.nvim_win_set_cursor(s.tree_win, { line, 0 })
+    vim.api.nvim_feedkeys("h", "tx", false)
+  end
+  assert_eq(#s.rows, 2, "both roots collapsed")
+  refresh()
+  vim.api.nvim_win_set_cursor(s.tree_win, { 1, 0 })
+  vim.api.nvim_feedkeys("l", "tx", false)
+  assert(vim.wait(2000, function() return leaves(r1) == 1 end, 10), "expanding restores rows that stayed expanded")
+
+  -- Refresh behind a filter, then clear it.
+  vim.ui.input = function(_, on_confirm) on_confirm("zzz_no_match") end
+  vim.api.nvim_feedkeys("/", "tx", false)
+  assert_eq(#s.rows, 0, "filter hides everything")
+  refresh()
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-l>", true, false, true), "tx", false)
+  assert(vim.wait(2000, function() return leaves(r1) == 1 end, 10), "clearing the filter restores the subtrees")
+
+  -- Expanding the same node under two roots while its first request is pending expands both rows.
+  s = ui.open(idx, { root_node_ids = { r1, r2 } })
+  for _, step in ipairs({ { 1, "l" }, { 3, "l" }, { 2, "l" }, { 4, "l" } }) do -- r1, r2, mid below r1, mid below r2
+    vim.api.nvim_win_set_cursor(s.tree_win, { step[1], 0 })
+    vim.api.nvim_feedkeys(step[2], "tx", false)
+  end
+  assert(vim.wait(2000, function() return #s.rows == 6 end, 10), "both `mid` rows show helper")
+
+  -- A filter turns reachable nodes into top-level rows, so a reply can reveal expanded rows anywhere.
+  s = ui.open(idx, { root_node_ids = { r1 }, filter = "a.py" })
+  s.tree.expanded = { [mid] = true, [helper] = true }
+  refresh()
+  assert(vim.wait(2000, function() return #vim.tbl_filter(function(row) return row.node.name == "leaf" end, s.rows) > 0 end, 10), "filtered top-level rows are asked too")
+
+  vim.lsp.get_clients, vim.ui.input = orig_get_clients, orig_input
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
+run_test("tree keeps expanded paths through LSP-synthesised nodes across an index update", function()
+  local function node(id, name, line)
+    return { id = id, name = name, qualified_name = name, kind = "function", file = "f.py", line = line, end_line = line, col = 1, signature = "", is_entry_point = false, external = false }
+  end
+  local function graph(nodes)
+    return cli.index_graph({ version = 1, root = "/proj", files = {}, nodes = nodes, edges = {}, entry_points = {} })
+  end
+  local old = graph({ node("f.py::a:1", "a", 1), node("lsp::f.py::x:3", "x", 3) })
+  local state = tree_mod.new(old, {})
+  state.expanded = { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }
+  tree_mod.update_index(state, graph({ node("f.py::a:1", "a", 1) }))
+  assert_eq(state.expanded, { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }, "synthesised segment survives")
+  state = tree_mod.new(old, {})
+  state.expanded = { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }
+  tree_mod.update_index(state, graph({ node("f.py::a:1", "a", 1), node("f.py::x:4", "x", 4) }))
+  assert_eq(state.expanded, { ["f.py::a:1"] = true, ["f.py::a:1\0f.py::x:4"] = true }, "a node the scan now finds is remapped")
+end)
+
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")

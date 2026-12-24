@@ -594,7 +594,8 @@ end
 local function remap_path_key(old_index, new_index, path_key, cache)
   local mapped = {}
   for seg in path_key:gmatch("[^%z]+") do
-    local next_id = remap_node_id(old_index, new_index, seg, cache)
+    -- LSP-synthesised nodes are not in a fresh index until the server is asked again.
+    local next_id = remap_node_id(old_index, new_index, seg, cache) or (seg:find("^lsp::") and seg)
     if not next_id then
       return nil
     end

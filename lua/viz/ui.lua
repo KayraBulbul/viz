@@ -335,6 +335,8 @@ local function cancel_lsp_handles(s)
   s.lsp_handles = {}
 end
 
+local enrich_expanded
+
 -- Asks the language server for `row`'s edges; the row is expanded once they arrive.
 local function maybe_enrich_lsp(s, row)
   if not config.get().lsp or row.node.external or row.is_cycle then
@@ -363,17 +365,26 @@ local function maybe_enrich_lsp(s, row)
       return
     end
     tree_mod.set_lsp_edges(tree, mode, node_id, edges)
-    local should_expand = s.lsp_want_expand[key]
-    s.lsp_want_expand[key] = nil
-    -- An empty answer changes nothing on screen.
-    if not (edges and #edges > 0) then
-      return
+    local has_edges = edges and #edges > 0
+    -- The reply serves every path that wanted this node expanded while it was pending.
+    local prefix, tail = mode .. "\0", "\0" .. node_id
+    for want in pairs(s.lsp_want_expand) do
+      local path = vim.startswith(want, prefix) and want:sub(#prefix + 1)
+      if path and (path == node_id or path:sub(-#tail) == tail) then
+        s.lsp_want_expand[want] = nil
+        if has_edges and tree.mode == mode then
+          tree.expanded[path] = true
+        end
+      end
     end
-    if should_expand and tree.mode == mode then
-      tree.expanded[row.path_key] = true
+    -- An empty answer changes nothing on screen.
+    if not has_edges then
+      return
     end
     -- New edges can change children and roots anywhere, so redraw everything (once per node and mode).
     render_tree(s)
+    -- Without a filter, new edges only change rows below the node; a filter can add roots anywhere.
+    enrich_expanded(s, tree.filter == "" and node_id or nil)
   end)
   if not ok then
     tree_mod.set_lsp_edges(tree, mode, node_id, nil)
@@ -385,10 +396,14 @@ local function maybe_enrich_lsp(s, row)
   end
 end
 
-local function enrich_first_row(s)
-  local first = s.rows[1]
-  if first and s.tree.expanded[first.path_key] then
-    maybe_enrich_lsp(s, first)
+-- Asks the server about every shown row that is expanded and has no LSP edges yet. With `node_id`,
+-- only rows below an occurrence of that node: a reply gives the node its edges everywhere it is shown.
+function enrich_expanded(s, node_id)
+  local needle = node_id and "\0" .. node_id .. "\0"
+  for _, row in ipairs(s.rows) do
+    if s.tree.expanded[row.path_key] and (not needle or ("\0" .. row.path_key):find(needle, 1, true)) then
+      maybe_enrich_lsp(s, row)
+    end
   end
 end
 
@@ -546,7 +561,7 @@ function M.refresh(opts)
     if remap and remap.lost_cursor_root then
       vim.notify("viz: previous cursor function was removed; showing project entry points", vim.log.levels.INFO)
     end
-    enrich_first_row(s)
+    enrich_expanded(s)
   end)
   return s.pending_refresh
 end
@@ -686,7 +701,7 @@ function M.open(index, opts)
     return function()
       if tree_mod.set_mode(s.tree, mode) then
         render_tree(s, 1)
-        enrich_first_row(s)
+        enrich_expanded(s)
       end
     end
   end
@@ -707,6 +722,9 @@ function M.open(index, opts)
     end
     if not was_expanded then
       maybe_enrich_lsp(s, row)
+      if changed then
+        enrich_expanded(s, row.node_id) -- rows that stayed expanded while this one was collapsed
+      end
     end
   end)
 
@@ -734,6 +752,8 @@ function M.open(index, opts)
   bind(tree_buf, "toggle_external", "toggle external calls", function()
     tree_mod.toggle_external(s.tree)
     render_tree(s)
+    -- Without a filter, new edges only change rows below the node; a filter can add roots anywhere.
+    enrich_expanded(s, tree.filter == "" and node_id or nil)
   end)
 
   bind(tree_buf, "filter", "filter symbols", function()
@@ -741,6 +761,7 @@ function M.open(index, opts)
       if session == s and input ~= nil then
         tree_mod.set_filter(s.tree, input)
         render_tree(s, 1)
+        enrich_expanded(s)
       end
     end)
   end)
@@ -748,6 +769,7 @@ function M.open(index, opts)
   bind(tree_buf, "clear_filter", "clear filter", function()
     if tree_mod.set_filter(s.tree, "") then
       render_tree(s, 1)
+      enrich_expanded(s)
     end
   end)
 
@@ -792,7 +814,7 @@ function M.open(index, opts)
   })
 
   render_tree(s, 1)
-  enrich_first_row(s)
+  enrich_expanded(s)
   return s
 end
 
