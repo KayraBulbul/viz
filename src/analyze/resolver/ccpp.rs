@@ -2,18 +2,6 @@ use super::*;
 use std::iter::once;
 
 impl<'a> ResolverCtx<'a> {
-    /// Methods called `name` of class `class` defined in file `fidx`, in source order.
-    fn ccpp_methods_in<'s>(
-        &'s self,
-        fidx: usize,
-        name: &str,
-        class: &'s str,
-    ) -> impl Iterator<Item = usize> + 's {
-        let indexed = self.indexed;
-        let methods = self.named_in(fidx, name).iter().copied();
-        methods.filter(move |&i| is_method_of(&indexed[i], class))
-    }
-
     /// Definitions called `name` that `file_idx` can see: the exported ones of every `reachable`
     /// file, plus all of its own when `with_own`.
     fn ccpp_visible<'s>(
@@ -39,8 +27,7 @@ impl<'a> ResolverCtx<'a> {
         file_idx: usize,
         class_name: &str,
     ) -> Vec<usize> {
-        self.ccpp_methods_in(file_idx, class_name, class_name)
-            .collect()
+        self.methods_in(file_idx, class_name, class_name).collect()
     }
 
     pub(super) fn resolve_ccpp_member_call(
@@ -49,15 +36,13 @@ impl<'a> ResolverCtx<'a> {
         callee_name: &str,
         container: &str,
     ) -> Vec<usize> {
-        let own: Vec<usize> = self
-            .ccpp_methods_in(file_idx, callee_name, container)
-            .collect();
+        let own: Vec<usize> = self.methods_in(file_idx, callee_name, container).collect();
         if !own.is_empty() {
             return own;
         }
         self.ccpp_included_files(file_idx)
             .into_iter()
-            .flat_map(|fidx| self.ccpp_methods_in(fidx, callee_name, container))
+            .flat_map(|fidx| self.methods_in(fidx, callee_name, container))
             .collect()
     }
 
@@ -160,11 +145,7 @@ impl<'a> ResolverCtx<'a> {
         in_namespace: impl Fn(&str) -> bool,
     ) -> Vec<usize> {
         self.ccpp_visible(file_idx, reachable, with_own, name)
-            .filter(|(_, info)| {
-                info.kind != SymbolKind::Method
-                    && info.lexical_parent_range.is_none()
-                    && in_namespace(&info.module_scope)
-            })
+            .filter(|(_, info)| info.is_package_level() && in_namespace(&info.module_scope))
             .map(|(i, _)| i)
             .collect()
     }
@@ -183,7 +164,7 @@ impl<'a> ResolverCtx<'a> {
                 .as_deref()
                 .map(|q| q.strip_prefix("::").unwrap_or(q));
             for fidx in once(file_idx).chain(reachable.iter().copied()) {
-                for i in self.ccpp_methods_in(fidx, name, name) {
+                for i in self.methods_in(fidx, name, name) {
                     if qualifier.is_none_or(|qual| in_qualifier(&self.indexed[i], qual)) {
                         exact.push(i);
                     }
@@ -208,7 +189,7 @@ impl<'a> ResolverCtx<'a> {
             // Value-style C++ construction without `new` (`Foo(1)`).
             if exact.is_empty() {
                 for &fidx in &reachable {
-                    for i in self.ccpp_methods_in(fidx, name, name) {
+                    for i in self.methods_in(fidx, name, name) {
                         let ns = self.indexed[i].module_scope.as_str();
                         if scopes.contains(&ns) || usings.namespaces.contains(&ns) {
                             exact.push(i);
@@ -248,7 +229,7 @@ impl<'a> ResolverCtx<'a> {
                     let is_method = info.kind == SymbolKind::Method;
                     if (is_method && info.container.as_deref() == Some(qual_leaf))
                         || (!is_method && info.module_scope == qual)
-                        || (is_method_of(info, name) && in_qualifier(info, qual))
+                        || (info.is_method_of(name) && in_qualifier(info, qual))
                     {
                         exact.push(i);
                     }
@@ -280,10 +261,6 @@ struct Usings<'f> {
     symbols: Vec<usize>,
     /// The call matched a `using std::name;`.
     std_symbol: bool,
-}
-
-fn is_method_of(info: &IndexedNode, class: &str) -> bool {
-    info.kind == SymbolKind::Method && info.container.as_deref() == Some(class)
 }
 
 /// Whether `info` lives in namespace `qual` or in a scope nested below it.

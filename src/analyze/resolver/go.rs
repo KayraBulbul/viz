@@ -18,34 +18,13 @@ const GO_BUILTINS: &[&str] = &[
 ];
 
 impl<'a> ResolverCtx<'a> {
-    /// Package-level definitions called `name` in file `fidx`: no methods, nothing nested.
-    pub(super) fn package_level_named(
-        &self,
-        fidx: usize,
-        name: &str,
-    ) -> impl Iterator<Item = usize> + 'a {
-        let indexed = self.indexed;
-        let defs = self.named_in(fidx, name).iter().copied();
-        defs.filter(move |&i| {
-            indexed[i].kind != SymbolKind::Method && indexed[i].lexical_parent_range.is_none()
-        })
-    }
-
     pub(super) fn same_go_package_fn(
         &self,
         file_idx: usize,
         file: &ExtractedFile,
         callee_name: &str,
     ) -> Vec<usize> {
-        let pkg_key = (
-            parent_dir(&file.path).to_string(),
-            file.package_name.clone().unwrap_or_default(),
-        );
-        let pkg_files = self
-            .go_packages
-            .get(&pkg_key)
-            .map_or(&[][..], Vec::as_slice);
-        pkg_files
+        self.go_package_files(file)
             .iter()
             .filter(|&&other_fidx| other_fidx != file_idx)
             .flat_map(|&other_fidx| self.package_level_named(other_fidx, callee_name))

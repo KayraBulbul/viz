@@ -31,8 +31,7 @@ impl<'a> ResolverCtx<'a> {
                     && (info.qualified_name.strip_prefix(class))
                         .and_then(|rest| rest.strip_prefix('.'))
                         == Some(method);
-                in_namespace
-                    || info.kind == SymbolKind::Method && info.container.as_deref() == Some(class)
+                in_namespace || info.is_method_of(class)
             })
             .collect();
         if !own.is_empty() || !self.file_has_class(file_idx, class) {

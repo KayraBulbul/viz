@@ -97,12 +97,9 @@ impl<'a> ResolverCtx<'a> {
         matches: &mut BTreeSet<usize>,
     ) {
         let mut found = false;
-        for &idx in self.named_in(file_idx, method_name) {
-            let info = &self.indexed[idx];
-            if info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name) {
-                matches.insert(idx);
-                found = true;
-            }
+        for idx in self.methods_in(file_idx, method_name, class_name) {
+            matches.insert(idx);
+            found = true;
         }
         if !found && self.file_has_class(file_idx, class_name) {
             matches.extend(self.resolve_in_bases(

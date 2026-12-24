@@ -48,16 +48,6 @@ impl<'a> ResolverCtx<'a> {
         Vec::new()
     }
 
-    /// Methods called `name` in file `fidx` whose container is exactly `container`.
-    fn lua_methods(&self, fidx: usize, container: &str, name: &str) -> Vec<usize> {
-        let defs = self.named_in(fidx, name).iter().copied();
-        let is_method = |&i: &usize| {
-            let info = &self.indexed[i];
-            info.kind == SymbolKind::Method && info.container.as_deref() == Some(container)
-        };
-        defs.filter(is_method).collect()
-    }
-
     /// Resolves each request in the files that `require(spec)` loads from `from_fidx`.
     fn lua_resolve_requests(
         &self,
@@ -123,7 +113,7 @@ impl<'a> ResolverCtx<'a> {
                 Some(sub) => format!("{tbl}.{sub}"),
                 None => tbl.to_string(),
             };
-            hits.extend(self.lua_methods(target_fidx, &container, member));
+            hits.extend(self.methods_in(target_fidx, member, &container));
             if !hits.is_empty() {
                 continue;
             }
@@ -190,7 +180,7 @@ impl<'a> ResolverCtx<'a> {
         let file = &self.files[fidx];
         if let Some((rhs_prefix, rhs_leaf)) = ident.rsplit_once('.') {
             // 1. Same-file table method alias (`M.alias = M.f`).
-            hits.extend(self.lua_methods(fidx, rhs_prefix, rhs_leaf));
+            hits.extend(self.methods_in(fidx, rhs_leaf, rhs_prefix));
             if !hits.is_empty() {
                 return Vec::new();
             }

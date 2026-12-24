@@ -63,6 +63,18 @@ struct IndexedNode {
     end_byte: usize,
 }
 
+impl IndexedNode {
+    /// A method of the class or type `class`.
+    fn is_method_of(&self, class: &str) -> bool {
+        self.kind == SymbolKind::Method && self.container.as_deref() == Some(class)
+    }
+
+    /// Neither a method nor nested inside another definition.
+    fn is_package_level(&self) -> bool {
+        self.kind != SymbolKind::Method && self.lexical_parent_range.is_none()
+    }
+}
+
 enum ImportLookup {
     Matched(Vec<(usize, Confidence)>),
     ExternalImport,
@@ -944,6 +956,25 @@ impl<'a> ResolverCtx<'a> {
         self.file_names[fidx].get(name).map_or(&[], Vec::as_slice)
     }
 
+    /// Methods called `name` of class `class` defined in file `fidx`, in source order.
+    fn methods_in<'s>(
+        &'s self,
+        fidx: usize,
+        name: &str,
+        class: &'s str,
+    ) -> impl Iterator<Item = usize> + 's {
+        let indexed = self.indexed;
+        let methods = self.named_in(fidx, name).iter().copied();
+        methods.filter(move |&i| indexed[i].is_method_of(class))
+    }
+
+    /// Package-level definitions called `name` in file `fidx`: no methods, nothing nested.
+    fn package_level_named(&self, fidx: usize, name: &str) -> impl Iterator<Item = usize> + 'a {
+        let indexed = self.indexed;
+        let defs = self.named_in(fidx, name).iter().copied();
+        defs.filter(move |&i| indexed[i].is_package_level())
+    }
+
     /// Rust crate directory of file `fidx` ("" when unknown).
     fn crate_dir(&self, fidx: usize) -> &str {
         let ctx = self.rust_contexts[fidx].as_ref();
@@ -1040,13 +1071,12 @@ impl<'a> ResolverCtx<'a> {
             if let Some(found) = exact(self.same_file_in_exact_scope(file_idx, call, "")) {
                 return found;
             }
-            let header_fns = reachable.iter().flat_map(|&f| self.named_in(f, name));
-            let header_fns = header_fns.copied().filter(|&i| {
+            let header_fns = reachable
+                .iter()
+                .flat_map(|&f| self.package_level_named(f, name));
+            let header_fns = header_fns.filter(|&i| {
                 let info = &self.indexed[i];
-                info.is_exported
-                    && info.kind != SymbolKind::Method
-                    && info.lexical_parent_range.is_none()
-                    && info.module_scope.is_empty()
+                info.is_exported && info.module_scope.is_empty()
             });
             if let Some(found) = exact(header_fns.collect()) {
                 return found;
@@ -1054,13 +1084,10 @@ impl<'a> ResolverCtx<'a> {
         }
         // Global-scope constructor (`::W(1)` or `new ::W(1)`) in this file or its headers.
         let ctors = std::iter::once(file_idx).chain(reachable.iter().copied());
-        let ctors = ctors.flat_map(|f| self.named_in(f, name).iter().map(move |&i| (f, i)));
+        let ctors = ctors.flat_map(|f| self.methods_in(f, name, name).map(move |i| (f, i)));
         let ctors = ctors.filter(|&(f, i)| {
             let info = &self.indexed[i];
-            info.kind == SymbolKind::Method
-                && info.container.as_deref() == Some(name)
-                && info.module_scope.is_empty()
-                && (info.is_exported || f == file_idx)
+            info.module_scope.is_empty() && (info.is_exported || f == file_idx)
         });
         if let Some(found) = exact(ctors.map(|(_, i)| i).collect()) {
             return found;
@@ -1071,8 +1098,7 @@ impl<'a> ResolverCtx<'a> {
             let globals = self.named(LanguageFamily::CCpp, name).iter().copied();
             let hits = capped_heuristic(globals.filter(|&i| {
                 let info = &self.indexed[i];
-                let is_ctor =
-                    info.kind == SymbolKind::Method && info.container.as_deref() == Some(name);
+                let is_ctor = info.is_method_of(name);
                 let wanted =
                     is_ctor || (!call.is_constructor_call && info.kind != SymbolKind::Method);
                 wanted
@@ -1206,10 +1232,7 @@ impl<'a> ResolverCtx<'a> {
         }
         let free_fns = self.named(family, name).iter().copied().filter(|&i| {
             let info = &self.indexed[i];
-            info.kind != SymbolKind::Method
-                && info.lexical_parent_range.is_none()
-                && !info.is_export_only
-                && self.visible_from(i, site)
+            info.is_package_level() && !info.is_export_only && self.visible_from(i, site)
         });
         let hits = capped_heuristic(free_fns);
         if let Some(found) = heuristic(hits) {
@@ -1239,8 +1262,7 @@ impl<'a> ResolverCtx<'a> {
         if !call.is_method_call && family != LanguageFamily::Rust {
             let free_fns = self.named(family, name).iter().copied().filter(|&i| {
                 let info = &self.indexed[i];
-                info.kind != SymbolKind::Method
-                    && info.lexical_parent_range.is_none()
+                info.is_package_level()
                     && if plain {
                         info.file_stem == qual
                     } else {
@@ -1333,12 +1355,9 @@ impl<'a> ResolverCtx<'a> {
             .go_package_files(site.file)
             .iter()
             .filter(|&&f| f != site.file_idx);
-        let methods = others.flat_map(|&f| self.named_in(f, name));
-        let is_method_of = |&&i: &&usize| {
-            let info = &self.indexed[i];
-            info.kind == SymbolKind::Method && info.container.as_deref() == Some(container)
-        };
-        methods.filter(is_method_of).copied().collect()
+        others
+            .flat_map(|&f| self.methods_in(f, name, container))
+            .collect()
     }
 
     /// Rust: other inline modules of the same file, then split `impl` blocks of the same crate.
@@ -1429,12 +1448,8 @@ impl<'a> ResolverCtx<'a> {
                 continue;
             }
             let (cls_file_idx, cls_name) = item;
-            let local: Vec<usize> = (self.named_in(cls_file_idx, method_name).iter().copied())
-                .filter(|&i| {
-                    let info = &self.indexed[i];
-                    info.kind == SymbolKind::Method
-                        && info.container.as_deref() == Some(cls_name.as_str())
-                })
+            let local: Vec<usize> = self
+                .methods_in(cls_file_idx, method_name, &cls_name)
                 .collect();
             if local.is_empty() {
                 self.enqueue_bases(cls_file_idx, family, &cls_name, &mut queue);
@@ -1685,13 +1700,7 @@ impl<'a> ResolverCtx<'a> {
     }
 
     fn same_file_constructor(&self, file_idx: usize, class_name: &str) -> Vec<usize> {
-        let inits = self.named_in(file_idx, "__init__").iter().copied();
-        let direct: Vec<usize> = inits
-            .filter(|&i| {
-                let info = &self.indexed[i];
-                info.kind == SymbolKind::Method && info.container.as_deref() == Some(class_name)
-            })
-            .collect();
+        let direct: Vec<usize> = self.methods_in(file_idx, "__init__", class_name).collect();
         if !direct.is_empty() || !self.file_has_class(file_idx, class_name) {
             return direct;
         }
@@ -1741,12 +1750,7 @@ impl<'a> ResolverCtx<'a> {
             });
             let targets = aliases.filter_map(|imp| imp.imported_name.as_deref());
             let aliased: Vec<usize> = targets
-                .flat_map(|target| self.named_in(file_idx, target))
-                .copied()
-                .filter(|&i| {
-                    let info = &self.indexed[i];
-                    info.kind != SymbolKind::Method && info.lexical_parent_range.is_none()
-                })
+                .flat_map(|target| self.package_level_named(file_idx, target))
                 .collect();
             if !aliased.is_empty() {
                 return aliased;
