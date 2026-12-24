@@ -1,3 +1,4 @@
+use crate::analyze::odin::FILE_PRIVATE;
 use crate::analyze::{
     rust_crate_context, ExtractedFile, ImportKind, RawCall, RawDef, RawImport, RustCrateContext,
     RustWorkspaceInfo,
@@ -480,6 +481,12 @@ fn declares_type_in(file: &ExtractedFile, scope: &str, name: &str) -> bool {
 /// reserved key.
 fn declared_namespaces(file: &ExtractedFile) -> impl Iterator<Item = &str> {
     types_in(file, "__ns__")
+}
+
+/// Whether `file` declares the Odin procedure `name` visible to that file only; the extractor
+/// stores these in `defined_types` under a reserved key.
+fn declares_file_private(file: &ExtractedFile, name: &str) -> bool {
+    declares_type_in(file, FILE_PRIVATE, name)
 }
 
 fn external_node(call: &RawCall, id: String, label: String) -> Node {

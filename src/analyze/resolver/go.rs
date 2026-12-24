@@ -29,7 +29,10 @@ impl<'a> ResolverCtx<'a> {
         self.named_in_files(family, self.go_package_files(file), callee_name)
             .filter(|&i| {
                 let info = &self.indexed[i];
-                info.file_idx != file_idx && info.is_package_level()
+                // Odin's file-private procedures are visible to their own file only.
+                info.file_idx != file_idx
+                    && info.is_package_level()
+                    && !declares_file_private(&self.files[info.file_idx], callee_name)
             })
             .collect()
     }

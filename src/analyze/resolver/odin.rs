@@ -1,7 +1,11 @@
 use super::*;
+use std::collections::VecDeque;
 
 /// Packages whose `@(builtin)` procedures every Odin file sees without an import.
 const IMPLICIT_PACKAGE_DIRS: [&str; 2] = ["base/runtime", "base/builtin"];
+
+/// Stands for "no alias" where a file index is expected.
+const NO_FILE: usize = usize::MAX;
 
 /// How many `name :: other` aliases are followed before giving up (cycles, mostly).
 const MAX_ALIAS_DEPTH: u8 = 3;
@@ -28,83 +32,110 @@ impl<'a> ResolverCtx<'a> {
         files.map_or(&[], Vec::as_slice)
     }
 
-    /// Procedures called `name` in the package made of `files`: its own definitions, or else
-    /// what its aliases lead to. Imported packages expose only exported ones.
-    fn odin_package_member(
+    /// What `name` is in the package made of `files`: the procedures it defines or, through
+    /// `name :: target` aliases, leads to, and whether it is a type. With `types_only` the
+    /// definitions are not searched. Each package member is visited once and chains are cut
+    /// after `MAX_ALIAS_DEPTH` hops, so alias cycles and duplicates stay cheap.
+    fn odin_member(
         &self,
         files: &[usize],
         name: &str,
         exported: bool,
-        depth: u8,
-    ) -> Vec<usize> {
-        let defs = files
-            .iter()
-            .flat_map(|&f| self.package_level_named(f, name));
-        let defs: Vec<usize> = defs
-            .filter(|&i| !exported || self.indexed[i].is_exported)
-            .collect();
-        match files.first() {
-            Some(&first) if defs.is_empty() => self.odin_aliased(&self.files[first], name, depth),
-            _ => defs,
-        }
+        types_only: bool,
+    ) -> (Vec<usize>, bool) {
+        self.odin_walk(vec![(files, name, exported, 0, NO_FILE)], types_only)
     }
 
-    /// Procedures that the `name :: target` aliases of the package of `file` lead to.
-    fn odin_aliased(&self, file: &ExtractedFile, name: &str, depth: u8) -> Vec<usize> {
-        let targets = self.odin_alias_targets(file, name);
-        let hops = targets.iter().filter(|_| depth > 0);
-        let hits = hops.map(|&(files, target, exported)| {
-            self.odin_package_member(files, target, exported, depth - 1)
-        });
-        hits.flatten().collect()
+    /// `odin_member` from several starting points at once, each with the hops already taken and
+    /// the file of the alias that led there, which may use its own file-private procedures.
+    fn odin_walk<'s>(
+        &self,
+        start: Vec<(&'s [usize], &'s str, bool, u8, usize)>,
+        types_only: bool,
+    ) -> (Vec<usize>, bool)
+    where
+        'a: 's,
+    {
+        let (mut procs, mut is_type) = (Vec::new(), false);
+        let mut seen: HashSet<(usize, &str, bool, usize)> = HashSet::new();
+        // Shortest routes first, so a member is first seen with the most hops left.
+        let mut queue: VecDeque<_> = start.into();
+        while let Some((files, name, exported, hops, home)) = queue.pop_front() {
+            let Some(&first) = files.first() else {
+                continue;
+            };
+            if !seen.insert((first, name, exported, home)) {
+                continue;
+            }
+            // Both lists are in file order.
+            let declared = self.class_files(LanguageFamily::Odin, name);
+            if declared.iter().any(|f| files.binary_search(f).is_ok()) {
+                is_type = true;
+                continue;
+            }
+            let defs = files.iter().flat_map(|&f| {
+                let found = self.package_level_named(f, name);
+                found.map(move |i| (f, i))
+            });
+            let visible = |&(f, i): &(usize, usize)| {
+                (!exported || self.indexed[i].is_exported)
+                    && (f == home || !declares_file_private(&self.files[f], name))
+            };
+            let defs: Vec<usize> = (defs.filter(visible).map(|(_, i)| i))
+                .filter(|_| !types_only)
+                .collect();
+            if !defs.is_empty() {
+                procs.extend(defs);
+            } else if hops < MAX_ALIAS_DEPTH {
+                let targets = self.odin_alias_targets(&self.files[first], name, exported);
+                queue.extend(
+                    targets
+                        .into_iter()
+                        .map(|(f, t, e, h)| (f, t, e, hops + 1, h)),
+                );
+            }
+        }
+        (procs, is_type)
     }
 
     /// Where each `name :: target` alias in the package of `file` points: the files of the
     /// target's package, the target's name, and whether only exported members count.
+    /// `exported` hides the aliases that the package keeps private.
     fn odin_alias_targets(
         &self,
         file: &ExtractedFile,
         name: &str,
-    ) -> Vec<(&'a [usize], &'a str, bool)> {
+        exported: bool,
+    ) -> Vec<(&'a [usize], &'a str, bool, usize)> {
         let key = (go_package_key(file), name.to_string());
-        let mut targets = Vec::new();
+        let (mut targets, mut done) = (Vec::new(), HashSet::new());
         for &(fidx, imp_idx) in self.odin_aliases.get(&key).into_iter().flatten() {
             let (afile, imp) = (&self.files[fidx], &self.files[fidx].imports[imp_idx]);
             let target = imp.imported_name.as_deref().unwrap_or_default();
+            // Repeated declarations lead to the same place.
+            if (exported && !imp.is_reexport) || !done.insert((fidx, &imp.source_hint, target)) {
+                continue;
+            }
             if imp.source_hint.is_empty() {
-                targets.push((self.go_package_files(afile), target, false));
+                targets.push((self.go_package_files(afile), target, false, fidx));
                 continue;
             }
             let pkgs = afile
                 .imports
                 .iter()
                 .filter(|p| p.local_name == imp.source_hint);
-            for pkg in pkgs.filter(|p| p.kind == ImportKind::Module) {
+            let mut hints = HashSet::new();
+            let pkgs = pkgs.filter(|p| p.kind == ImportKind::Module);
+            for pkg in pkgs.filter(|p| hints.insert(&p.source_hint)) {
                 targets.push((
                     self.odin_files_for_import(afile, &pkg.source_hint),
                     target,
                     true,
+                    fidx,
                 ));
             }
         }
         targets
-    }
-
-    /// Whether `name` is a type of the package made of `files`, or an alias of one.
-    fn odin_is_type(&self, files: &[usize], name: &str, depth: u8) -> bool {
-        // Both lists are in file order.
-        let declared = self.class_files(LanguageFamily::Odin, name);
-        let in_package = |f: &usize| files.binary_search(f).is_ok();
-        declared.iter().any(in_package)
-            || match files.first() {
-                Some(&first) if depth > 0 => {
-                    let targets = self.odin_alias_targets(&self.files[first], name);
-                    targets
-                        .iter()
-                        .any(|&(files, target, _)| self.odin_is_type(files, target, depth - 1))
-                }
-                _ => false,
-            }
     }
 
     /// `T(x)` and `pkg.T(x)` where `T` is a type: a conversion, not a call.
@@ -116,14 +147,16 @@ impl<'a> ResolverCtx<'a> {
         match call.qualifier.as_deref() {
             None => {
                 !call.is_method_call
-                    && self.odin_is_type(self.go_package_files(file), name, MAX_ALIAS_DEPTH)
+                    && self
+                        .odin_member(self.go_package_files(file), name, false, true)
+                        .1
             }
             Some(qual) => {
                 let pkgs = file.imports.iter().filter(|imp| imp.local_name == qual);
                 pkgs.filter(|imp| imp.kind == ImportKind::Module)
                     .any(|imp| {
                         let files = self.odin_files_for_import(file, &imp.source_hint);
-                        self.odin_is_type(files, name, MAX_ALIAS_DEPTH)
+                        self.odin_member(files, name, true, true).1
                     })
             }
         }
@@ -140,10 +173,15 @@ impl<'a> ResolverCtx<'a> {
                 return ImportLookup::NotImported;
             }
             // Nothing in this package defines the name: an alias might, or an implicit package.
-            let mut hits = self.odin_aliased(file, name, MAX_ALIAS_DEPTH);
+            let targets = self.odin_alias_targets(file, name, false);
+            let start = targets
+                .into_iter()
+                .map(|(f, t, e, h)| (f, t, e, 1, h))
+                .collect();
+            let mut hits = self.odin_walk(start, false).0;
             for dir in IMPLICIT_PACKAGE_DIRS {
                 let files = self.odin_dir_files.get(dir).map_or(&[][..], Vec::as_slice);
-                hits.extend(self.odin_package_member(files, name, true, MAX_ALIAS_DEPTH));
+                hits.extend(self.odin_member(files, name, true, false).0);
             }
             return if hits.is_empty() {
                 ImportLookup::NotImported
@@ -154,13 +192,14 @@ impl<'a> ResolverCtx<'a> {
         let root = qual.split('.').next().unwrap_or(qual);
         let (mut external, mut project) = (false, false);
         let mut hits = Vec::new();
-        for imp in file.imports.iter().filter(|imp| imp.local_name == root) {
+        let pkgs = file.imports.iter().filter(|imp| imp.local_name == root);
+        for imp in pkgs.filter(|imp| imp.kind == ImportKind::Module) {
             let files = self.odin_files_for_import(file, &imp.source_hint);
             external |= files.is_empty();
             project |= !files.is_empty();
             // `pkg.var.field.f()` calls a procedure stored in a variable, not a package member.
             if qual == root {
-                hits.extend(self.odin_package_member(files, name, true, MAX_ALIAS_DEPTH));
+                hits.extend(self.odin_member(files, name, true, false).0);
             }
         }
         if !hits.is_empty() {

@@ -8,6 +8,9 @@ use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct OdinExtractor;
 
+/// Key in `defined_types` of the names that only their own file may use.
+pub const FILE_PRIVATE: &str = "__file_private__";
+
 impl LanguageExtractor for OdinExtractor {
     fn ts_language(&self) -> tree_sitter::Language {
         tree_sitter_odin::LANGUAGE.into()
@@ -23,6 +26,8 @@ impl LanguageExtractor for OdinExtractor {
             scopes: Vec::new(),
             fn_ranges: Vec::new(),
             receivers: HashMap::new(),
+            private_tag: None,
+            private_block: (0, 0, false),
         };
         while let Some(event) = ctx.stack.pop() {
             match event {
@@ -56,7 +61,11 @@ struct ExtractCtx<'a> {
     /// Byte ranges of the enclosing procedure bodies, named or anonymous.
     fn_ranges: Vec<(usize, usize)>,
     /// Receivers of the calls not visited yet, by call node id.
-    receivers: HashMap<usize, Node<'a>>,
+    receivers: HashMap<usize, Option<Node<'a>>>,
+    /// The `#+private` tag of the file: `Some(true)` for `#+private file`.
+    private_tag: Option<bool>,
+    /// Byte range of the latest `@(private) foreign` block, whose procedures are private too.
+    private_block: (usize, usize, bool),
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -100,6 +109,15 @@ impl<'a> ExtractCtx<'a> {
                     self.define_type(name);
                 }
             }
+            // `#+private` and `#+private file` hide everything the file declares.
+            "build_tag" if text(node, self.source).starts_with("#+private") => {
+                self.private_tag =
+                    Some(text(node, self.source).split_whitespace().nth(1) == Some("file"));
+            }
+            "foreign_block" if self.private_attribute(node).is_some() => {
+                let scope = self.private_attribute(node).flatten();
+                self.private_block = (node.start_byte(), node.end_byte(), scope == Some("file"));
+            }
             "procedure" => return self.enter_fn(node),
             "call_expression" => self.record_call(node),
             "member_expression" | "selector_call_expression" => self.note_receiver(node),
@@ -110,7 +128,10 @@ impl<'a> ExtractCtx<'a> {
 
     fn record_import(&mut self, node: Node<'a>) {
         // `foreign import lib "system:foo"` links a library; it binds no package name.
-        if node.child(0).is_some_and(|c| c.kind() == "foreign") {
+        if node
+            .children(&mut self.cursor)
+            .any(|c| c.kind() == "foreign")
+        {
             return;
         }
         let Some(path) =
@@ -141,6 +162,20 @@ impl<'a> ExtractCtx<'a> {
         ) else {
             return self.push_children(node);
         };
+        // `Callback :: proc(x: int)` has neither a body nor `---`: it is a procedure type. The
+        // grammar may nest the body in the return type (`-> proc() {...}`), so look at the end.
+        // `builtin` and `intrinsics` declare the compiler's procedures without `---`, and a
+        // declaration cut off by a syntax error is a procedure that lost its body.
+        let text = text(node, self.source);
+        let compiler = matches!(
+            self.out.package_name.as_deref(),
+            Some("builtin" | "intrinsics")
+        );
+        let cut_off = node.has_error() || node.next_sibling().is_some_and(|n| n.is_error());
+        if !text.ends_with('}') && !text.ends_with("---") && !compiler && !cut_off {
+            self.define_type(name);
+            return self.push_children(node);
+        }
         self.define_proc(node, name, proc_node);
     }
 
@@ -189,6 +224,8 @@ impl<'a> ExtractCtx<'a> {
                 // The local name of the package's import, or empty for this package.
                 source_hint: pkg.to_string(),
                 kind: ImportKind::Symbol,
+                // Whether other packages can see the alias.
+                is_reexport: self.privacy(node).is_none(),
                 is_aliased: true,
                 ..Default::default()
             }),
@@ -208,7 +245,7 @@ impl<'a> ExtractCtx<'a> {
         let body = child_where(proc_node, |k| matches!(k, "block" | "uninitialized"));
         let header_end = body.map_or(decl.end_byte(), |body| body.start_byte());
         let is_main = decl.kind() == "procedure_declaration"
-            && self.scopes.is_empty()
+            && self.fn_ranges.is_empty()
             && text(name_node, self.source) == "main"
             && self.out.package_name.as_deref() == Some("main");
         self.push_def(decl, name_node, header_end, is_main);
@@ -239,6 +276,11 @@ impl<'a> ExtractCtx<'a> {
         let qualified_name = qualify(&self.scopes, ".", name);
         let header = self.source.get(name_node.start_byte()..header_end);
         let pos = name_node.start_position();
+        let privacy = self.privacy(decl);
+        if privacy == Some(true) && self.fn_ranges.is_empty() {
+            // Sibling files of the package must not see it; the resolver reads this set.
+            define_type(&mut self.out.defined_types, FILE_PRIVATE, name);
+        }
         self.out.defs.push(RawDef {
             name: name.to_string(),
             qualified_name,
@@ -248,7 +290,7 @@ impl<'a> ExtractCtx<'a> {
             col: pos.column + 1,
             signature: format_signature(header.unwrap_or("")),
             // `@(private)` and `@(private="file")` both hide a declaration from other packages.
-            is_exported: self.fn_ranges.is_empty() && !self.is_private(decl),
+            is_exported: self.fn_ranges.is_empty() && privacy.is_none(),
             is_main,
             start_byte: decl.start_byte(),
             end_byte: decl.end_byte(),
@@ -256,14 +298,32 @@ impl<'a> ExtractCtx<'a> {
         });
     }
 
-    fn is_private(&self, decl: Node<'_>) -> bool {
-        let Some(attrs) = decl.named_child(0).filter(|c| c.kind() == "attributes") else {
-            return false;
-        };
-        named_children(attrs)
-            .into_iter()
-            .flat_map(named_children)
-            .any(|a| a.kind() == "identifier" && text(a, self.source) == "private")
+    /// How far a declaration is hidden from other code: `None` when it is public, `Some(true)`
+    /// when only its own file may use it, `Some(false)` for its package (`@(private)`).
+    fn privacy(&self, decl: Node<'_>) -> Option<bool> {
+        let (start, end, file_only) = self.private_block;
+        let in_private_block = start <= decl.start_byte() && decl.end_byte() <= end;
+        match self.private_attribute(decl) {
+            Some(scope) => Some(scope == Some("file")),
+            None if in_private_block => Some(file_only),
+            None => self.private_tag,
+        }
+    }
+
+    /// `private` among the attributes of `decl`: `Some(Some("file"))` for `@(private="file")`.
+    fn private_attribute(&self, decl: Node<'_>) -> Option<Option<&'a str>> {
+        let attrs = decl.named_child(0).filter(|c| c.kind() == "attributes")?;
+        for attr in named_children(attrs) {
+            let parts = named_children(attr);
+            let at = parts
+                .iter()
+                .position(|a| a.kind() == "identifier" && text(*a, self.source) == "private");
+            if let Some(at) = at {
+                let value = parts.get(at + 1).filter(|v| v.kind() == "string");
+                return Some(value.map(|v| text(*v, self.source).trim_matches(['"', '`'])));
+            }
+        }
+        None
     }
 
     fn record_call(&mut self, node: Node<'a>) {
@@ -276,9 +336,8 @@ impl<'a> ExtractCtx<'a> {
             return;
         };
         let name = text(func, self.source);
-        let receiver = self.receivers.remove(&node.id());
-        if let Some(receiver) = receiver {
-            let qualifier = self.qualifier(receiver);
+        if let Some(receiver) = self.receivers.remove(&node.id()) {
+            let qualifier = receiver.and_then(|r| self.qualifier(r));
             self.push_call(node, func, qualifier, true);
         } else if !is_builtin_type(name) {
             // Conversions such as `u32(x)` are not calls.
@@ -288,14 +347,17 @@ impl<'a> ExtractCtx<'a> {
 
     /// `pkg.f(x)` is `member_expression(pkg, call_expression(f))` and `obj->f(x)` is
     /// `selector_call_expression(obj, call_expression(f))`. A node's parent is found by walking
-    /// down from the root, so the receiver is handed to the call from here instead.
+    /// down from the root, so the receiver is handed to the call from here instead. The left
+    /// side of `->` is always a value, never a package, so it gets no qualifier.
     fn note_receiver(&mut self, node: Node<'a>) {
         let last = (node.named_child_count() as u32).checked_sub(1);
         let call = last.and_then(|i| node.named_child(i));
         let receiver = last.and_then(|i| node.named_child(i.checked_sub(1)?));
         if let (Some(call), Some(receiver)) = (call, receiver) {
             if call.kind() == "call_expression" {
-                self.receivers.insert(call.id(), receiver);
+                let is_value = node.kind() == "selector_call_expression";
+                self.receivers
+                    .insert(call.id(), (!is_value).then_some(receiver));
             }
         }
     }

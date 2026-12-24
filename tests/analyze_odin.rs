@@ -433,3 +433,177 @@ fn conversions_to_declared_types_are_not_calls() {
         ]
     );
 }
+
+#[test]
+fn private_names_procedure_types_and_value_receivers_stay_out_of_packages() {
+    let (_dir, graph) = scan(&[
+        (
+            "util/util.odin",
+            "package util\n\nrun :: proc() {}\nCallback :: proc(x: int)\n\n@(private)\nhidden :: proc() {}\n@(private)\nalias_priv :: run\nalias_pub :: run\n",
+        ),
+        ("util/tagged.odin", "#+private\npackage util\n\nfile_private :: proc() {}\n\n@(private)\nforeign lib {\n\tfa :: proc() ---\n}\n"),
+        // An unclosed procedure at the end of a file still counts as one.
+        ("util/open.odin", "package util\n\nunclosed :: proc() {\n\trun()\n"),
+        (
+            "app/main.odin",
+            "package main\n\nimport \"../util\"\n@(extra_linker_flags=\"x\") foreign import lib \"../util\"\n\nmain :: proc() {\n\tutil.alias_priv()\n\tutil.alias_pub()\n\tutil.file_private()\n\tutil.Callback(p)\n\tlib.run()\n\tutil->run()\n\tutil.fa()\n\tutil.unclosed()\n\treg(proc() { main :: proc() {} })\n}\n",
+        ),
+    ]);
+    let main = find_node(&graph, "app/main.odin", "main");
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, main),
+        [
+            ("ext::.alias_priv", Confidence::External),
+            (id("util/util.odin", "run"), Confidence::Exact),
+            ("ext::.file_private", Confidence::External),
+            ("ext::.run", Confidence::External),
+            ("ext::.run", Confidence::External),
+            ("ext::.fa", Confidence::External),
+            (id("util/open.odin", "unclosed"), Confidence::Exact),
+            ("ext::reg", Confidence::External),
+        ]
+    );
+    // `Callback` is a type, not a procedure: only the real `main` is an entry point.
+    assert_eq!(
+        graph.entry_points.first().map(String::as_str),
+        Some(main.id.as_str())
+    );
+    assert!(graph.nodes.iter().all(|n| n.name != "Callback"));
+}
+
+#[test]
+fn duplicate_and_cyclic_aliases_stay_cheap() {
+    let dup = "x :: x\n".repeat(300);
+    let source = format!("package a\n\n{dup}y :: z\nz :: y\nf :: proc() {{ x(); y() }}\n");
+    let files: Vec<(String, String)> = (0..60)
+        .map(|i| {
+            (
+                format!("a/f{i}.odin"),
+                format!("package a\n\np{i} :: q\nq :: p{i}\nr :: proc() {{ q() }}\n"),
+            )
+        })
+        .collect();
+    let mut all: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    all.push(("b/b.odin", &source));
+    let (_dir, graph) = scan(&all);
+    let f = find_node(&graph, "b/b.odin", "f");
+    assert_eq!(
+        edges_from(&graph, f),
+        [
+            ("ext::x", Confidence::External),
+            ("ext::y", Confidence::External)
+        ]
+    );
+}
+
+#[test]
+fn constant_aliases_of_values_and_compiler_stubs() {
+    let (_dir, graph) = scan(&[
+        (
+            "base/builtin/builtin.odin",
+            "package builtin\n\nraw_data :: proc(t: $T) -> rawptr\nlen :: proc(a: A) -> int ---\n",
+        ),
+        ("lib/l.odin", "package lib\n\nstart :: proc() {}\n"),
+        (
+            "app/main.odin",
+            "package main\n\nimport \"../lib\"\n\nops :: default_ops\ndefault_ops :: Ops{run = impl}\nOps :: struct { run: proc() }\napi :: lib.table\nimpl :: proc() {}\nrun :: proc() {}\n\nmain :: proc() {\n\tops.run()\n\tapi.start()\n\traw_data(x)\n}\n",
+        ),
+    ]);
+    let main = find_node(&graph, "app/main.odin", "main");
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, main),
+        [
+            // Calls through the value behind an alias are not calls of a package member.
+            ("ext::.run", Confidence::External),
+            ("ext::.start", Confidence::External),
+            // The compiler's procedures are declared without a body or `---`.
+            (
+                id("base/builtin/builtin.odin", "raw_data"),
+                Confidence::Exact
+            ),
+        ]
+    );
+}
+
+#[test]
+fn alias_chains_are_followed_shortest_first_and_file_private_stays_in_its_file() {
+    let (_dir, graph) = scan(&[
+        (
+            "a/main.odin",
+            "package main\n\nwhen A { f :: t } else { f :: a1 }\na1 :: a2\na2 :: t\nt :: u\nu :: real\nreal :: proc() {}\nmain :: proc() { f(); len(x); shown() }\n",
+        ),
+        (
+            "a/priv.odin",
+            "package main\n\n@(private=\"file\")\nlen :: proc(x: int) -> int { return x }\n\n@(private=\"file\")\nshown :: proc() { len(1) }\n",
+        ),
+        ("a/tag.odin", "#+private file\npackage main\n\nhelper :: proc() {}\n"),
+        ("a/pkg.odin", "#+private file\npackage main\n\n@(private=\"package\")\nshared :: proc() {}\n"),
+        ("a/use.odin", "package main\n\nuse :: proc() { helper(); shared() }\n"),
+    ]);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    let main = find_node(&graph, "a/main.odin", "main");
+    assert_eq!(
+        edges_from(&graph, main),
+        [
+            (id("a/main.odin", "real"), Confidence::Exact),
+            ("ext::len", Confidence::External),
+            ("ext::shown", Confidence::External),
+        ]
+    );
+    // Inside its own file the private procedure is still visible.
+    let shown = find_node(&graph, "a/priv.odin", "shown");
+    assert_eq!(
+        edges_from(&graph, shown),
+        [(id("a/priv.odin", "len"), Confidence::Exact)]
+    );
+    let user = find_node(&graph, "a/use.odin", "use");
+    assert_eq!(
+        edges_from(&graph, user),
+        [
+            ("ext::helper", Confidence::External),
+            (id("a/pkg.odin", "shared"), Confidence::Exact)
+        ]
+    );
+}
+
+#[test]
+fn file_private_names_stay_out_of_alias_walks_and_foreign_blocks() {
+    let (_dir, graph) = scan(&[
+        ("p/a.odin", "package p\n\n@(private=\"file\")\nopen :: proc() {}\n\n@(private=`file`)\nown :: proc() {}\nown_alias :: own\nuse_a :: proc() { open(); own_alias() }\n"),
+        ("p/b.odin", "package p\n\nopen :: other\nother :: proc() {}\n\nforeign import env \"env\"\n@(private=\"file\")\nforeign env {\n\twrite :: proc(x: int) ---\n\tonly_b :: proc() ---\n}\n"),
+        ("p/w.odin", "package p\n\nwrite :: proc(x: int) {}\n"),
+        ("p/c.odin", "#+private file // only here\npackage p\n\ntagged :: proc() {}\nstart :: open\nuse_c :: proc() { start(); open(); write(1); only_b(); tagged() }\n"),
+        ("p/d.odin", "package p\n\nuse_d :: proc() { tagged() }\n"),
+    ]);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    let user = find_node(&graph, "p/c.odin", "use_c");
+    assert_eq!(
+        edges_from(&graph, user),
+        [
+            (id("p/b.odin", "other"), Confidence::Exact),
+            (id("p/b.odin", "other"), Confidence::Exact),
+            (id("p/w.odin", "write"), Confidence::Exact),
+            ("ext::only_b", Confidence::External),
+            (id("p/c.odin", "tagged"), Confidence::Exact),
+        ]
+    );
+    // An alias may name a private procedure of its own file.
+    let use_a = find_node(&graph, "p/a.odin", "use_a");
+    assert_eq!(
+        edges_from(&graph, use_a),
+        [
+            (id("p/a.odin", "open"), Confidence::Exact),
+            (id("p/a.odin", "own"), Confidence::Exact)
+        ]
+    );
+    let use_d = find_node(&graph, "p/d.odin", "use_d");
+    assert_eq!(
+        edges_from(&graph, use_d),
+        [("ext::tagged", Confidence::External)]
+    );
+}
