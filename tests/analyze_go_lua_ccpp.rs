@@ -1345,4 +1345,6 @@ func main() { cmd.Execute() }
         assert!(!node.is_entry_point, "{callee} has a caller");
         assert!(edges.iter().any(|(id, _)| *id == node.id), "{callee} edge");
     }
+    let main = find_node(&graph, "main.go", "main");
+    assert_eq!(graph.entry_points, [main.id.clone(), module.id.clone()]);
 }
