@@ -258,8 +258,10 @@ impl<'a> ExtractCtx<'a> {
         if !node.parent().is_some_and(|p| p.kind() == "class_body") {
             return false;
         }
+        // The JavaScript grammar's `field_definition` calls the name `property`.
         let (Some(name), Some(raw_val)) = (
-            prop_name(node, "name", self.source),
+            prop_name(node, "name", self.source)
+                .or_else(|| prop_name(node, "property", self.source)),
             node.child_by_field_name("value"),
         ) else {
             return false;

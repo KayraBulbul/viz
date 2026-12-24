@@ -1554,3 +1554,48 @@ runWalk(null);
         vec![(walk.id.as_str(), Confidence::Exact)]
     );
 }
+
+#[test]
+fn js_and_jsx_class_field_functions_are_methods() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.jsx"),
+        r#"
+class Btn extends React.Component {
+  handleClick = () => {
+    this.save();
+  };
+  save() {}
+  render() { return <button onClick={() => this.handleClick()} />; }
+}
+"#,
+    )
+    .expect("write a.jsx");
+    fs::write(
+        dir.path().join("b.js"),
+        "class Q { go = function () { this.stop(); }; static make = async () => {}; #hid = () => {}; stop() {} }\n",
+    )
+    .expect("write b.js");
+
+    let graph = scan_no_cache(&dir);
+
+    let handle = find_node(&graph, "a.jsx", "Btn.handleClick");
+    let save = find_node(&graph, "a.jsx", "Btn.save");
+    let render = find_node(&graph, "a.jsx", "Btn.render");
+    assert_eq!(
+        edges_from(&graph, &handle.id),
+        vec![(save.id.as_str(), Confidence::Exact)]
+    );
+    assert_eq!(
+        edges_from(&graph, &render.id),
+        vec![(handle.id.as_str(), Confidence::Exact)]
+    );
+    find_node(&graph, "b.js", "Q.make");
+    find_node(&graph, "b.js", "Q.#hid");
+    let go = find_node(&graph, "b.js", "Q.go");
+    let stop = find_node(&graph, "b.js", "Q.stop");
+    assert_eq!(
+        edges_from(&graph, &go.id),
+        vec![(stop.id.as_str(), Confidence::Exact)]
+    );
+}
