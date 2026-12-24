@@ -1331,6 +1331,30 @@ run_test("lsp-synthesized nodes never become fallback roots", function()
   cleanup_dir(tmp)
 end)
 
+run_test("lsp merge skips malformed items and keeps the rest", function()
+  local tmp = make_temp_dir("lsp_bad")
+  local f = tmp .. "/a.py"
+  vim.fn.writefile({ "def main():", "    f(); g()", "def f(): pass", "def g(): pass" }, f)
+  local function node(name, line)
+    return { id = name, name = name, qualified_name = name, kind = "function", file = "a.py", line = line, end_line = line, col = 1, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = tmp, files = {}, nodes = { node("main", 1), node("f", 3), node("g", 4) }, edges = {}, entry_points = {} })
+  local function rng(l, a) return { start = { line = l, character = a }, ["end"] = { line = l, character = a + 1 } } end
+  local function item(name, line) return { name = name, kind = 12, uri = vim.uri_from_fname(f), range = rng(line, 4), selectionRange = rng(line, 4) } end
+  local no_uri = item("f", 2)
+  no_uri.uri = nil
+  local merged = lsp.merge_edges(idx, idx.nodes_by_id.main, "outgoing", {
+    { to = no_uri, fromRanges = { rng(1, 4) } },
+    { to = { name = "f", kind = 12, uri = vim.uri_from_fname(f) }, fromRanges = { rng(1, 4) } },
+    { to = item("f", 2), fromRanges = { rng(1, 4), "bad" } },
+    { fromRanges = { rng(1, 4) } },
+    { to = item("g", 3), fromRanges = { rng(1, 9) } },
+  })
+  assert_eq(#merged, 1, "only the well-formed item is merged")
+  assert_eq({ merged[1].callee_id, merged[1].line, merged[1].col }, { "g", 2, 10 }, "g edge")
+  cleanup_dir(tmp)
+end)
+
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")

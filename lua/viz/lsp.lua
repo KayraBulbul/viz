@@ -539,7 +539,8 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
   local covered_calls = {}
   local item_key = mode == "incoming" and "from" or "to"
 
-  for _, call in ipairs(raw_calls) do
+  -- A malformed item (missing uri/range, wrong types) throws before it adds any edge and is skipped.
+  local function add_call(call)
     local target_node = match_or_create_node(index, call[item_key], mode, to_col)
     if target_node then
       local caller, callee = source_node, target_node
@@ -564,17 +565,31 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
         end
       end
 
-      lsp_targets[target_node.id] = true
-      local abs_file = index.root .. "/" .. call_file
-      local ranges = type(call.fromRanges) == "table" and call.fromRanges or {}
-      for _, rng in ipairs(ranges) do
-        add_edge(rng.start.line + 1, to_col(abs_file, rng.start))
-        covered_calls[call_file .. ":" .. (rng["end"].line + 1) .. ":" .. to_col(abs_file, rng["end"])] = true
+      local sites = {}
+      for _, rng in ipairs(type(call.fromRanges) == "table" and call.fromRanges or {}) do
+        local abs_file = index.root .. "/" .. call_file
+        sites[#sites + 1] = {
+          rng.start.line + 1,
+          to_col(abs_file, rng.start),
+          rng["end"].line + 1,
+          to_col(abs_file, rng["end"]),
+        }
       end
-      if #ranges == 0 then
-        add_edge((mode == "incoming" and target_node or source_node).line, 1)
+      if #sites == 0 then
+        sites[1] = { (mode == "incoming" and target_node or source_node).line, 1 }
+      end
+
+      lsp_targets[target_node.id] = true
+      for _, site in ipairs(sites) do
+        add_edge(site[1], site[2])
+        if site[3] then
+          covered_calls[call_file .. ":" .. site[3] .. ":" .. site[4]] = true
+        end
       end
     end
+  end
+  for _, call in ipairs(raw_calls) do
+    pcall(add_call, call)
   end
 
   if #lsp_edges == 0 then
