@@ -240,7 +240,8 @@ local function collect_filtered_roots(state, needle_lower)
   -- Nodes the language server added are in no list, so find them (and externals) by id.
   local rest = {}
   for id, node in pairs(index.nodes_by_id) do
-    local wanted = node.external and state.show_external or not node.external and id:find("^lsp::")
+    local lsp_added = id:find("^lsp::") or node.name == "<module>"
+    local wanted = node.external and state.show_external or not node.external and lsp_added
     if wanted and not seen[id] and node_matches_filter(node, needle_lower) then
       rest[#rest + 1] = node
     end

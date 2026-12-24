@@ -1328,6 +1328,14 @@ run_test("lsp-synthesized nodes never become fallback roots", function()
   assert_eq(tree_mod.get_root_ids(state), before, "root list unchanged by LSP-synthesized nodes")
   tree_mod.set_filter(state, "klass")
   assert_eq(tree_mod.get_root_ids(state), { "lsp::a.py::Klass:5" }, "the project filter still finds them")
+  -- A module item for a file the scan has no nodes in becomes that file's `<module>` node.
+  vim.fn.writefile({ "x()" }, tmp .. "/z.py")
+  local top = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 0 } }
+  lsp.merge_edges(idx, idx.nodes_by_id.y, "incoming", {
+    { from = { name = "z.py", kind = 2, uri = vim.uri_from_fname(tmp .. "/z.py"), range = top, selectionRange = top }, fromRanges = {} },
+  })
+  tree_mod.set_filter(state, "z.py")
+  assert_eq(tree_mod.get_root_ids(state), { "z.py::<module>:1" }, "including module nodes the server added")
   cleanup_dir(tmp)
 end)
 
