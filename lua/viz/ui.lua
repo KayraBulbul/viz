@@ -416,7 +416,11 @@ function M.close()
   pcall(vim.api.nvim_win_close, s.tree_win, true)
   pcall(vim.api.nvim_buf_delete, s.preview_buf, { force = true })
   pcall(vim.api.nvim_buf_delete, s.tree_buf, { force = true })
-  pcall(vim.api.nvim_set_current_win, s.origin_win)
+  -- Set the origin as its own tab's current window, without switching tabs: opening a modal in
+  -- another tab must not pull the user back.
+  pcall(function()
+    vim.api.nvim_tabpage_set_win(vim.api.nvim_win_get_tabpage(s.origin_win), s.origin_win)
+  end)
 end
 
 local function find_jump_window(s)
