@@ -463,11 +463,7 @@ impl<'a> ExtractCtx<'a> {
 
         // Export by reference inside returned/owned table:
         // `return { a = a }`, `M.n = { r = require("x"), f = require("x").go, g = impl.g }`.
-        if self.try_record_lua_table_export_ref(&owner, &name, val) {
-            return true;
-        }
-
-        false
+        self.try_record_lua_table_export_ref(&owner, &name, val)
     }
 
     fn try_record_lua_table_export_ref(&mut self, owner: &str, field: &str, val: Node<'a>) -> bool {
