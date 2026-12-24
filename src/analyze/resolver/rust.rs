@@ -17,7 +17,8 @@ struct Tally {
 
 /// The name a resolution is looking for, how many re-export hops deep it is, and the
 /// `(file, scope, key)` searches already started. A hop that revisits a key finds nothing,
-/// which makes a deeper result depend on `visited`, so memo caches may only be read at depth 0.
+/// which makes a deeper result depend on `visited`, so memo caches of such results may only be
+/// read at depth 0.
 struct Lookup<'a> {
     name: &'a str,
     depth: usize,
