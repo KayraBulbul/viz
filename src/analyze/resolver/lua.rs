@@ -1,5 +1,5 @@
 use super::*;
-use crate::analyze::join_dot;
+use crate::analyze::{join_dot, path_heads};
 
 /// Lua and Neovim standard library tables, sorted.
 #[rustfmt::skip]
@@ -78,60 +78,55 @@ impl<'a> ResolverCtx<'a> {
 
     /// The functions `path` (`f`, `M.sub.f`) names in file `fidx`: defined under that name, or
     /// bound to it by reference (`M.f = f`, `M.sub = require("sub")`, `local f = require("m").f`).
-    /// `via` is the binding in the same file that leads to `path`; without one, `path` is a part
-    /// of what the file returns.
+    /// `binding` is the one its first name refers to.
     fn resolve_lua_path(
-        &self,
-        fidx: usize,
-        path: &str,
-        via: Option<&RawImport>,
-        walk: &mut LuaWalk,
-    ) -> Vec<usize> {
-        let binding = via.map_or(0, |imp| imp.target);
-        if !walk.visited.insert((fidx, binding, path.to_string())) {
-            return Vec::new();
-        }
-        let mut hits: Vec<usize> = match path.rsplit_once('.') {
-            Some((table, name)) => self.methods_in(fidx, name, table).collect(),
-            None => self.package_level_named(fidx, path).collect(),
-        };
-        let is_later =
-            |&i: &usize| via.is_some_and(|imp| imp.later.contains(&self.indexed[i].start_byte));
-        if let Some(read) = via.filter(|imp| imp.imported_name.as_deref() == Some(path)) {
-            // `local open = m.open` is not the `m.open = function() open() end` that follows,
-            // and one set by another function may not have been there yet.
-            hits.retain(|i| !is_later(i));
-            walk.uncertain |= hits.iter().any(|&i| {
-                let parent = self.indexed[i].lexical_parent_range;
-                parent.is_some_and(|(start, end)| !(start..end).contains(&read.later.start))
-            });
-        }
-        // The table of a later definition may have replaced the one that was read.
-        let also_bound = self.file_indexes[fidx]
-            .lua_bindings
-            .contains_key(&(binding, path));
-        if hits.is_empty() || also_bound || hits.iter().any(is_later) {
-            hits.extend(self.resolve_lua_bindings(fidx, path, binding, walk));
-        }
-        hits
-    }
-
-    /// The functions that `path` leads to through what file `fidx` binds by reference.
-    fn resolve_lua_bindings(
         &self,
         fidx: usize,
         path: &str,
         binding: usize,
         walk: &mut LuaWalk,
     ) -> Vec<usize> {
+        if !walk.visited.insert((fidx, binding, path.to_string())) {
+            return Vec::new();
+        }
+        // Leaves room for the original of a function that is replaced many times.
+        let max = MAX_HEURISTIC_TARGETS - 1;
+        let mut hits: Vec<usize> = match path.rsplit_once('.') {
+            Some((table, name)) => self.methods_in(fidx, name, table).take(max).collect(),
+            None => self.package_level_named(fidx, path).take(max).collect(),
+        };
+        // `path` may be what came with a bound table or what this file sets there, depending on
+        // when it is read: `local open = m.open`, then `m.open = function() open() end`.
+        let bound = self.lua_bindings_of(fidx, path, binding);
+        walk.uncertain |= !hits.is_empty() && !bound.is_empty();
+        hits.extend(self.follow_lua_bindings(fidx, bound, walk));
+        hits
+    }
+
+    /// What file `fidx` binds `path` itself or a table on the way to it to, by reference, and
+    /// the rest of the path.
+    fn lua_bindings_of<'p>(
+        &self,
+        fidx: usize,
+        path: &'p str,
+        binding: usize,
+    ) -> Vec<(&'a RawImport, &'p str)> {
+        let bindings = &self.file_indexes[fidx].lua_bindings;
+        path_heads(path)
+            .flat_map(|(head, rest)| {
+                let imports = bindings.get(&(binding, head)).into_iter().flatten();
+                imports.map(move |&imp| (imp, rest))
+            })
+            .collect()
+    }
+
+    fn follow_lua_bindings(
+        &self,
+        fidx: usize,
+        bound: Vec<(&RawImport, &str)>,
+        walk: &mut LuaWalk,
+    ) -> Vec<usize> {
         let mut hits = Vec::new();
-        // `path` itself or a table on the way to it may be bound.
-        let ends = path.match_indices('.').map(|(dot, _)| dot);
-        let names = ends.chain([path.len()]).map(|end| path.split_at(end));
-        let bound = names.flat_map(|(name, rest)| {
-            let imports = self.file_indexes[fidx].lua_bindings.get(&(binding, name));
-            imports.into_iter().flatten().map(move |imp| (*imp, rest))
-        });
         for (imp, rest) in bound {
             if walk.visited.len() >= MAX_LUA_STEPS {
                 break;
@@ -140,7 +135,7 @@ impl<'a> ResolverCtx<'a> {
             let target = join_dot(bound_to, rest.trim_start_matches('.'));
             let known = hits.len();
             if imp.source_hint.is_empty() {
-                hits.extend(self.resolve_lua_path(fidx, &target, Some(imp), walk));
+                hits.extend(self.resolve_lua_path(fidx, &target, imp.target, walk));
             } else {
                 let modules = self.files_matching_lua_import(fidx, &imp.source_hint);
                 walk.scan.external |= modules.is_empty();
@@ -157,7 +152,7 @@ impl<'a> ResolverCtx<'a> {
     /// The functions `path` names in what `require` returns for file `fidx` (empty for that value
     /// itself), falling back to the global functions the file defines.
     fn resolve_lua_module_path(&self, fidx: usize, path: &str, walk: &mut LuaWalk) -> Vec<usize> {
-        let mut hits = self.resolve_lua_path(fidx, &join_dot("default", path), None, walk);
+        let mut hits = self.resolve_lua_path(fidx, &join_dot("default", path), 0, walk);
         if hits.is_empty() {
             let globals = self.package_level_named(fidx, path);
             hits.extend(globals.filter(|&i| self.indexed[i].is_exported));
@@ -176,7 +171,8 @@ impl<'a> ResolverCtx<'a> {
             return lookup.clone();
         }
         let mut walk = LuaWalk::default();
-        let hits = self.resolve_lua_bindings(file_idx, &key.2, call.binding, &mut walk);
+        let bound = self.lua_bindings_of(file_idx, &key.2, call.binding);
+        let hits = self.follow_lua_bindings(file_idx, bound, &mut walk);
         walk.scan.exact.extend(hits);
         let uncertain = walk.uncertain || walk.scan.external;
         let mut lookup = walk.scan.finish();

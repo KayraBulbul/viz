@@ -70,9 +70,6 @@ pub struct RawImport {
     pub target: usize,
     /// Lua: the name may hold something else as well.
     pub uncertain: bool,
-    /// Lua: from here to the end of the enclosing function; the value was read before what is
-    /// defined there.
-    pub later: std::ops::Range<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -810,6 +807,13 @@ pub(crate) fn qualify(scopes: &[String], sep: &str, name: &str) -> String {
     }
     let start = scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
     format!("{}{sep}{name}", scopes[start..].join(sep))
+}
+
+/// The dotted `path` and each path on the way to it, with what follows it: `a` and `.b`, `a.b`
+/// and nothing.
+pub(crate) fn path_heads(path: &str) -> impl Iterator<Item = (&str, &str)> {
+    let dots = path.match_indices('.').map(|(dot, _)| dot);
+    dots.chain([path.len()]).map(|end| path.split_at(end))
 }
 
 /// The dotted path `a.b`, or just the other one when either is empty.

@@ -1971,53 +1971,70 @@ return { clear = clear }
     );
 }
 
+/// Checks what each `main.lua` calls, next to a module `t` with a function `f`.
+fn assert_lua_calls(cases: &[(&str, &[(String, Confidence)])]) {
+    let module = "local M = {}\nfunction M.f() end\nreturn M\n";
+    for (source, expected) in cases {
+        let callees = lua_callees(&[("t.lua", module), ("main.lua", source)], "main.lua");
+        assert_eq!(callees, *expected, "{source}");
+    }
+}
+
 #[test]
-fn lua_saved_originals_are_not_the_functions_that_replace_them() {
-    let files = [
+fn lua_saved_functions_that_the_file_also_sets_are_guesses() {
+    let original = || heuristic("t.lua::M.f:2");
+    assert_lua_calls(&[
+        // The override calls the original.
         (
-            "t.lua",
-            "local M = { sub = {} }\nfunction M.f() end\nfunction M.sub.f() end\nreturn M\n",
+            "local t = require('t')\nlocal f = t.f\nt.f = function() f() end\n",
+            &[heuristic("main.lua::t.f:3"), original()],
         ),
         (
-            "main.lua",
-            r#"local t = require("t")
-local M = {}
-M.keep = t.f
-local original = t.f
-t.f = function() M.keep() original() end
-local a = vim.foo
-vim.foo = function() a() end
-local b = vim.bar
-vim.bar = function() b() end
-M._get = vim.get
-function M.setup() vim.get = function() M._get() end end
-function M.patch() vim.late = function() M.late() end end
-M.late = vim.late
-local sub = t.sub
-t.sub = { f = function() sub.f() end }
-local own = {}
-M.own = own
-function own.f() end
-M.own.f()
-"#,
+            "local t = require('t')\nlocal M = {}\nM.keep = t.f\nt.f = function() M.keep() end\n",
+            &[heuristic("main.lua::t.f:4"), original()],
         ),
-    ];
-    assert_eq!(
-        lua_callees(&files, "main.lua"),
-        [
-            exact("t.lua::M.f:2"),
-            exact("t.lua::M.f:2"),
-            external("a"),
-            external("b"),
-            external("._get"),
-            // `patch` may or may not have run by then.
-            heuristic("main.lua::M.patch.vim.late:12"),
-            // `sub.f` was read from the table that was replaced, but could be added to it too.
-            heuristic("main.lua::t.sub.f:15"),
-            heuristic("t.lua::M.sub.f:3"),
-            exact("main.lua::own.f:18"),
-        ]
-    );
+        // Saved by a function that runs before the override further down.
+        (
+            "local t = require('t')\nlocal f\nlocal function init() f = t.f end\nt.f = function() f() end\n",
+            &[heuristic("main.lua::t.f:4"), original()],
+        ),
+        // Read again after the override.
+        (
+            "local t = require('t')\nlocal f = t.f\nt.f = function() end\nf = t.f\nf()\n",
+            &[heuristic("main.lua::t.f:3"), original()],
+        ),
+        // Overridden on a condition, or by a function that may not have run.
+        (
+            "local t = require('t')\nif X then t.f = function() end end\nlocal f = t.f\nf()\n",
+            &[heuristic("main.lua::t.f:2"), original()],
+        ),
+        (
+            "local t = require('t')\nfunction X() t.f = function() end end\nlocal f = t.f\nf()\n",
+            &[heuristic("main.lua::X.t.f:2"), original()],
+        ),
+        // The original is not in the project.
+        (
+            "local f = vim.f\nvim.f = function() f() end\n",
+            &[external("f")],
+        ),
+        (
+            "local M = {}\nM.f = vim.f\nvim.f = function() M.f() end\n",
+            &[heuristic("main.lua::vim.f:3")],
+        ),
+        (
+            "local M = {}\nM.sub = X.sub()\nlocal sub = M.sub\nM.sub = { f = function() sub.f() end }\n",
+            &[external(".sub"), heuristic("main.lua::M.sub.f:4")],
+        ),
+        (
+            "local t = require('t')\nt.f = X(t.f)\nlocal f = t.f\nf()\n",
+            &[external("X"), original()],
+        ),
+        // Nothing but this file sets `M.f`.
+        (
+            "local M = {}\nlocal alias = M\nfunction M.f() end\nlocal f = M.f\nf()\nalias.f()\n",
+            &[exact("main.lua::M.f:3"), exact("main.lua::M.f:3")],
+        ),
+    ]);
 }
 
 #[test]
