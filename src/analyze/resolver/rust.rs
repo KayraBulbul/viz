@@ -161,9 +161,7 @@ impl Target<'_> {
     fn is_defined_in(self, info: &IndexedNode, scope: &str) -> bool {
         info.module_scope == scope
             && match self {
-                Target::Function => {
-                    info.kind != SymbolKind::Method && info.lexical_parent_range.is_none()
-                }
+                Target::Function => info.is_package_level(),
                 Target::Method(type_name) => info.container.as_deref() == Some(type_name),
             }
     }
@@ -184,9 +182,8 @@ impl Target<'_> {
 
     /// Whether a candidate can be reached through a glob import of its file's module.
     fn is_top_level(self, info: &IndexedNode) -> bool {
-        self.admits(info)
-            && info.module_scope.is_empty()
-            && (matches!(self, Target::Method(_)) || info.lexical_parent_range.is_none())
+        info.module_scope.is_empty()
+            && (matches!(self, Target::Method(_)) || info.is_package_level())
     }
 
     /// The module path and name to resolve when following the named import `imp`.
@@ -1501,11 +1498,7 @@ impl<'a> ResolverCtx<'a> {
         let file = &self.files[fidx];
         // Local type/trait/function definitions in this scope take precedence over external imports
         // (e.g. `use std::env; fn env() {}`, or a local `struct`/`trait` paired with a derive macro).
-        let defines_type = file
-            .defined_types
-            .get(scope)
-            .is_some_and(|types| types.contains(sym));
-        if defines_type
+        if declares_type_in(file, scope, sym)
             || self
                 .named_in(fidx, sym)
                 .iter()
@@ -1604,11 +1597,7 @@ pub(super) fn find_rust_type_home_scope(
     std::iter::successors(Some(caller_mod_scope), |scope| {
         (!scope.is_empty()).then(|| scope.rsplit_once("::").map_or("", |(parent, _)| parent))
     })
-    .find(|&scope| {
-        file.defined_types
-            .get(scope)
-            .is_some_and(|types| types.contains(container))
-    })
+    .find(|&scope| declares_type_in(file, scope, container))
     .map(str::to_string)
 }
 
