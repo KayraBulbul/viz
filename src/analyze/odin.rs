@@ -1,8 +1,9 @@
 use crate::analyze::{
     format_signature, named_child_of_kind, named_children, qualify, text, ExtractedFile,
-    LanguageExtractor, RawDef,
+    LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::Language;
+use std::collections::HashMap;
 use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct OdinExtractor;
@@ -21,6 +22,7 @@ impl LanguageExtractor for OdinExtractor {
             stack: vec![Walk::Enter(root)],
             scopes: Vec::new(),
             fn_ranges: Vec::new(),
+            receivers: HashMap::new(),
         };
         while let Some(event) = ctx.stack.pop() {
             match event {
@@ -53,6 +55,8 @@ struct ExtractCtx<'a> {
     scopes: Vec<String>,
     /// Byte ranges of the enclosing procedure bodies, named or anonymous.
     fn_ranges: Vec<(usize, usize)>,
+    /// Receivers of the calls not visited yet, by call node id.
+    receivers: HashMap<usize, Node<'a>>,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -82,14 +86,42 @@ impl<'a> ExtractCtx<'a> {
                 self.out.package_name = name.filter(|n| !n.is_empty()).map(str::to_string);
                 return;
             }
+            "import_declaration" => return self.record_import(node),
             "procedure_declaration" => return self.handle_proc_decl(node),
             "overloaded_procedure_declaration" => return self.handle_proc_group(node),
             // `f := proc() {...}`: file scope is a variable declaration, a body an assignment.
             "variable_declaration" | "assignment_statement" if self.handle_proc_var(node) => return,
             "procedure" => return self.enter_fn(node),
+            "call_expression" => self.record_call(node),
+            "member_expression" | "selector_call_expression" => self.note_receiver(node),
             _ => {}
         }
         self.push_children(node);
+    }
+
+    fn record_import(&mut self, node: Node<'a>) {
+        // `foreign import lib "system:foo"` links a library; it binds no package name.
+        if node.child(0).is_some_and(|c| c.kind() == "foreign") {
+            return;
+        }
+        let Some(path) =
+            named_child_of_kind(node, "string").map(|s| text(s, self.source).trim_matches('"'))
+        else {
+            return;
+        };
+        let alias = node
+            .child_by_field_name("alias")
+            .map(|a| text(a, self.source));
+        let name = alias.unwrap_or_else(|| path.rsplit(['/', ':']).next().unwrap_or(path));
+        if name == "_" || !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            return;
+        }
+        self.out.imports.push(RawImport {
+            local_name: name.to_string(),
+            source_hint: path.to_string(),
+            is_aliased: alias.is_some(),
+            ..Default::default()
+        });
     }
 
     /// `name :: proc(...) {...}`, including bodiless `name :: proc(...) ---` in foreign blocks.
@@ -136,12 +168,22 @@ impl<'a> ExtractCtx<'a> {
         self.scopes.push(text(name_node, self.source).to_string());
     }
 
-    /// `add :: proc{add_int, add_float}`: a group is a node of its own.
+    /// `add :: proc{add_int, add_float}`: a node whose calls are its members.
     fn handle_proc_group(&mut self, node: Node<'a>) {
         let Some(name_node) = named_child_of_kind(node, "identifier") else {
             return self.push_children(node);
         };
         self.push_def(node, name_node, node.end_byte(), false);
+        for member in named_children(node)
+            .into_iter()
+            .filter(|c| c.id() != name_node.id() && c.kind() != "attributes")
+        {
+            match member.kind() {
+                "identifier" => self.push_call(member, member, None, false),
+                "member_expression" => self.record_member_call(member),
+                _ => {}
+            }
+        }
     }
 
     fn push_def(&mut self, decl: Node<'a>, name_node: Node<'a>, header_end: usize, is_main: bool) {
@@ -175,9 +217,115 @@ impl<'a> ExtractCtx<'a> {
             .flat_map(named_children)
             .any(|a| a.kind() == "identifier" && text(a, self.source) == "private")
     }
+
+    fn record_call(&mut self, node: Node<'a>) {
+        // `#force_inline f(x)` has the tag as a first `function` child.
+        let Some(func) = node
+            .children_by_field_name("function", &mut self.cursor)
+            .last()
+            .filter(|f| f.kind() == "identifier")
+        else {
+            return;
+        };
+        let name = text(func, self.source);
+        let receiver = self.receivers.remove(&node.id());
+        if let Some(receiver) = receiver {
+            let qualifier = self.qualifier(receiver);
+            self.push_call(node, func, qualifier, true);
+        } else if !is_builtin_type(name) {
+            // Conversions such as `u32(x)` are not calls.
+            self.push_call(node, func, None, false);
+        }
+    }
+
+    /// `pkg.f(x)` is `member_expression(pkg, call_expression(f))` and `obj->f(x)` is
+    /// `selector_call_expression(obj, call_expression(f))`. A node's parent is found by walking
+    /// down from the root, so the receiver is handed to the call from here instead.
+    fn note_receiver(&mut self, node: Node<'a>) {
+        let last = (node.named_child_count() as u32).checked_sub(1);
+        let call = last.and_then(|i| node.named_child(i));
+        let receiver = last.and_then(|i| node.named_child(i.checked_sub(1)?));
+        if let (Some(call), Some(receiver)) = (call, receiver) {
+            if call.kind() == "call_expression" {
+                self.receivers.insert(call.id(), receiver);
+            }
+        }
+    }
+
+    /// `m.other` inside a proc group.
+    fn record_member_call(&mut self, member: Node<'a>) {
+        let (Some(recv), Some(name)) = (
+            member.named_child(0),
+            member.named_child(1).filter(|n| n.kind() == "identifier"),
+        ) else {
+            return;
+        };
+        let qualifier = self.qualifier(recv);
+        self.push_call(member, name, qualifier, true);
+    }
+
+    /// `a.b.c` from a left-nested chain of `member_expression`s; `None` for anything else.
+    fn qualifier(&self, mut node: Node<'_>) -> Option<String> {
+        let mut segs: Vec<&str> = Vec::new();
+        for _ in 0..32 {
+            match node.kind() {
+                "identifier" => {
+                    segs.push(text(node, self.source));
+                    segs.reverse();
+                    return Some(segs.join("."));
+                }
+                "member_expression" if node.named_child_count() == 2 => {
+                    let field = node.named_child(1).filter(|f| f.kind() == "identifier")?;
+                    segs.push(text(field, self.source));
+                    node = node.named_child(0)?;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// `name_node` is the callee's name: it gives both `callee_name` and the call position.
+    fn push_call(
+        &mut self,
+        call: Node<'a>,
+        name_node: Node<'a>,
+        qualifier: Option<String>,
+        is_method_call: bool,
+    ) {
+        let callee_name = text(name_node, self.source);
+        let raw_target = match (&qualifier, is_method_call) {
+            (Some(q), _) => format!("{q}.{callee_name}"),
+            (None, true) => format!(".{callee_name}"),
+            (None, false) => callee_name.to_string(),
+        };
+        self.out.calls.push(RawCall::new(
+            name_node,
+            call.start_byte(),
+            callee_name.to_string(),
+            qualifier,
+            raw_target,
+            is_method_call,
+        ));
+    }
 }
 
 fn child_where<'t>(node: Node<'t>, kind: impl Fn(&str) -> bool) -> Option<Node<'t>> {
     node.named_children(&mut node.walk())
         .find(|c| kind(c.kind()))
+}
+
+/// Built-in types, whose `T(x)` calls are conversions: `u32`, `f64le`, `cstring`, `rawptr`...
+fn is_builtin_type(name: &str) -> bool {
+    let name = name
+        .strip_suffix("le")
+        .or(name.strip_suffix("be"))
+        .unwrap_or(name);
+    #[rustfmt::skip]
+    let builtin = matches!(name,
+        "bool" | "b8" | "b16" | "b32" | "b64" | "byte" | "i8" | "i16" | "i32" | "i64" | "i128"
+        | "u8" | "u16" | "u32" | "u64" | "u128" | "f16" | "f32" | "f64" | "int" | "uint"
+        | "uintptr" | "rune" | "string" | "cstring" | "string16" | "cstring16" | "rawptr" | "typeid" | "any" | "complex32"
+        | "complex64" | "complex128" | "quaternion64" | "quaternion128" | "quaternion256");
+    builtin
 }
