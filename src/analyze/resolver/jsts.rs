@@ -572,6 +572,16 @@ impl<'a> ResolverCtx<'a> {
     ) -> Vec<usize> {
         self.import_targets(importing_fidx, file, imp).into_owned()
     }
+
+    pub(super) fn jsts_exported_symbol(&self, file_idx: usize, name: &str) -> Option<Vec<usize>> {
+        let mut visited = HashSet::new();
+        let found =
+            self.resolve_jsts_symbol_in_file(file_idx, name, false, false, false, 0, &mut visited);
+        match found {
+            PyLookup::Found(hits) => Some(hits),
+            _ => None,
+        }
+    }
 }
 
 const JSTS_EXTENSIONS: [&str; 8] = [".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs"];

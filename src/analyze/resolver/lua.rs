@@ -249,6 +249,26 @@ impl<'a> ResolverCtx<'a> {
 
         scan.finish()
     }
+
+    /// `M.f = local_fn` style aliases: the functions `qual.callee_name` points at in this file.
+    pub(super) fn lua_local_aliases(
+        &self,
+        file_idx: usize,
+        qual: &str,
+        callee_name: &str,
+    ) -> Vec<usize> {
+        let aliases = self.files[file_idx].imports.iter().filter(|imp| {
+            let alias = imp
+                .local_name
+                .strip_prefix(qual)
+                .and_then(|r| r.strip_prefix('.'));
+            imp.is_reexport && imp.source_hint.is_empty() && alias == Some(callee_name)
+        });
+        let targets = aliases.filter_map(|imp| imp.imported_name.as_deref());
+        targets
+            .flat_map(|target| self.package_level_named(file_idx, target))
+            .collect()
+    }
 }
 
 /// A `require(spec)` to follow, and the member (under a table path) to look up in what it loads.

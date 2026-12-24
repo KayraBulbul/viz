@@ -126,6 +126,50 @@ impl<'a> ResolverCtx<'a> {
 
         scan.finish()
     }
+
+    /// Methods of `container` declared in other files of the same Go package.
+    pub(super) fn go_sibling_methods(&self, site: &CallSite, container: &str) -> Vec<usize> {
+        let name = site.call.callee_name.as_str();
+        let others = self
+            .go_package_files(site.file)
+            .iter()
+            .filter(|&&f| f != site.file_idx);
+        others
+            .flat_map(|&f| self.methods_in(f, name, container))
+            .collect()
+    }
+
+    pub(super) fn enqueue_go_base(
+        &self,
+        src_fidx: usize,
+        expr: &str,
+        queue: &mut Vec<(usize, String)>,
+    ) {
+        let src_file = &self.files[src_fidx];
+        let Some((pkg_alias, base_cls)) = expr.rsplit_once('.') else {
+            for &f in self.go_package_files(src_file) {
+                if self.file_has_class(f, expr) {
+                    queue.push((f, expr.to_string()));
+                }
+            }
+            return;
+        };
+        for imp in src_file
+            .imports
+            .iter()
+            .filter(|imp| imp.kind == ImportKind::Module)
+        {
+            let targets = self
+                .go_import_matches_alias(imp, pkg_alias)
+                .unwrap_or_default();
+            for target in targets
+                .into_iter()
+                .filter(|&t| self.file_has_class(t, base_cls))
+            {
+                queue.push((target, base_cls.to_string()));
+            }
+        }
+    }
 }
 
 fn is_go_stdlib_import(path: &str) -> bool {

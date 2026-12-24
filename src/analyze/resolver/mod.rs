@@ -1054,58 +1054,6 @@ impl<'a> ResolverCtx<'a> {
         }
     }
 
-    /// Explicit global-scope call (`::reset()`, `::close(fd)`, `::W(1)`): skips class members and
-    /// enclosing namespaces and searches only global free functions and global constructors.
-    fn resolve_ccpp_global_call(&self, site: &CallSite) -> Resolution {
-        let (call, file_idx) = (site.call, site.file_idx);
-        let name = call.callee_name.as_str();
-        let reachable = self.ccpp_included_files(file_idx);
-        if !call.is_constructor_call {
-            if let Some(found) = exact(self.same_file_in_exact_scope(file_idx, call, "")) {
-                return found;
-            }
-            let header_fns = reachable
-                .iter()
-                .flat_map(|&f| self.package_level_named(f, name));
-            let header_fns = header_fns.filter(|&i| {
-                let info = &self.indexed[i];
-                info.is_exported && info.module_scope.is_empty()
-            });
-            if let Some(found) = exact(header_fns.collect()) {
-                return found;
-            }
-        }
-        // Global-scope constructor (`::W(1)` or `new ::W(1)`) in this file or its headers.
-        let ctors = std::iter::once(file_idx).chain(reachable.iter().copied());
-        let ctors = ctors.flat_map(|f| self.methods_in(f, name, name).map(move |i| (f, i)));
-        let ctors = ctors.filter(|&(f, i)| {
-            let info = &self.indexed[i];
-            info.module_scope.is_empty() && (info.is_exported || f == file_idx)
-        });
-        if let Some(found) = exact(ctors.map(|(_, i)| i).collect()) {
-            return found;
-        }
-        // Heuristic fallback for global definitions declared in a header whose `.cpp`
-        // implementation isn't directly paired (`::engine_reset()`).
-        if !is_c_stdlib_fn(name) {
-            let globals = self.named(LanguageFamily::CCpp, name).iter().copied();
-            let hits = capped_heuristic(globals.filter(|&i| {
-                let info = &self.indexed[i];
-                let is_ctor = info.is_method_of(name);
-                let wanted =
-                    is_ctor || (!call.is_constructor_call && info.kind != SymbolKind::Method);
-                wanted
-                    && info.is_exported
-                    && info.lexical_parent_range.is_none()
-                    && info.module_scope.is_empty()
-            }));
-            if let Some(found) = heuristic(hits) {
-                return found;
-            }
-        }
-        external_import()
-    }
-
     /// Definitions reachable without an import: lexical scope, class members, same package.
     fn resolve_in_same_file(&self, site: &CallSite) -> Option<Resolution> {
         let call = site.call;
@@ -1341,18 +1289,6 @@ impl<'a> ResolverCtx<'a> {
         )
     }
 
-    /// Methods of `container` declared in other files of the same Go package.
-    fn go_sibling_methods(&self, site: &CallSite, container: &str) -> Vec<usize> {
-        let name = site.call.callee_name.as_str();
-        let others = self
-            .go_package_files(site.file)
-            .iter()
-            .filter(|&&f| f != site.file_idx);
-        others
-            .flat_map(|&f| self.methods_in(f, name, container))
-            .collect()
-    }
-
     /// Rust: other inline modules of the same file, then split `impl` blocks of the same crate.
     fn rust_self_call_in_container(
         &self,
@@ -1406,16 +1342,6 @@ impl<'a> ResolverCtx<'a> {
             self.resolve_in_bases(site.file_idx, site.family, container, name),
             Confidence::Exact,
         )
-    }
-
-    fn jsts_exported_symbol(&self, file_idx: usize, name: &str) -> Option<Vec<usize>> {
-        let mut visited = HashSet::new();
-        let found =
-            self.resolve_jsts_symbol_in_file(file_idx, name, false, false, false, 0, &mut visited);
-        match found {
-            PyLookup::Found(hits) => Some(hits),
-            _ => None,
-        }
     }
 
     /// Methods called `method_name` on the base classes of `start_class` (nearest definitions only).
@@ -1493,33 +1419,6 @@ impl<'a> ResolverCtx<'a> {
                     }
                     _ => self.enqueue_imported_base(src_fidx, family, class_name, expr, queue),
                 }
-            }
-        }
-    }
-
-    fn enqueue_go_base(&self, src_fidx: usize, expr: &str, queue: &mut Vec<(usize, String)>) {
-        let src_file = &self.files[src_fidx];
-        let Some((pkg_alias, base_cls)) = expr.rsplit_once('.') else {
-            for &f in self.go_package_files(src_file) {
-                if self.file_has_class(f, expr) {
-                    queue.push((f, expr.to_string()));
-                }
-            }
-            return;
-        };
-        for imp in src_file
-            .imports
-            .iter()
-            .filter(|imp| imp.kind == ImportKind::Module)
-        {
-            let targets = self
-                .go_import_matches_alias(imp, pkg_alias)
-                .unwrap_or_default();
-            for target in targets
-                .into_iter()
-                .filter(|&t| self.file_has_class(t, base_cls))
-            {
-                queue.push((target, base_cls.to_string()));
             }
         }
     }
@@ -1729,18 +1628,7 @@ impl<'a> ResolverCtx<'a> {
             return direct;
         }
         if family == LanguageFamily::Lua {
-            // `M.f = local_fn` style aliases: `qual.callee_name` points at a local function.
-            let aliases = self.files[file_idx].imports.iter().filter(|imp| {
-                let alias = imp
-                    .local_name
-                    .strip_prefix(qual)
-                    .and_then(|r| r.strip_prefix('.'));
-                imp.is_reexport && imp.source_hint.is_empty() && alias == Some(callee_name)
-            });
-            let targets = aliases.filter_map(|imp| imp.imported_name.as_deref());
-            let aliased: Vec<usize> = targets
-                .flat_map(|target| self.package_level_named(file_idx, target))
-                .collect();
+            let aliased = self.lua_local_aliases(file_idx, qual, callee_name);
             if !aliased.is_empty() {
                 return aliased;
             }
