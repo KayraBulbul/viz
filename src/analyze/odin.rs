@@ -106,7 +106,7 @@ impl<'a> ExtractCtx<'a> {
             | "struct_declaration"
             | "union_declaration" => {
                 if let Some(name) = named_child_of_kind(node, "identifier") {
-                    self.define_type(name);
+                    self.declare_type(name);
                 }
             }
             // `#+private` and `#+private file` hide everything the file declares.
@@ -166,14 +166,15 @@ impl<'a> ExtractCtx<'a> {
         // grammar may nest the body in the return type (`-> proc() {...}`), so look at the end.
         // `builtin` and `intrinsics` declare the compiler's procedures without `---`, and a
         // declaration cut off by a syntax error is a procedure that lost its body.
-        let text = text(node, self.source);
+        let decl_text = text(node, self.source);
         let compiler = matches!(
             self.out.package_name.as_deref(),
             Some("builtin" | "intrinsics")
         );
         let cut_off = node.has_error() || node.next_sibling().is_some_and(|n| n.is_error());
-        if !text.ends_with('}') && !text.ends_with("---") && !compiler && !cut_off {
-            self.define_type(name);
+        let has_body = decl_text.ends_with('}') || decl_text.ends_with("---");
+        if !has_body && !compiler && !cut_off {
+            self.declare_type(name);
             return self.push_children(node);
         }
         self.define_proc(node, name, proc_node);
@@ -200,7 +201,7 @@ impl<'a> ExtractCtx<'a> {
             return;
         };
         if child_where(node, |k| k.ends_with("type")).is_some() {
-            return self.define_type(name);
+            return self.declare_type(name);
         }
         let Some((_, value)) = name_and_value(node) else {
             return;
@@ -216,7 +217,7 @@ impl<'a> ExtractCtx<'a> {
         };
         match target {
             Some(("", target)) if is_builtin_type(text(target, self.source)) => {
-                self.define_type(name)
+                self.declare_type(name)
             }
             Some((pkg, target)) => self.out.imports.push(RawImport {
                 local_name: text(name, self.source).to_string(),
@@ -234,7 +235,7 @@ impl<'a> ExtractCtx<'a> {
     }
 
     /// Package-level types, so the resolver can tell `T(x)` conversions from calls.
-    fn define_type(&mut self, name: Node<'a>) {
+    fn declare_type(&mut self, name: Node<'a>) {
         if self.fn_ranges.is_empty() {
             define_type(&mut self.out.defined_types, "", text(name, self.source));
         }
@@ -313,17 +314,13 @@ impl<'a> ExtractCtx<'a> {
     /// `private` among the attributes of `decl`: `Some(Some("file"))` for `@(private="file")`.
     fn private_attribute(&self, decl: Node<'_>) -> Option<Option<&'a str>> {
         let attrs = decl.named_child(0).filter(|c| c.kind() == "attributes")?;
-        for attr in named_children(attrs) {
+        named_children(attrs).into_iter().find_map(|attr| {
             let parts = named_children(attr);
-            let at = parts
-                .iter()
-                .position(|a| a.kind() == "identifier" && text(*a, self.source) == "private");
-            if let Some(at) = at {
-                let value = parts.get(at + 1).filter(|v| v.kind() == "string");
-                return Some(value.map(|v| text(*v, self.source).trim_matches(['"', '`'])));
-            }
-        }
-        None
+            let at = (parts.iter())
+                .position(|a| a.kind() == "identifier" && text(*a, self.source) == "private")?;
+            let value = parts.get(at + 1).filter(|v| v.kind() == "string");
+            Some(value.map(|v| text(*v, self.source).trim_matches(['"', '`'])))
+        })
     }
 
     fn record_call(&mut self, node: Node<'a>) {
@@ -442,10 +439,11 @@ fn is_builtin_type(name: &str) -> bool {
         .or(name.strip_suffix("be"))
         .unwrap_or(name);
     #[rustfmt::skip]
-    let builtin = matches!(name,
+    let is_builtin = matches!(name,
         "bool" | "b8" | "b16" | "b32" | "b64" | "byte" | "i8" | "i16" | "i32" | "i64" | "i128"
         | "u8" | "u16" | "u32" | "u64" | "u128" | "f16" | "f32" | "f64" | "int" | "uint"
-        | "uintptr" | "rune" | "string" | "cstring" | "string16" | "cstring16" | "rawptr" | "typeid" | "any" | "complex32"
-        | "complex64" | "complex128" | "quaternion64" | "quaternion128" | "quaternion256");
-    builtin
+        | "uintptr" | "rune" | "string" | "cstring" | "string16" | "cstring16" | "rawptr"
+        | "typeid" | "any" | "complex32" | "complex64" | "complex128" | "quaternion64"
+        | "quaternion128" | "quaternion256");
+    is_builtin
 }
