@@ -1,26 +1,43 @@
-# viz
+<h1 align="center">viz</h1>
 
-`viz` extracts static call graphs from source code with Tree-sitter and renders an interactive two-pane floating call tree inside Neovim, with optional LSP call hierarchy enrichment.
+<p align="center">
+  See who calls what in a codebase, as an interactive call tree inside Neovim.
+</p>
+
+<p align="center">
+  <a href="https://github.com/KayraBulbul/viz/actions/workflows/ci.yml"><img src="https://github.com/KayraBulbul/viz/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/Neovim-0.10%2B-57A143?logo=neovim&logoColor=white" alt="Neovim 0.10+">
+</p>
+
+![The viz call tree for its own main function, with a source preview beside it](assets/screenshot.png)
+
+viz has two parts:
+
+- A **Rust CLI** that scans a project with Tree-sitter and prints its call graph as JSON.
+- A **Neovim plugin** that shows that graph as a floating call tree with a live source preview.
+
+It needs no language server and no build of your project. When a language server is attached, viz also asks it for calls, to confirm and add to what static analysis found.
 
 ## Features
 
-- Static call-graph CLI written in Rust that prints deterministic JSON to stdout.
-- Language support for TypeScript, JavaScript, TSX, JSX, Python, Rust, Go, Lua, C, and C++.
-- Respects `.gitignore` and skips build outputs, dependency caches, and virtual environments.
-- On-disk graph cache invalidated by file mtimes, sizes, and manifest changes, plus `--no-cache` refresh.
-- Two-pane Neovim floating modal with an expandable call tree on the left and live read-only syntax-highlighted source preview on the right.
-- Whole-project entry points with `:Viz` and cursor-rooted exploration with `:VizCursor`.
-- Outgoing and incoming traversal, cycle markers, external-call filtering, substring filter (`/`, applied on `<CR>`), jump to definition, and in-place refresh.
-- Optional LSP call hierarchy enrichment on node expansion with automatic fallback to Tree-sitter edges.
+- **Ten languages**: TypeScript, JavaScript, TSX, JSX, Python, Rust, Go, Lua, C and C++.
+- **Both directions**: outgoing calls (what does this call?) and incoming calls (who calls this?).
+- **Start anywhere**: from the project's entry points with `:Viz`, or from the function under the cursor with `:VizCursor`.
+- **Live preview**: the right pane shows the highlighted source of the selected function.
+- **Find and jump**: find functions by name or file path, then press `<CR>` to open the definition.
+- **Fast rescans**: the graph is cached on disk and rebuilt when files or manifests change.
+- **Stays out of the noise**: respects `.gitignore` and skips build output, dependency and virtual environment directories.
+- **Scriptable**: the CLI prints versioned JSON, so the graph can be used without Neovim.
 
 ## Requirements
 
-- Rust toolchain to build the `viz` binary.
-- Neovim 0.10 or newer for the Lua plugin.
+- Neovim 0.10 or newer
+- A Rust toolchain, to build the `viz` binary
 
 ## Installation
 
-### Neovim with lazy.nvim
+### lazy.nvim
 
 ```lua
 {
@@ -31,29 +48,115 @@
 }
 ```
 
-### Build the CLI standalone
+### Other plugin managers
+
+Install `KayraBulbul/viz` as a plugin, then run `cargo build --release` in the plugin directory. Calling `setup()` is optional.
+
+The plugin uses `viz` from `$PATH` if there is one, and otherwise the binary it built in `target/release/viz`.
+
+### CLI only
 
 ```sh
-cargo build --release
+cargo install --locked --git https://github.com/KayraBulbul/viz
 ```
 
-The binary is written to `target/release/viz`. The Neovim plugin checks `viz` on `$PATH` first, then falls back to `<plugin_root>/target/release/viz`.
+## Usage
 
-## CLI Usage
+Open a file in a project and run `:Viz`. Full documentation is in `:help viz`.
+
+### Commands
+
+| Command | Action |
+|---|---|
+| `:Viz [path]` | Open the call tree rooted at the project's entry points |
+| `:VizCursor` | Open the call tree rooted at the function under the cursor |
+| `:VizRefresh` | Scan again without the cache, and refresh the open tree or open one |
+
+### Keymaps
+
+| Key | Action |
+|---|---|
+| `l`, `<Tab>`, `zo` | Expand or collapse the node |
+| `h`, `zc` | Collapse the node, or go to its parent |
+| `<CR>` | Jump to the definition, or to the call site for an external symbol |
+| `o` | Show outgoing calls |
+| `i` | Show incoming calls |
+| `e` | Show or hide external and unresolved symbols |
+| `/` | Find functions by name or file path (case-insensitive substring) |
+| `<C-l>` | Clear the filter |
+| `r` | Scan again without the cache |
+| `q`, `<Esc>` | Close the tree |
+
+### Reading the tree
+
+| Marker | Meaning |
+|---|---|
+| `▸` `▾` | A node that can be expanded, and one that is expanded |
+| `•` | A node with no visible calls below it. Press `e` to include external ones |
+| `×3` | Three call sites |
+| `~` | A best guess: the target could not be determined for certain |
+| `[LSP]` | The call was reported by the language server |
+| `[ext]` | An external or unresolved symbol |
+| `↺` | A cycle, also tagged `[cycle]`: this function is already an ancestor in this branch |
+
+### Configuration
+
+Every option is optional. These are the defaults:
+
+```lua
+require("viz").setup({
+  bin = nil,              -- path to the viz binary
+  cache = true,           -- reuse the on-disk graph cache
+  show_external = false,  -- show external and unresolved calls
+  lsp = true,             -- add LSP call hierarchy results on expand
+  lsp_timeout_ms = 800,
+  scan_timeout_ms = 30000,
+  root_markers = {
+    ".git",
+    "Cargo.toml",
+    "go.mod",
+    "package.json",
+    "pyproject.toml",
+    "compile_commands.json",
+    ".stylua.toml",
+  },
+  window = {
+    width = 0.85,       -- fraction of the editor, or columns when > 1
+    height = 0.80,      -- fraction of the editor, or lines when > 1
+    tree_ratio = 0.42,  -- share of the width given to the tree
+    border = "rounded",
+  },
+  keymaps = {
+    toggle = { "l", "<Tab>", "zo" },
+    collapse = { "h", "zc" },
+    jump = "<CR>",
+    outgoing = "o",
+    incoming = "i",
+    toggle_external = "e",
+    filter = "/",
+    clear_filter = "<C-l>",
+    refresh = "r",
+    close = { "q", "<Esc>" },
+  },
+})
+```
+
+Colors come from `Viz*` highlight groups that link to standard groups. They are listed in `:help viz-highlights`.
+
+## CLI
 
 ```sh
 viz scan [OPTIONS] [PATH]
 ```
 
-- `PATH` defaults to the current directory.
-- `--no-cache` bypasses reading and writing the on-disk cache.
-- `--cache-dir <CACHE_DIR>` overrides the cache directory.
-- `--pretty` pretty-prints the JSON output.
-- Default cache files are stored under `$XDG_CACHE_HOME/viz` or `~/.cache/viz`.
+| Option | Action |
+|---|---|
+| `PATH` | Project directory to scan. Defaults to the current directory |
+| `--pretty` | Pretty-print the JSON |
+| `--no-cache` | Do not read or write the cache |
+| `--cache-dir <DIR>` | Cache directory. Defaults to `$XDG_CACHE_HOME/viz`, or `~/.cache/viz` |
 
-### JSON Output Schema
-
-`viz scan` outputs a version 1 JSON object on stdout:
+The graph is printed on stdout as one JSON object:
 
 ```json
 {
@@ -98,81 +201,28 @@ viz scan [OPTIONS] [PATH]
 }
 ```
 
-Edge confidence values are `exact`, `heuristic`, and `external`. Line and column offsets are 1-based, and `generated_at` is Unix epoch seconds.
+- `kind` is `function`, `method`, `closure` or `external`.
+- `confidence` is `exact`, `heuristic` or `external`.
+- Lines and columns start at 1. External nodes have `file: null` and 0 for `line`, `end_line` and `col`.
+- `generated_at` is in Unix seconds.
+- An entry point is a `main` function, the top-level code of a script file that makes calls there (a `<module>` node), or a function that nothing else in the project calls.
 
-## Neovim Usage
+## Limitations
 
-### Commands
+viz reads syntax and does not run a compiler or type checker. Calls made through dynamic dispatch, function pointers or reflection can be missed, matched as a best guess (`~`), or left unresolved and shown as external. The `lsp` option, on by default, fills in some of these when a language server is attached.
 
-| Command | Action |
-|---|---|
-| `:Viz [path]` | Open the call graph rooted at project entry points |
-| `:VizCursor` | Open the call graph rooted at the function under the cursor |
-| `:VizRefresh` | Re-scan without cache and refresh the open modal or current project |
+## Contributing
 
-### Tree Keymaps
-
-| Key | Action |
-|---|---|
-| `l`, `<Tab>`, `zo` | Expand or collapse the highlighted node |
-| `h`, `zc` | Collapse the highlighted node, or jump to its parent |
-| `<CR>` | Jump to the definition or call site and close the modal |
-| `o` | Switch to outgoing calls |
-| `i` | Switch to incoming calls |
-| `e` | Toggle external symbols |
-| `/` | Filter symbols by case-insensitive substring |
-| `<C-l>` | Clear the active filter |
-| `r` | Re-scan without cache and refresh the tree in place |
-| `q`, `<Esc>` | Close the modal |
-
-### Configuration
-
-All options are optional. Defaults:
-
-```lua
-require("viz").setup({
-  bin = nil,
-  cache = true,
-  show_external = false,
-  lsp = true,
-  lsp_timeout_ms = 800,
-  scan_timeout_ms = 30000,
-  root_markers = {
-    ".git",
-    "Cargo.toml",
-    "go.mod",
-    "package.json",
-    "pyproject.toml",
-    "compile_commands.json",
-    ".stylua.toml",
-  },
-  window = {
-    width = 0.85,
-    height = 0.80,
-    tree_ratio = 0.42,
-    border = "rounded",
-  },
-  keymaps = {
-    toggle = { "l", "<Tab>", "zo" },
-    collapse = { "h", "zc" },
-    jump = "<CR>",
-    outgoing = "o",
-    incoming = "i",
-    toggle_external = "e",
-    filter = "/",
-    clear_filter = "<C-l>",
-    refresh = "r",
-    close = { "q", "<Esc>" },
-  },
-})
-```
-
-## Development and Testing
+Issues and pull requests are welcome. Before opening a pull request, run the checks that CI runs:
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --release
 cargo build --release
 nvim --headless -u NONE -l tests/nvim/run.lua
 ```
+
+## License
+
+[MIT](LICENSE)
