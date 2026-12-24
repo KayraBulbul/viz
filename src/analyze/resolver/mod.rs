@@ -515,6 +515,9 @@ fn resolve_file_calls(
     let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::new();
     let mut seen_external: HashMap<String, usize> = HashMap::new();
     for call in &file.calls {
+        if ctx.is_odin_conversion(file, call) {
+            continue;
+        }
         let Some(caller_key) = find_enclosing_def(enclosing, call.byte).or(module_node) else {
             continue;
         };

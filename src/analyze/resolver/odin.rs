@@ -90,6 +90,45 @@ impl<'a> ResolverCtx<'a> {
         targets
     }
 
+    /// Whether `name` is a type of the package made of `files`, or an alias of one.
+    fn odin_is_type(&self, files: &[usize], name: &str, depth: u8) -> bool {
+        // Both lists are in file order.
+        let declared = self.class_files(LanguageFamily::Odin, name);
+        let in_package = |f: &usize| files.binary_search(f).is_ok();
+        declared.iter().any(in_package)
+            || match files.first() {
+                Some(&first) if depth > 0 => {
+                    let targets = self.odin_alias_targets(&self.files[first], name);
+                    targets
+                        .iter()
+                        .any(|&(files, target, _)| self.odin_is_type(files, target, depth - 1))
+                }
+                _ => false,
+            }
+    }
+
+    /// `T(x)` and `pkg.T(x)` where `T` is a type: a conversion, not a call.
+    pub(super) fn is_odin_conversion(&self, file: &ExtractedFile, call: &RawCall) -> bool {
+        if file.language.family() != LanguageFamily::Odin {
+            return false;
+        }
+        let name = call.callee_name.as_str();
+        match call.qualifier.as_deref() {
+            None => {
+                !call.is_method_call
+                    && self.odin_is_type(self.go_package_files(file), name, MAX_ALIAS_DEPTH)
+            }
+            Some(qual) => {
+                let pkgs = file.imports.iter().filter(|imp| imp.local_name == qual);
+                pkgs.filter(|imp| imp.kind == ImportKind::Module)
+                    .any(|imp| {
+                        let files = self.odin_files_for_import(file, &imp.source_hint);
+                        self.odin_is_type(files, name, MAX_ALIAS_DEPTH)
+                    })
+            }
+        }
+    }
+
     pub(super) fn resolve_odin_imports(&self, site: &CallSite) -> ImportLookup {
         let (file, call) = (site.file, site.call);
         let name = call.callee_name.as_str();

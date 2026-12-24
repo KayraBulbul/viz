@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, named_child_of_kind, named_children, qualify, text, ExtractedFile,
-    ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    define_type, format_signature, named_child_of_kind, named_children, qualify, text,
+    ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::Language;
 use std::collections::HashMap;
@@ -91,7 +91,15 @@ impl<'a> ExtractCtx<'a> {
             "overloaded_procedure_declaration" => return self.handle_proc_group(node),
             // `f := proc() {...}`: file scope is a variable declaration, a body an assignment.
             "variable_declaration" | "assignment_statement" if self.handle_proc_var(node) => return,
-            "const_declaration" => self.record_alias(node),
+            "const_declaration" => self.record_constant(node),
+            "bit_field_declaration"
+            | "enum_declaration"
+            | "struct_declaration"
+            | "union_declaration" => {
+                if let Some(name) = named_child_of_kind(node, "identifier") {
+                    self.define_type(name);
+                }
+            }
             "procedure" => return self.enter_fn(node),
             "call_expression" => self.record_call(node),
             "member_expression" | "selector_call_expression" => self.note_receiver(node),
@@ -147,10 +155,19 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
-    /// Package-level `name :: target` or `name :: pkg.target`. It aliases a procedure or a type;
-    /// it is kept as a symbol import because only the resolver can tell which.
-    fn record_alias(&mut self, node: Node<'a>) {
-        let Some((name, value)) = name_and_value(node).filter(|_| self.fn_ranges.is_empty()) else {
+    /// Package-level constants: `T :: distinct int` and `T :: u32` declare types, and
+    /// `name :: target` or `name :: pkg.target` aliases a procedure or a type. The resolver tells
+    /// which, so an alias is kept as a symbol import.
+    fn record_constant(&mut self, node: Node<'a>) {
+        let Some(name) =
+            named_child_of_kind(node, "identifier").filter(|_| self.fn_ranges.is_empty())
+        else {
+            return;
+        };
+        if child_where(node, |k| k.ends_with("type")).is_some() {
+            return self.define_type(name);
+        }
+        let Some((_, value)) = name_and_value(node) else {
             return;
         };
         let target = match value.kind() {
@@ -162,8 +179,11 @@ impl<'a> ExtractCtx<'a> {
                 .map(|(pkg, member)| (text(pkg, self.source), member)),
             _ => None,
         };
-        if let Some((pkg, target)) = target {
-            self.out.imports.push(RawImport {
+        match target {
+            Some(("", target)) if is_builtin_type(text(target, self.source)) => {
+                self.define_type(name)
+            }
+            Some((pkg, target)) => self.out.imports.push(RawImport {
                 local_name: text(name, self.source).to_string(),
                 imported_name: Some(text(target, self.source).to_string()),
                 // The local name of the package's import, or empty for this package.
@@ -171,7 +191,15 @@ impl<'a> ExtractCtx<'a> {
                 kind: ImportKind::Symbol,
                 is_aliased: true,
                 ..Default::default()
-            });
+            }),
+            None => {}
+        }
+    }
+
+    /// Package-level types, so the resolver can tell `T(x)` conversions from calls.
+    fn define_type(&mut self, name: Node<'a>) {
+        if self.fn_ranges.is_empty() {
+            define_type(&mut self.out.defined_types, "", text(name, self.source));
         }
     }
 

@@ -399,11 +399,37 @@ fn aliases_lead_to_the_procedures_they_name() {
         [
             (id("base/runtime/mem.odin", "mem_copy"), Confidence::Exact),
             (id("mem/mem.odin", "release"), Confidence::Exact),
-            // Alias cycles and aliases of types lead nowhere.
+            // An alias cycle leads nowhere, and `mem.Offset(1)` is a conversion, not a call.
             ("ext::.loop_a", Confidence::External),
-            ("ext::.Offset", Confidence::External),
             (id("base/runtime/mem.odin", "mem_copy"), Confidence::Exact),
             (id("app/main.odin", "get"), Confidence::Exact),
+        ]
+    );
+}
+
+#[test]
+fn conversions_to_declared_types_are_not_calls() {
+    let (_dir, graph) = scan(&[
+        (
+            "lib/types.odin",
+            "package lib\n\nHandle :: distinct u32\nColor :: enum u8 { Red }\nPoint :: struct { x: int }\nWord :: u16\nAlias :: Handle\nBits :: bit_set[Color]\nbuild :: proc() {}\n",
+        ),
+        (
+            "app/main.odin",
+            "package main\n\nimport \"../lib\"\nimport lib2 \"../lib\"\n\nPair :: [2]int\nExt :: lib.Handle\n\nmain :: proc() {\n\tlib.Handle(1)\n\tlib2.Word(2)\n\tlib.Alias(3)\n\tlib.Bits({})\n\tPair(x)\n\tExt(4)\n\tOther(5)\n\tlib.Missing(6)\n\tlib.build()\n\tcall()\n}\ncall :: proc() {}\n",
+        ),
+        // A type of another package does not make the name a conversion here.
+        ("other/o.odin", "package other\n\nOther :: struct{}\n"),
+    ]);
+    let main = find_node(&graph, "app/main.odin", "main");
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, main),
+        [
+            ("ext::Other", Confidence::External),
+            ("ext::.Missing", Confidence::External),
+            (id("lib/types.odin", "build"), Confidence::Exact),
+            (id("app/main.odin", "call"), Confidence::Exact),
         ]
     );
 }
