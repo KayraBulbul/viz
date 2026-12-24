@@ -111,13 +111,19 @@ impl<'a> ResolverCtx<'a> {
         walk: &mut LuaWalk,
     ) -> Vec<usize> {
         let mut hits = Vec::new();
-        for imp in &self.files[fidx].imports {
+        // `path` itself or a table on the way to it may be bound.
+        let ends = path.match_indices('.').map(|(dot, _)| dot);
+        let names = ends.chain([path.len()]).map(|end| path.split_at(end));
+        let bound = names.flat_map(|(name, rest)| {
+            let imports = self.file_indexes[fidx].lua_bindings.get(&(binding, name));
+            imports.into_iter().flatten().map(move |imp| (*imp, rest))
+        });
+        for (imp, rest) in bound {
             if walk.visited.len() >= MAX_LUA_STEPS {
                 break;
             }
-            let Some(target) = lua_target(imp, path).filter(|_| imp.binding == binding) else {
-                continue;
-            };
+            let bound_to = imp.imported_name.as_deref().unwrap_or("");
+            let target = join_dot(bound_to, rest.trim_start_matches('.'));
             let known = hits.len();
             if imp.source_hint.is_empty() {
                 hits.extend(self.resolve_lua_path(
@@ -197,23 +203,6 @@ impl<'a> ResolverCtx<'a> {
         }
         hits
     }
-}
-
-/// What the dotted `path` is called in the module or file that `imp` leads to, if `imp` binds
-/// `path` itself or a table on the way to it.
-fn lua_target(imp: &RawImport, path: &str) -> Option<String> {
-    let rest = strip_path(path, &imp.local_name)?;
-    let bound_to = imp.imported_name.as_deref().unwrap_or("");
-    Some(join_dot(bound_to, rest))
-}
-
-/// What follows `head` in the dotted `path`, when `head` is a whole-segment prefix of it.
-fn strip_path<'p>(path: &'p str, head: &str) -> Option<&'p str> {
-    let rest = path.strip_prefix(head)?;
-    if rest.is_empty() {
-        return Some("");
-    }
-    rest.strip_prefix('.')
 }
 
 pub(super) fn is_lua_builtin_global(qual: &str) -> bool {

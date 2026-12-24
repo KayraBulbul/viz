@@ -106,6 +106,8 @@ struct FileIndex<'a> {
     self_named: Vec<usize>,
     /// The containers (classes, types) that own at least one definition.
     containers: HashSet<&'a str>,
+    /// What a Lua file binds by reference: binding and path -> imports.
+    lua_bindings: HashMap<(usize, &'a str), Vec<&'a RawImport>>,
 }
 
 impl<'a> FileIndex<'a> {
@@ -121,10 +123,18 @@ impl<'a> FileIndex<'a> {
             .iter()
             .filter_map(|&i| indexed[i].container.as_deref())
             .collect();
+        let mut lua_bindings: HashMap<_, Vec<_>> = HashMap::new();
+        if file.language.family() == LanguageFamily::Lua {
+            for imp in &file.imports {
+                let key = (imp.binding, imp.local_name.as_str());
+                lua_bindings.entry(key).or_default().push(imp);
+            }
+        }
         FileIndex {
             names,
             self_named,
             containers,
+            lua_bindings,
         }
     }
 }
