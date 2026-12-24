@@ -255,7 +255,7 @@ impl DefIndexes {
         ix
     }
 
-    /// Adds a synthetic `<module>` entry node to each scripting file with top-level calls.
+    /// Adds a synthetic `<module>` entry node to each file whose top-level calls need a caller.
     /// Returns the node id per file.
     fn add_module_nodes(
         &mut self,
@@ -1709,7 +1709,7 @@ impl<'a> ResolverCtx<'a> {
             return direct;
         }
         if family == LanguageFamily::Lua {
-            // `local M = require(...)` style aliases: `qual.callee_name` points at a local function.
+            // `M.f = local_fn` style aliases: `qual.callee_name` points at a local function.
             let aliases = self.files[file_idx].imports.iter().filter(|imp| {
                 let alias = imp
                     .local_name
