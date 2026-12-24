@@ -122,7 +122,7 @@ impl ExtractedFile {
             declared_mods: Vec::new(),
             package_name: None,
             allow_module_entry: true,
-            line_count: line_count(source),
+            line_count: source.lines().count().max(1),
         }
     }
 }
@@ -745,10 +745,6 @@ pub(crate) fn format_signature(raw: &str) -> String {
         out.push_str("...");
         out
     }
-}
-
-pub(crate) fn line_count(source: &str) -> usize {
-    source.lines().count().max(1)
 }
 
 fn warn(msg: impl std::fmt::Display) {
