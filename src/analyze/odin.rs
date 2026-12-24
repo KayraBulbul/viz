@@ -1,6 +1,9 @@
-use crate::analyze::{ExtractedFile, LanguageExtractor};
+use crate::analyze::{
+    format_signature, named_child_of_kind, named_children, qualify, text, ExtractedFile,
+    LanguageExtractor, RawDef,
+};
 use crate::schema::Language;
-use tree_sitter::Tree;
+use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct OdinExtractor;
 
@@ -9,7 +12,172 @@ impl LanguageExtractor for OdinExtractor {
         tree_sitter_odin::LANGUAGE.into()
     }
 
-    fn extract(&self, path: &str, source: &str, _tree: &Tree) -> ExtractedFile {
-        ExtractedFile::new(path, Language::Odin, source)
+    fn extract(&self, path: &str, source: &str, tree: &Tree) -> ExtractedFile {
+        let root = tree.root_node();
+        let mut ctx = ExtractCtx {
+            source,
+            out: ExtractedFile::new(path, Language::Odin, source),
+            cursor: root.walk(),
+            stack: vec![Walk::Enter(root)],
+            scopes: Vec::new(),
+            fn_ranges: Vec::new(),
+        };
+        while let Some(event) = ctx.stack.pop() {
+            match event {
+                Walk::Enter(node) => ctx.handle_node(node),
+                Walk::Leave { scopes, fn_ranges } => {
+                    ctx.scopes.truncate(scopes);
+                    ctx.fn_ranges.truncate(fn_ranges);
+                }
+            }
+        }
+        ctx.out
     }
+}
+
+enum Walk<'a> {
+    Enter(Node<'a>),
+    /// Closes a procedure frame opened by `enter_fn`: restores the stack lengths recorded then.
+    Leave {
+        scopes: usize,
+        fn_ranges: usize,
+    },
+}
+
+struct ExtractCtx<'a> {
+    source: &'a str,
+    out: ExtractedFile,
+    cursor: TreeCursor<'a>,
+    stack: Vec<Walk<'a>>,
+    /// Names of the enclosing named procedures, for qualified names.
+    scopes: Vec<String>,
+    /// Byte ranges of the enclosing procedure bodies, named or anonymous.
+    fn_ranges: Vec<(usize, usize)>,
+}
+
+impl<'a> ExtractCtx<'a> {
+    fn push_children(&mut self, node: Node<'a>) {
+        let base = self.stack.len();
+        let children = node.named_children(&mut self.cursor);
+        self.stack.extend(children.map(Walk::Enter));
+        self.stack[base..].reverse();
+    }
+
+    /// Descends into a procedure literal. Whatever the caller pushes onto `scopes` afterwards is
+    /// popped again on `Leave`.
+    fn enter_fn(&mut self, proc_node: Node<'a>) {
+        self.stack.push(Walk::Leave {
+            scopes: self.scopes.len(),
+            fn_ranges: self.fn_ranges.len(),
+        });
+        self.fn_ranges
+            .push((proc_node.start_byte(), proc_node.end_byte()));
+        self.push_children(proc_node);
+    }
+
+    fn handle_node(&mut self, node: Node<'a>) {
+        match node.kind() {
+            "package_declaration" => {
+                let name = named_child_of_kind(node, "identifier").map(|n| text(n, self.source));
+                self.out.package_name = name.filter(|n| !n.is_empty()).map(str::to_string);
+                return;
+            }
+            "procedure_declaration" => return self.handle_proc_decl(node),
+            "overloaded_procedure_declaration" => return self.handle_proc_group(node),
+            // `f := proc() {...}`: file scope is a variable declaration, a body an assignment.
+            "variable_declaration" | "assignment_statement" if self.handle_proc_var(node) => return,
+            "procedure" => return self.enter_fn(node),
+            _ => {}
+        }
+        self.push_children(node);
+    }
+
+    /// `name :: proc(...) {...}`, including bodiless `name :: proc(...) ---` in foreign blocks.
+    fn handle_proc_decl(&mut self, node: Node<'a>) {
+        let (Some(name), Some(proc_node)) = (
+            named_child_of_kind(node, "identifier"),
+            named_child_of_kind(node, "procedure"),
+        ) else {
+            return self.push_children(node);
+        };
+        self.define_proc(node, name, proc_node);
+    }
+
+    /// `f := proc(...) {...}` with exactly one name and one procedure literal.
+    fn handle_proc_var(&mut self, node: Node<'a>) -> bool {
+        let skip = u32::from(
+            node.named_child(0)
+                .is_some_and(|c| c.kind() == "attributes"),
+        );
+        let (name, value) = (node.named_child(skip), node.named_child(skip + 1));
+        match (name, value) {
+            (Some(name), Some(proc_node))
+                if node.named_child_count() == skip as usize + 2
+                    && name.kind() == "identifier"
+                    && proc_node.kind() == "procedure" =>
+            {
+                self.define_proc(node, name, proc_node);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn define_proc(&mut self, decl: Node<'a>, name_node: Node<'a>, proc_node: Node<'a>) {
+        // The signature ends where the body (or the `---` of a foreign declaration) begins.
+        let body = child_where(proc_node, |k| matches!(k, "block" | "uninitialized"));
+        let header_end = body.map_or(decl.end_byte(), |body| body.start_byte());
+        let is_main = decl.kind() == "procedure_declaration"
+            && self.scopes.is_empty()
+            && text(name_node, self.source) == "main"
+            && self.out.package_name.as_deref() == Some("main");
+        self.push_def(decl, name_node, header_end, is_main);
+        self.enter_fn(proc_node);
+        self.scopes.push(text(name_node, self.source).to_string());
+    }
+
+    /// `add :: proc{add_int, add_float}`: a group is a node of its own.
+    fn handle_proc_group(&mut self, node: Node<'a>) {
+        let Some(name_node) = named_child_of_kind(node, "identifier") else {
+            return self.push_children(node);
+        };
+        self.push_def(node, name_node, node.end_byte(), false);
+    }
+
+    fn push_def(&mut self, decl: Node<'a>, name_node: Node<'a>, header_end: usize, is_main: bool) {
+        let name = text(name_node, self.source);
+        let qualified_name = qualify(&self.scopes, ".", name);
+        let header = self.source.get(name_node.start_byte()..header_end);
+        let pos = name_node.start_position();
+        self.out.defs.push(RawDef {
+            name: name.to_string(),
+            qualified_name,
+            lexical_parent_range: self.fn_ranges.last().copied(),
+            line: pos.row + 1,
+            end_line: decl.end_position().row + 1,
+            col: pos.column + 1,
+            signature: format_signature(header.unwrap_or("")),
+            // `@(private)` and `@(private="file")` both hide a declaration from other packages.
+            is_exported: self.fn_ranges.is_empty() && !self.is_private(decl),
+            is_main,
+            start_byte: decl.start_byte(),
+            end_byte: decl.end_byte(),
+            ..Default::default()
+        });
+    }
+
+    fn is_private(&self, decl: Node<'_>) -> bool {
+        let Some(attrs) = decl.named_child(0).filter(|c| c.kind() == "attributes") else {
+            return false;
+        };
+        named_children(attrs)
+            .into_iter()
+            .flat_map(named_children)
+            .any(|a| a.kind() == "identifier" && text(a, self.source) == "private")
+    }
+}
+
+fn child_where<'t>(node: Node<'t>, kind: impl Fn(&str) -> bool) -> Option<Node<'t>> {
+    node.named_children(&mut node.walk())
+        .find(|c| kind(c.kind()))
 }
