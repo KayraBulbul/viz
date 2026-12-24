@@ -1680,6 +1680,12 @@ run_test("tree keeps expanded paths through LSP-synthesised nodes across an inde
   state.expanded = { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }
   tree_mod.update_index(state, graph({ node("f.py::a:1", "a", 1), node("f.py::x:4", "x", 4) }))
   assert_eq(state.expanded, { ["f.py::a:1"] = true, ["f.py::a:1\0f.py::x:4"] = true }, "a node the scan now finds is remapped")
+  -- A same-named node the scan knew all along is a different function.
+  local both = { node("f.py::a:1", "a", 1), node("f.py::x:5", "x", 5), node("lsp::f.py::x:3", "x", 3) }
+  state = tree_mod.new(graph(both), {})
+  state.expanded = { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }
+  tree_mod.update_index(state, graph({ both[1], both[2] }))
+  assert_eq(state.expanded, { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }, "not remapped onto another x")
 end)
 
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
