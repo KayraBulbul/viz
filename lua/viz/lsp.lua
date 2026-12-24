@@ -122,15 +122,22 @@ local function read_source_lines(abs_path, bufnr, start_line, end_line)
   return #out > 0 and out or nil
 end
 
---- Length of `text` in LSP position units: bytes for "utf-8", code points for "utf-32",
---- UTF-16 code units (astral characters count twice) otherwise.
-local function utf_units(text, encoding)
+--- Convert between a byte offset in `line` and an LSP character offset in `encoding` (UTF-16
+--- by default; "utf-8" is bytes, "utf-32" code points, astral characters count twice in UTF-16).
+--- Both offsets are 0-based; `to_bytes` converts `n` from LSP units to bytes, else from bytes.
+local function convert_col(line, encoding, n, to_bytes)
   if encoding == "utf-8" then
-    return #text
+    return n
   end
-  local _, chars = text:gsub("[^\128-\191]", "")
-  local _, astral = text:gsub("[\240-\247]", "")
-  return chars + (encoding == "utf-32" and 0 or astral)
+  local bytes, units = 0, 0
+  for ch in line:gmatch("[^\128-\191][\128-\191]*") do
+    if (to_bytes and units or bytes) >= n then
+      break
+    end
+    bytes = bytes + #ch
+    units = units + (#ch == 4 and encoding ~= "utf-32" and 2 or 1)
+  end
+  return to_bytes and bytes or units
 end
 
 local IDENT_BYTE = "[%w_$\128-\255]"
@@ -218,7 +225,7 @@ function M.compute_lsp_position(abs_path, bufnr, node, offset_encoding)
     return nil
   end
 
-  return { line = chosen_line - 1, character = utf_units(chosen_text:sub(1, chosen_col), offset_encoding) }
+  return { line = chosen_line - 1, character = convert_col(chosen_text, offset_encoding, chosen_col) }
 end
 
 --- Strip a trailing parameter list (`Widget::Widget(int)` -> `Widget::Widget`) and generic
@@ -386,7 +393,7 @@ local function find_constructor(file_nodes, class_name, from_line, to_line, item
   return best
 end
 
-local function match_or_create_node(index, item, mode)
+local function match_or_create_node(index, item, mode, to_col)
   local fname = vim.uri_to_fname(item.uri)
   local rel_path = cli.to_relative_path(index.root, fname)
   local target_abs = rel_path and index.root .. "/" .. rel_path
@@ -402,7 +409,7 @@ local function match_or_create_node(index, item, mode)
   local sel = item.selectionRange or item.range
   local full_rng = item.range or sel
   local item_line = sel.start.line + 1
-  local item_col = sel.start.character + 1
+  local item_col = rel_path and to_col(target_abs, sel.start)
   local item_end = full_rng["end"].line + 1
   local raw_name = (item.name and item.name ~= "") and item.name or "anonymous"
   local norm_name = normalize_lsp_symbol_name(raw_name)
@@ -518,9 +525,20 @@ end
 --- Merge exact LSP edges over Tree-sitter edges for `(node, mode)`.
 --- Replaces heuristic/duplicate/external Tree-sitter edges only for matching targets or
 --- matching call-site columns (so `log(dyn.process())` resolving `log` never drops `process`).
-function M.merge_edges(index, source_node, mode, raw_calls)
+function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
   if not raw_calls or #raw_calls == 0 then
     return nil
+  end
+
+  -- LSP positions are in `offset_encoding` units; graph columns are 1-based byte columns.
+  local file_lines = {}
+  local function line_text(abs_path, line)
+    file_lines[abs_path] = file_lines[abs_path] or read_source_lines(abs_path, find_loaded_buffer(abs_path), 1, 1e9) or {}
+    return file_lines[abs_path][line] or ""
+  end
+  local function to_col(abs_path, pos)
+    local text = offset_encoding ~= "utf-8" and line_text(abs_path, pos.line + 1) or ""
+    return (text:find("[\128-\255]") and convert_col(text, offset_encoding, pos.character, true) or pos.character) + 1
   end
 
   local lsp_edges = {}
@@ -530,7 +548,7 @@ function M.merge_edges(index, source_node, mode, raw_calls)
   local item_key = mode == "incoming" and "from" or "to"
 
   for _, call in ipairs(raw_calls) do
-    local target_node = match_or_create_node(index, call[item_key], mode)
+    local target_node = match_or_create_node(index, call[item_key], mode, to_col)
     if target_node then
       local caller, callee = source_node, target_node
       if mode == "incoming" then
@@ -558,7 +576,7 @@ function M.merge_edges(index, source_node, mode, raw_calls)
       local ranges = type(call.fromRanges) == "table" and call.fromRanges or {}
       for _, rng in ipairs(ranges) do
         local line = rng.start.line + 1
-        local col = rng.start.character + 1
+        local col = call_file ~= "" and to_col(index.root .. "/" .. call_file, rng.start) or rng.start.character + 1
         add_edge(line, col)
         local site_key = call_file .. ":" .. line
         covered_calls[site_key] = covered_calls[site_key] or {}
@@ -701,7 +719,7 @@ function M.enrich_node(index, node, mode, callback)
       if call_err then
         return finish(nil)
       end
-      local ok, merged = pcall(M.merge_edges, index, node, mode, raw_calls)
+      local ok, merged = pcall(M.merge_edges, index, node, mode, raw_calls, client.offset_encoding)
       finish(ok and merged or nil)
     end)
   end)

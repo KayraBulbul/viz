@@ -1119,6 +1119,43 @@ run_test("lsp enrichment works with the Neovim 0.10 client methods", function()
   cleanup_dir(tmp)
 end)
 
+run_test("lsp converts server columns to byte columns using the client's offset encoding", function()
+  local tmp = make_temp_dir("lsp_enc")
+  local f = tmp .. "/a.py"
+  local call_line = '    x = "🚀🚀🚀ééé"; dyn(1)'
+  vim.fn.writefile({ "def main():", call_line, 'x = "é"; def late(): pass' }, f)
+  local function node(name, line, kind, external)
+    return { id = name .. line, name = name, qualified_name = name, kind = kind or "function", file = not external and "a.py" or nil, line = line, end_line = line, col = 1, external = external or false }
+  end
+  local function new_index()
+    return cli.index_graph({
+      version = 1,
+      root = tmp,
+      files = {},
+      nodes = { node("main", 1), node("dyn", 0, "external", true) },
+      edges = { { caller_id = "main1", callee_id = "dyn0", file = "a.py", line = 2, col = call_line:find("dyn"), confidence = "external" } },
+      entry_points = {},
+    })
+  end
+  local function rng(l, a, b) return { start = { line = l, character = a }, ["end"] = { line = l, character = b } } end
+  local utf16 = 21 -- the three rockets count twice in UTF-16
+  local calls = {
+    { to = { name = "dyn", kind = 12, uri = "file:///usr/lib/dyn.py", range = rng(9, 0, 9), selectionRange = rng(9, 0, 3) }, fromRanges = { rng(1, utf16, utf16 + 3) } },
+    { to = { name = "late", kind = 12, uri = vim.uri_from_fname(f), range = rng(2, 0, 30), selectionRange = rng(2, 13, 17) }, fromRanges = { rng(1, 4, 5) } },
+  }
+  for enc, units in pairs({ ["utf-16"] = utf16, ["utf-32"] = utf16 - 3, ["utf-8"] = call_line:find("dyn") - 1 }) do
+    local idx = new_index()
+    calls[1].fromRanges[1] = rng(1, units, units + 3)
+    calls[2].to.selectionRange = rng(2, enc == "utf-8" and 14 or 13, 18)
+    local merged = lsp.merge_edges(idx, idx.nodes_by_id.main1, "outgoing", calls, enc)
+    assert_eq(#merged, 2, enc .. ": dyn and late edges, no stale heuristic edge")
+    assert_eq(merged[1].col, 5, enc .. ": ASCII column unchanged")
+    assert_eq(merged[2].col, call_line:find("dyn"), enc .. ": byte column of dyn")
+    assert_eq(idx.nodes_by_id["lsp::a.py::late:3"].col, 15, enc .. ": synthesized node column is a byte column")
+  end
+  cleanup_dir(tmp)
+end)
+
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")
