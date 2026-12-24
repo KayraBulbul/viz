@@ -36,7 +36,7 @@ impl<'a> Lookup<'a> {
     /// Records that `tag:path::name` is being searched in `scope` of file `fidx`; false if it
     /// already was.
     fn first_visit(&mut self, fidx: usize, scope: &str, tag: &str, path: &str) -> bool {
-        let key = format!("{tag}:{path}::{}", self.name);
+        let key = [tag, ":", path, "::", self.name].concat();
         self.visited.insert((fidx, scope.to_string(), key))
     }
 
@@ -1357,9 +1357,14 @@ impl<'a> ResolverCtx<'a> {
                     follow(parent_mod, target_name, false)
                 }
                 Some(qual) if !qual.starts_with("::") && split_first(qual).0 == imp.local_name => {
-                    // `qual` starts with the name this import binds.
-                    let expanded = format!("{}{}", imp.source_hint, &qual[imp.local_name.len()..]);
-                    follow(&expanded, callee, true)
+                    if is_rust_stdlib_path(&imp.source_hint) {
+                        Followed::External
+                    } else {
+                        // `qual` starts with the name this import binds.
+                        let expanded =
+                            format!("{}{}", imp.source_hint, &qual[imp.local_name.len()..]);
+                        follow(&expanded, callee, true)
+                    }
                 }
                 _ => continue,
             };
