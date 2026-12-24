@@ -4805,7 +4805,7 @@ pub mod caller;
 }
 
 fn extract(language: viz::schema::Language, source: &str) -> viz::analyze::ExtractedFile {
-    let extractor = viz::analyze::extractor_for(language).expect("extractor");
+    let extractor = viz::analyze::extractor_for(language);
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&extractor.ts_language())

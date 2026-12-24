@@ -22,14 +22,6 @@ const MAX_SIGNATURE_LEN: usize = 160;
 /// Enclosing scopes kept in a qualified name, so deep nesting does not make output quadratic.
 pub(crate) const MAX_QUALIFIED_SCOPES: usize = 12;
 
-/// `SymbolKind` has no default of its own; a plain function is the neutral definition that
-/// `RawDef`'s `..Default::default()` falls back to.
-impl Default for SymbolKind {
-    fn default() -> Self {
-        Self::Function
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct RawDef {
     pub name: String,
@@ -187,17 +179,17 @@ pub trait LanguageExtractor: Sync {
     fn extract(&self, path: &str, source: &str, tree: &tree_sitter::Tree) -> ExtractedFile;
 }
 
-pub fn extractor_for(language: Language) -> Option<&'static dyn LanguageExtractor> {
+pub fn extractor_for(language: Language) -> &'static dyn LanguageExtractor {
     match language {
-        Language::Rust => Some(&rust::RustExtractor),
-        Language::Python => Some(&python::PythonExtractor),
-        Language::TypeScript => Some(&jsts::TsExtractor),
-        Language::Tsx => Some(&jsts::TsxExtractor),
-        Language::JavaScript | Language::Jsx => Some(&jsts::JsExtractor),
-        Language::Go => Some(&go::GoExtractor),
-        Language::Lua => Some(&lua::LuaExtractor),
-        Language::C => Some(&ccpp::CExtractor),
-        Language::Cpp => Some(&ccpp::CppExtractor),
+        Language::Rust => &rust::RustExtractor,
+        Language::Python => &python::PythonExtractor,
+        Language::TypeScript => &jsts::TsExtractor,
+        Language::Tsx => &jsts::TsxExtractor,
+        Language::JavaScript | Language::Jsx => &jsts::JsExtractor,
+        Language::Go => &go::GoExtractor,
+        Language::Lua => &lua::LuaExtractor,
+        Language::C => &ccpp::CExtractor,
+        Language::Cpp => &ccpp::CppExtractor,
     }
 }
 
@@ -438,8 +430,7 @@ fn read_source(path: &Path) -> io::Result<String> {
 /// parser failure) may succeed next time, so the scan must not be cached; an oversized or
 /// binary file is skipped the same way every time.
 fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, (bool, String)> {
-    let extractor = extractor_for(file.language)
-        .ok_or_else(|| (false, format!("no extractor for {}", file.path)))?;
+    let extractor = extractor_for(file.language);
     if file.size > MAX_FILE_BYTES {
         return Err((
             false,
