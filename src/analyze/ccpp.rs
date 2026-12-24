@@ -150,7 +150,7 @@ impl<'a> ExtractCtx<'a> {
                 "function_definition" => self.enter_function(node),
                 "lambda_expression" => self.fn_ranges.push((node.start_byte(), node.end_byte())),
                 "init_declarator"
-                    if self.fn_defs == 0
+                    if self.fn_ranges.is_empty()
                         && !spilled
                         && self.ns_scopes.is_empty()
                         && is_plain_variable(node)
