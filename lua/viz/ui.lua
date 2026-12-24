@@ -381,10 +381,14 @@ local function maybe_enrich_lsp(s, row)
     if not has_edges then
       return
     end
-    -- New edges can change children and roots anywhere, so redraw everything (once per node and mode).
+    -- New edges can change children and roots anywhere, so redraw everything (once per node and mode),
+    -- then ask about the rows this reply brought on screen; the others were asked when they appeared.
+    local shown = {}
+    for _, r in ipairs(s.rows) do
+      shown[r.path_key] = true
+    end
     render_tree(s)
-    -- Without a filter, new edges only change rows below the node; a filter can add roots anywhere.
-    enrich_expanded(s, tree.filter == "" and node_id or nil)
+    enrich_expanded(s, shown)
   end)
   if not ok then
     tree_mod.set_lsp_edges(tree, mode, node_id, nil)
@@ -396,12 +400,11 @@ local function maybe_enrich_lsp(s, row)
   end
 end
 
--- Asks the server about every shown row that is expanded and has no LSP edges yet. With `node_id`,
--- only rows below an occurrence of that node: a reply gives the node its edges everywhere it is shown.
-function enrich_expanded(s, node_id)
-  local needle = node_id and "\0" .. node_id .. "\0"
+-- Asks the server about every shown row that is expanded and has no LSP edges yet, except rows
+-- whose path is in `skip`.
+function enrich_expanded(s, skip)
   for _, row in ipairs(s.rows) do
-    if s.tree.expanded[row.path_key] and (not needle or ("\0" .. row.path_key):find(needle, 1, true)) then
+    if s.tree.expanded[row.path_key] and not (skip and skip[row.path_key]) then
       maybe_enrich_lsp(s, row)
     end
   end
@@ -723,8 +726,13 @@ function M.open(index, opts)
     end
     if not was_expanded then
       maybe_enrich_lsp(s, row)
-      if changed then
-        enrich_expanded(s, row.node_id) -- rows that stayed expanded while this one was collapsed
+      -- Rows below that stayed expanded while this one was collapsed are back on screen.
+      local i = line + 1
+      while changed and s.rows[i] and s.rows[i].depth > row.depth do
+        if s.tree.expanded[s.rows[i].path_key] then
+          maybe_enrich_lsp(s, s.rows[i])
+        end
+        i = i + 1
       end
     end
   end)
@@ -753,8 +761,7 @@ function M.open(index, opts)
   bind(tree_buf, "toggle_external", "toggle external calls", function()
     tree_mod.toggle_external(s.tree)
     render_tree(s)
-    -- Without a filter, new edges only change rows below the node; a filter can add roots anywhere.
-    enrich_expanded(s, tree.filter == "" and node_id or nil)
+    enrich_expanded(s)
   end)
 
   bind(tree_buf, "filter", "filter symbols", function()

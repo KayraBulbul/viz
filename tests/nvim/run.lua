@@ -1688,6 +1688,91 @@ run_test("tree keeps expanded paths through LSP-synthesised nodes across an inde
   assert_eq(state.expanded, { ["f.py::a:1"] = true, ["f.py::a:1\0lsp::f.py::x:3"] = true }, "not remapped onto another x")
 end)
 
+run_test("ui asks the language server once per expanded row when replies arrive at different times", function()
+  local tmp = make_temp_dir("lsp_once")
+  vim.fn.writefile({ "def main():", "    a()", "    b()", "def a():", "    e1()", "def b():", "    e2()", "def e1():", "    pass", "def e2():", "    pass" }, tmp .. "/a.py")
+  local idx
+  cli.scan({ root = tmp, no_cache = true }, function(err, res)
+    assert(not err, err)
+    idx = res
+  end)
+  assert(vim.wait(5000, function() return idx end, 10), "fixture scan timed out")
+  local main_id
+  for id, node in pairs(idx.nodes_by_id) do
+    if node.name == "main" then
+      main_id = id
+    end
+  end
+  local function range(line, a, b)
+    return { start = { line = line, character = a }, ["end"] = { line = line, character = b } }
+  end
+  local function item(name, line)
+    return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
+  end
+  local items = { main = item("main", 0), a = item("a", 3), b = item("b", 5), e1 = item("e1", 7), e2 = item("e2", 9) }
+  local function call(to, line, len)
+    return { to = items[to], fromRanges = { range(line, 4, 4 + len) } }
+  end
+  -- `b` answers empty; `main` and `a` answer with edges, each after its own delay.
+  local replies = { main = { call("a", 1, 1), call("b", 2, 1) }, a = { call("e1", 4, 2) } }
+  local delay, asked, inflight = {}, {}, 0
+  local client = lsp_client({
+    id = 906,
+    offset_encoding = "utf-16",
+    config = { root_dir = tmp },
+    is_stopped = function() return false end,
+    supports_method = function() return true end,
+    cancel_request = function() end,
+    request = function(_, method, params, cb)
+      local name = not method:find("prepare") and params.item.name
+      if name then
+        asked[name] = (asked[name] or 0) + 1
+      end
+      inflight = inflight + 1
+      vim.defer_fn(function()
+        inflight = inflight - 1
+        cb(nil, name and (replies[name] or {}) or vim.tbl_values(items))
+      end, name and delay[name] or 0)
+      return true, 1
+    end,
+  })
+  local function settle()
+    assert(vim.wait(3000, function() return inflight == 0 end, 10), "requests still pending")
+    vim.wait(60)
+    assert_eq(inflight, 0, "no request follows the last reply")
+  end
+  local orig_get_clients = vim.lsp.get_clients
+  vim.lsp.get_clients = function() return { client } end
+  config.setup({ lsp = true, lsp_timeout_ms = 2000 })
+
+  local s = ui.open(idx, { root_node_ids = { main_id } })
+  settle()
+  for _, name in ipairs({ "a", "b" }) do
+    for line, row in ipairs(s.rows) do
+      if row.node.name == name and not row.expanded then
+        vim.api.nvim_win_set_cursor(s.tree_win, { line, 0 })
+        vim.api.nvim_feedkeys("l", "tx", false)
+        break
+      end
+    end
+    settle()
+  end
+  local names = vim.tbl_map(function(row) return row.node.name end, s.rows)
+  assert_eq(names, { "main", "a", "e1", "b", "e2" }, "main, a and b are expanded")
+
+  -- After a refresh all three are asked again: `b` answers first, then `main`, then `a`.
+  asked, delay = {}, { main = 30, a = 60 }
+  ui.refresh()
+  assert(vim.wait(5000, function() return not s.refreshing end, 10), "refresh finished")
+  settle()
+  assert_eq(asked, { main = 1, a = 1, b = 1 }, "one request per expanded row")
+
+  vim.lsp.get_clients = orig_get_clients
+  ui.close()
+  config.setup({})
+  cleanup_dir(tmp)
+end)
+
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")
