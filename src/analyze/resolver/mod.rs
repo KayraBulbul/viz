@@ -137,6 +137,8 @@ struct PathIndexes {
     ccpp_known_namespaces: HashSet<String>,
     rust_contexts: Vec<Option<RustCrateContext>>,
     rust_aliased_names: HashSet<String>,
+    rust_imported_names: HashSet<String>,
+    rust_module_names: HashSet<String>,
 }
 
 impl PathIndexes {
@@ -152,6 +154,11 @@ impl PathIndexes {
             let path = file.path.as_str();
             let family = file.language.family();
             let norm_mod = normalize_module_path(path, family);
+            if family == LanguageFamily::Rust {
+                let leaf = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
+                ix.rust_module_names.insert(leaf(strip_extension(path)));
+                ix.rust_module_names.insert(leaf(&norm_mod));
+            }
             ix.by_module_path
                 .entry((family, norm_mod))
                 .or_default()
@@ -164,6 +171,12 @@ impl PathIndexes {
                     let aliased = file.imports.iter().filter(|imp| imp.is_aliased);
                     ix.rust_aliased_names
                         .extend(aliased.map(|imp| imp.local_name.clone()));
+                    let named = file
+                        .imports
+                        .iter()
+                        .filter(|imp| imp.kind != ImportKind::Glob);
+                    ix.rust_imported_names
+                        .extend(named.map(|imp| imp.local_name.clone()));
                 }
                 LanguageFamily::Python => {
                     if path.rsplit('/').next() == Some("__init__.py") {
@@ -591,6 +604,8 @@ pub fn resolve_graph(
         includes: IncludeIndex::new(files, &paths),
         rust_contexts: &paths.rust_contexts,
         rust_aliased_names: &paths.rust_aliased_names,
+        rust_imported_names: &paths.rust_imported_names,
+        rust_module_names: &paths.rust_module_names,
         rust_crates: &rust_ws.crate_srcs,
         rust_path_attr_map: &rust_path_attr_map,
         rust_path_attr_names: &rust_path_attr_names,
@@ -706,6 +721,10 @@ struct ResolverCtx<'a> {
     includes: IncludeIndex<'a>,
     rust_contexts: &'a [Option<RustCrateContext>],
     rust_aliased_names: &'a HashSet<String>,
+    /// The names Rust `use` declarations bind (globs bind none) and the last segments of module
+    /// paths: a name in neither can be neither a re-exported module nor an external import.
+    rust_imported_names: &'a HashSet<String>,
+    rust_module_names: &'a HashSet<String>,
     rust_crates: &'a HashMap<String, String>,
     /// Precomputed `(file_idx, inline_scope, mod_name) -> RustPathAttrEntry` for Rust `mod`
     /// declarations with `#[path = "..."]` / `#[cfg_attr(..., path = "...")]` attributes.

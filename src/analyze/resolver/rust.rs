@@ -273,6 +273,19 @@ fn extend_unique(out: &mut Vec<SimpleModTarget>, targets: Vec<SimpleModTarget>) 
 }
 
 impl<'a> ResolverCtx<'a> {
+    /// Whether some `use` binds `name`; for any other name every external-import search comes
+    /// back empty, whatever it has visited.
+    fn is_imported_rust_name(&self, name: &str) -> bool {
+        self.rust_imported_names.contains(name)
+    }
+
+    /// Whether `name` could be a re-exported module: bound by a `use` or a module name.
+    fn is_rust_module_name(&self, name: &str) -> bool {
+        self.is_imported_rust_name(name)
+            || self.rust_module_names.contains(name)
+            || self.rust_path_attr_names.contains(name)
+    }
+
     fn is_known_rust_crate_path(&self, qual: &str) -> bool {
         self.rust_crates.contains_key(crate_name(qual))
     }
@@ -846,6 +859,9 @@ impl<'a> ResolverCtx<'a> {
         inline_scope: &str,
         mod_name: &str,
     ) -> Vec<ReexportedModTarget> {
+        if !self.is_rust_module_name(mod_name) {
+            return Vec::new();
+        }
         let key = (fidx, inline_scope.to_string(), mod_name.to_string());
         if let Some(cached) = self.reexported_mod_cache.borrow().get(&key) {
             return cached.clone();
@@ -1457,7 +1473,7 @@ impl<'a> ResolverCtx<'a> {
         caller_mod_scope: &str,
         lk: &mut Lookup,
     ) -> bool {
-        if lk.depth >= MAX_REEXPORT_DEPTH {
+        if lk.depth >= MAX_REEXPORT_DEPTH || !self.is_imported_rust_name(lk.name) {
             return false;
         }
         // Case 1: `use super::*;` inside an inline `mod` -> inspect parent scope in the same file.
@@ -1540,6 +1556,9 @@ impl<'a> ResolverCtx<'a> {
     /// `visited`) are memoized: a deeper result depends on what `visited` already pruned.
     fn scope_has_external_named_import(&self, fidx: usize, scope: &str, lk: &mut Lookup) -> bool {
         let sym = lk.name;
+        if !self.is_imported_rust_name(sym) {
+            return false;
+        }
         let depth = lk.depth;
         let key = (fidx, scope.to_string(), sym.to_string());
         if depth == 0 {
