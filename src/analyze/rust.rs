@@ -1,5 +1,5 @@
 use crate::analyze::{
-    format_signature, line_count, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall,
+    format_signature, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall,
     RawDeclaredMod, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
@@ -34,17 +34,12 @@ impl LanguageExtractor for RustExtractor {
         };
         ctx.walk(tree.root_node());
         ExtractedFile {
-            path: path.to_string(),
-            language: Language::Rust,
             defs: ctx.defs,
             imports: ctx.imports,
             calls: ctx.calls,
-            class_bases: HashMap::new(),
             defined_types: ctx.defined_types,
             declared_mods: ctx.declared_mods,
-            package_name: None,
-            allow_module_entry: true,
-            line_count: line_count(source),
+            ..ExtractedFile::new(path, Language::Rust, source)
         }
     }
 }
@@ -232,12 +227,10 @@ impl<'a> ExtractCtx<'a> {
             col: start.column + 1,
             signature: format_signature(signature.unwrap_or("")),
             is_exported: signature_only || has_pub_visibility(node, self.source),
-            is_export_only: false,
-            inner_self_name: None,
-            in_anon_wrapper: false,
             is_main: name == "main" && self.scopes.is_empty(),
             start_byte: node.start_byte(),
             end_byte: node.end_byte(),
+            ..Default::default()
         });
         Some(name)
     }
@@ -324,10 +317,10 @@ impl<'a> ExtractCtx<'a> {
                 imported_name,
                 source_hint,
                 kind,
-                relative_dots: 0,
                 module_scope: module_scope.clone(),
                 is_reexport,
                 is_aliased,
+                ..Default::default()
             });
         }
     }
@@ -548,7 +541,7 @@ fn new_call(
         col: pos.column + 1,
         byte,
         is_method_call,
-        is_constructor_call: false,
+        ..Default::default()
     }
 }
 
