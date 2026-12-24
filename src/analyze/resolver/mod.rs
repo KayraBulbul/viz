@@ -1018,7 +1018,7 @@ impl<'a> ResolverCtx<'a> {
         } else if call.is_method_call && qual == Some("super") {
             self.resolve_super_method(site)
         } else if call.is_method_call && site.family == LanguageFamily::Rust {
-            self.heuristic_method_fallback(site.family, &call.callee_name)
+            self.heuristic_method_fallback(site)
         } else {
             return None;
         };
@@ -1064,8 +1064,7 @@ impl<'a> ResolverCtx<'a> {
         if site.family == LanguageFamily::JsTs && call.is_constructor_call {
             return None;
         }
-        let name = &call.callee_name;
-        exact(self.same_file_qualified(site.file_idx, site.family, qual, name, site.mod_scope))
+        exact(self.same_file_qualified(site, qual))
     }
 
     fn resolve_unqualified_in_file(&self, site: &CallSite) -> Option<Resolution> {
@@ -1113,10 +1112,7 @@ impl<'a> ResolverCtx<'a> {
         let others = match family {
             // All `.go` files in the same directory and `package` share one namespace.
             LanguageFamily::Go => self.same_go_package_fn(file_idx, site.file, name),
-            LanguageFamily::JsTs
-                if !call.is_constructor_call
-                    && name.starts_with(|c: char| c.is_ascii_uppercase()) =>
-            {
+            LanguageFamily::JsTs if !call.is_constructor_call && is_upper_callee(call) => {
                 self.same_file_jsts_component_class(file_idx, name)
             }
             LanguageFamily::Python => self.same_file_constructor(file_idx, name),
@@ -1166,7 +1162,7 @@ impl<'a> ResolverCtx<'a> {
             }
         }
         if call.is_method_call {
-            return (self.heuristic_method_fallback(family, name), false);
+            return (self.heuristic_method_fallback(site), false);
         }
         if qual.is_some() {
             return (Vec::new(), false);
@@ -1217,12 +1213,12 @@ impl<'a> ResolverCtx<'a> {
         hits
     }
 
-    fn heuristic_method_fallback(
-        &self,
-        family: LanguageFamily,
-        callee_name: &str,
-    ) -> Vec<(usize, Confidence)> {
-        let named = self.named(family, callee_name).iter().copied();
+    /// Any method of that name in the project.
+    fn heuristic_method_fallback(&self, site: &CallSite) -> Vec<(usize, Confidence)> {
+        let named = self
+            .named(site.family, &site.call.callee_name)
+            .iter()
+            .copied();
         capped_heuristic(named.filter(|&i| self.indexed[i].kind == SymbolKind::Method))
     }
 
@@ -1233,7 +1229,7 @@ impl<'a> ResolverCtx<'a> {
             }
         }
         if site.family != LanguageFamily::Rust {
-            return self.heuristic_method_fallback(site.family, &site.call.callee_name);
+            return self.heuristic_method_fallback(site);
         }
         // Rust `self.method()` / `Self::method()` stays inside the same crate (prevents derived
         // `Self::default()` / `self.clone()` in crate X from linking to crate Y).
@@ -1595,14 +1591,11 @@ impl<'a> ResolverCtx<'a> {
         self.resolve_in_bases(file_idx, LanguageFamily::Python, class_name, "__init__")
     }
 
-    fn same_file_qualified(
-        &self,
-        file_idx: usize,
-        family: LanguageFamily,
-        qual: &str,
-        callee_name: &str,
-        caller_mod_scope: &str,
-    ) -> Vec<usize> {
+    /// Same-file definitions of `qual.callee()`: class members, namespaced functions, aliases and
+    /// inherited methods.
+    fn same_file_qualified(&self, site: &CallSite, qual: &str) -> Vec<usize> {
+        let (file_idx, family) = (site.file_idx, site.family);
+        let callee_name = site.call.callee_name.as_str();
         if family == LanguageFamily::JsTs && matches!(qual, "exports" | "module.exports") {
             if let Some(hits) = self.jsts_exported_symbol(file_idx, callee_name) {
                 return hits;
@@ -1617,9 +1610,8 @@ impl<'a> ResolverCtx<'a> {
         let direct: Vec<usize> = candidates
             .filter(|&i| {
                 let info = &self.indexed[i];
-                info.module_scope == caller_mod_scope
-                    && ((info.kind == SymbolKind::Method
-                        && info.container.as_deref() == Some(qual))
+                info.module_scope == site.mod_scope
+                    && (info.is_method_of(qual)
                         || (info.lexical_parent_range.is_none()
                             && is_qualified_name(&info.qualified_name)))
             })

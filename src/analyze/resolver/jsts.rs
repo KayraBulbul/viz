@@ -11,7 +11,7 @@ struct Hop<'n> {
 }
 
 /// Capitalized callees may be React components, which are classes or functions.
-fn is_upper_callee(call: &RawCall) -> bool {
+pub(super) fn is_upper_callee(call: &RawCall) -> bool {
     call.callee_name
         .starts_with(|c: char| c.is_ascii_uppercase())
 }
