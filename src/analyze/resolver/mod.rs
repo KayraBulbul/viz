@@ -1,3 +1,4 @@
+use crate::analyze::odin::{BUILTIN, FILE_PRIVATE};
 use crate::analyze::{
     rust_crate_context, ExtractedFile, ImportKind, RawCall, RawDef, RawImport, RustCrateContext,
     RustWorkspaceInfo,
@@ -13,6 +14,7 @@ mod ccpp;
 mod go;
 mod jsts;
 mod lua;
+mod odin;
 mod python;
 mod rust;
 mod rust_paths;
@@ -131,9 +133,11 @@ struct PathIndexes {
     by_file_path: HashMap<String, usize>,
     by_module_path: HashMap<(LanguageFamily, String), Vec<usize>>,
     python_packages: HashSet<String>,
-    go_packages: HashMap<(String, String), Vec<usize>>,
+    go_packages: HashMap<PackageKey, Vec<usize>>,
     go_dir_files: HashMap<String, Vec<usize>>,
     ccpp: CcppFiles,
+    odin_dir_files: HashMap<String, Vec<usize>>,
+    odin_aliases: HashMap<(PackageKey, String), Vec<(usize, usize)>>,
     ccpp_known_namespaces: HashSet<String>,
     rust_contexts: Vec<Option<RustCrateContext>>,
     rust_aliased_names: HashSet<String>,
@@ -183,6 +187,22 @@ impl PathIndexes {
                         ix.python_packages.insert(parent_dir(path).to_string());
                     }
                 }
+                LanguageFamily::Odin => {
+                    let key = go_package_key(file);
+                    let aliases = file.imports.iter().enumerate();
+                    for (i, imp) in aliases.filter(|(_, imp)| imp.kind == ImportKind::Symbol) {
+                        let alias = (key.clone(), imp.local_name.clone());
+                        ix.odin_aliases
+                            .entry(alias)
+                            .or_default()
+                            .push((file_idx, i));
+                    }
+                    ix.go_packages.entry(key).or_default().push(file_idx);
+                    if !path.ends_with("_test.odin") {
+                        let dir = parent_dir(path).to_string();
+                        ix.odin_dir_files.entry(dir).or_default().push(file_idx);
+                    }
+                }
                 LanguageFamily::Go => {
                     let dir = parent_dir(path);
                     ix.go_packages
@@ -220,17 +240,24 @@ impl PathIndexes {
     }
 }
 
-fn go_package_key(file: &ExtractedFile) -> (String, String) {
+/// Files of one directory and `package` name share a namespace (Go and Odin).
+type PackageKey = (LanguageFamily, String, String);
+
+fn go_package_key(file: &ExtractedFile) -> PackageKey {
     let package = file.package_name.clone().unwrap_or_default();
-    (parent_dir(&file.path).to_string(), package)
+    (
+        file.language.family(),
+        parent_dir(&file.path).to_string(),
+        package,
+    )
 }
 
 /// One table per language family, so lookups by `&str` need no `(family, String)` key.
 #[derive(Default)]
-struct ByFamily<T>([T; 6]);
+struct ByFamily<T>([T; 7]);
 
 // `ByFamily` holds one slot per `LanguageFamily` variant, indexed by discriminant.
-const _: () = assert!(LanguageFamily::CCpp as usize == 5);
+const _: () = assert!(LanguageFamily::Odin as usize == 6);
 
 impl<T> ByFamily<T> {
     fn of(&self, family: LanguageFamily) -> &T {
@@ -456,6 +483,17 @@ fn declared_namespaces(file: &ExtractedFile) -> impl Iterator<Item = &str> {
     types_in(file, "__ns__")
 }
 
+/// Whether `file` declares the Odin procedure `name` visible to that file only; the extractor
+/// stores these in `defined_types` under a reserved key.
+fn declares_file_private(file: &ExtractedFile, name: &str) -> bool {
+    declares_type_in(file, FILE_PRIVATE, name)
+}
+
+/// Whether `file` marks the Odin procedure `name` as `@(builtin)`.
+fn declares_odin_builtin(file: &ExtractedFile, name: &str) -> bool {
+    declares_type_in(file, BUILTIN, name)
+}
+
 fn external_node(call: &RawCall, id: String, label: String) -> Node {
     Node {
         id,
@@ -489,6 +527,9 @@ fn resolve_file_calls(
     let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::new();
     let mut seen_external: HashMap<String, usize> = HashMap::new();
     for call in &file.calls {
+        if ctx.is_odin_conversion(file, call) {
+            continue;
+        }
         let Some(caller_key) = find_enclosing_def(enclosing, call.byte).or(module_node) else {
             continue;
         };
@@ -601,6 +642,8 @@ pub fn resolve_graph(
         python_packages: &paths.python_packages,
         go_packages: &paths.go_packages,
         go_dir_files: &paths.go_dir_files,
+        odin_dir_files: &paths.odin_dir_files,
+        odin_aliases: &paths.odin_aliases,
         go_modules: &rust_ws.go_modules,
         includes: IncludeIndex::new(files, &paths),
         rust_contexts: &paths.rust_contexts,
@@ -715,8 +758,10 @@ struct ResolverCtx<'a> {
     by_file_path: &'a HashMap<String, usize>,
     by_class_name: &'a NameIndex,
     python_packages: &'a HashSet<String>,
-    go_packages: &'a HashMap<(String, String), Vec<usize>>,
+    go_packages: &'a HashMap<PackageKey, Vec<usize>>,
     go_dir_files: &'a HashMap<String, Vec<usize>>,
+    odin_dir_files: &'a HashMap<String, Vec<usize>>,
+    odin_aliases: &'a HashMap<(PackageKey, String), Vec<(usize, usize)>>,
     go_modules: &'a [(String, String)],
     includes: IncludeIndex<'a>,
     rust_contexts: &'a [Option<RustCrateContext>],
@@ -954,8 +999,10 @@ impl<'a> ResolverCtx<'a> {
             return Some(found);
         }
         let others = match family {
-            // All `.go` files in the same directory and `package` share one namespace.
-            LanguageFamily::Go => self.same_go_package_fn(file_idx, site.file, name),
+            // All files in the same directory and `package` share one namespace.
+            LanguageFamily::Go | LanguageFamily::Odin => {
+                self.same_go_package_fn(file_idx, site.file, name)
+            }
             LanguageFamily::JsTs if !call.is_constructor_call && is_upper_callee(call) => {
                 self.same_file_jsts_component_class(file_idx, name)
             }
@@ -1486,6 +1533,7 @@ impl<'a> ResolverCtx<'a> {
             LanguageFamily::Lua => self.resolve_lua_imports(site),
             LanguageFamily::CCpp => self.resolve_ccpp_imports(site),
             LanguageFamily::Python => self.resolve_python_imports(site),
+            LanguageFamily::Odin => self.resolve_odin_imports(site),
         }
     }
 }
@@ -1526,6 +1574,8 @@ fn is_builtin_call(site: &CallSite) -> bool {
         (LanguageFamily::Lua, Some(qual)) => is_lua_builtin_global(qual),
         (LanguageFamily::Lua, None) => free_call && is_lua_builtin_fn(name),
         (LanguageFamily::Go, None) => free_call && is_go_builtin_fn(name),
+        // Nothing but imports, the package and the implicit base packages is in scope.
+        (LanguageFamily::Odin, None) => free_call,
         (LanguageFamily::CCpp, None) => {
             free_call && !call.is_constructor_call && is_c_stdlib_fn(name)
         }

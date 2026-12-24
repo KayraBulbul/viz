@@ -104,6 +104,7 @@ Calling `setup()` is optional. These are the defaults: >lua
         "package.json",
         "pyproject.toml",
         "compile_commands.json",
+        "ols.json",
         ".stylua.toml",
       },
       window = {

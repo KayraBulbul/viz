@@ -21,7 +21,7 @@ It needs no language server and no build of your project. When a language server
 
 ## Features
 
-- **Ten languages**: TypeScript, JavaScript, TSX, JSX, Python, Rust, Go, Lua, C and C++.
+- **Eleven languages**: TypeScript, JavaScript, TSX, JSX, Python, Rust, Go, Lua, Odin, C and C++.
 - **Both directions**: outgoing calls (what does this call?) and incoming calls (who calls this?).
 - **Start anywhere**: from the project's entry points with `:Viz`, or from the function under the cursor with `:VizCursor`.
 - **Live preview**: the right pane shows the highlighted source of the selected function.
@@ -118,6 +118,7 @@ require("viz").setup({
     "package.json",
     "pyproject.toml",
     "compile_commands.json",
+    "ols.json",
     ".stylua.toml",
   },
   window = {
@@ -210,6 +211,8 @@ The graph is printed on stdout as one JSON object:
 ## Limitations
 
 viz reads syntax and does not run a compiler or type checker. Calls made through dynamic dispatch, function pointers or reflection can be missed, matched as a best guess (`~`), or left unresolved and shown as external. The `lsp` option, on by default, fills in some of these when a language server is attached.
+
+Odin packages are directories: a call resolves within its file, then its package, then through `import` paths. Relative imports and the `core:`, `vendor:` and `base:` collections resolve when those directories are inside the scanned tree, so scan an Odin installation root to link `core:fmt` and friends (a `core/` directory of your own takes its place); other imports are external. Calls through struct fields (`obj->proc()`) stay external, and `when`-conditional or OS-suffixed duplicates are best guesses.
 
 ## Contributing
 
