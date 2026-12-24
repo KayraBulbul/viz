@@ -136,6 +136,7 @@ impl<'a> ExtractCtx<'a> {
                 "lambda_expression" => self.fn_ranges.push((node.start_byte(), node.end_byte())),
                 "call_expression" => self.record_call_expression(node),
                 "new_expression" => self.record_new_expression(node),
+                "field_initializer" => self.record_base_initializer(node),
                 _ => {}
             }
             if marks != self.marks() {
@@ -415,9 +416,32 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn record_new_expression(&mut self, node: Node<'a>) {
-        let Some(ty_node) = node.child_by_field_name("type") else {
+        if let Some(ty_node) = node.child_by_field_name("type") {
+            self.record_constructor_call(node, ty_node);
+        }
+    }
+
+    /// `Derived() : Base(x), member_(x)`: only the class itself (delegating constructor) and its
+    /// bases known from this file are constructor calls; a member initializer never is.
+    fn record_base_initializer(&mut self, node: Node<'a>) {
+        let (Some(class), Some(ty_node)) = (
+            self.class_stack.last().cloned().flatten(),
+            node.named_child(0),
+        ) else {
             return;
         };
+        let name = last_segment(ty_node, self.source);
+        if name == class
+            || self
+                .class_bases
+                .get(&class)
+                .is_some_and(|b| b.contains(&name))
+        {
+            self.record_constructor_call(node, ty_node);
+        }
+    }
+
+    fn record_constructor_call(&mut self, node: Node<'a>, ty_node: Node<'a>) {
         let (name, qualifier, raw_target) = scoped_target(ty_node, self.source);
         // A type with a missing leaf (`Foo::`) is not a constructor call.
         if name.is_empty() || name.ends_with("::") {
@@ -554,7 +578,7 @@ fn extract_ccpp_qualified_text(node: Node<'_>, source: &str) -> String {
                 }
                 curr = n.child_by_field_name("scope");
             }
-            "template_type" | "template_function" => curr = template_name(n),
+            "template_type" | "template_function" | "template_method" => curr = template_name(n),
             "nested_namespace_specifier" => {
                 let raw = node_text(n, source)
                     .split("::")
@@ -582,7 +606,7 @@ fn extract_ccpp_qualified_text(node: Node<'_>, source: &str) -> String {
 
 fn extract_ccpp_leaf_text(node: Node<'_>, source: &str) -> String {
     let named = match node.kind() {
-        "template_type" | "template_function" => template_name(node),
+        "template_type" | "template_function" | "template_method" => template_name(node),
         _ => Some(node),
     };
     named.map_or_else(String::new, |n| {

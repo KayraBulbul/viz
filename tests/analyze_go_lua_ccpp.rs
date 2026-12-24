@@ -1415,3 +1415,57 @@ fn cpp_macro_prefixed_out_of_line_methods_keep_their_class() {
         [(size.id.as_str(), Confidence::Exact)]
     );
 }
+
+#[test]
+fn cpp_base_and_delegating_constructors_in_member_initializer_lists_are_calls() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.cpp"),
+        "class Base { public: Base(int x) {} };\n\
+         int member_(int v) { return v; }\n\
+         class Derived : public Base {\n\
+         public:\n\
+         \x20 Derived(int x);\n\
+         \x20 Derived() : Derived(1) {}\n\
+         \x20 Derived(int x, int y) : Base(x), member_(y) {}\n\
+         \x20 int member_;\n\
+         };\n\
+         Derived::Derived(int x) : Base(x), member_(x) {}\n",
+    )
+    .expect("write a.cpp");
+
+    let graph = scan_no_cache(&dir);
+    let callees = |line: usize| -> Vec<String> {
+        let caller = graph
+            .nodes
+            .iter()
+            .find(|n| n.qualified_name == "Derived::Derived" && n.line == line)
+            .unwrap_or_else(|| panic!("no Derived::Derived at line {line}"));
+        let mut ids: Vec<_> = edges_from(&graph, &caller.id)
+            .into_iter()
+            .map(|(id, _)| id.to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    // `Derived() : Derived(1)` delegates to the `(int)` overload defined at line 10.
+    assert!(callees(6).contains(&"a.cpp::Derived::Derived:10".to_string()));
+    // Base constructors are called by both the in-class and the out-of-line constructor.
+    assert_eq!(callees(7), ["a.cpp::Base::Base:1"]);
+    assert_eq!(callees(10), ["a.cpp::Base::Base:1"]);
+    // The bases of a class declared in a header are unknown here: no junk edge for `member_`.
+    fs::write(
+        dir.path().join("b.h"),
+        "class B : public Base { B(int x); int member_; };\n",
+    )
+    .expect("write b.h");
+    fs::write(
+        dir.path().join("b.cpp"),
+        "#include \"b.h\"\nB::B(int x) : Base(x), member_(x) {}\n",
+    )
+    .expect("write b.cpp");
+    let graph = scan_no_cache(&dir);
+    let b_ctor = find_node(&graph, "b.cpp", "B::B");
+    assert!(edges_from(&graph, &b_ctor.id).is_empty());
+    assert!(graph.nodes.iter().all(|n| !n.external), "no external node");
+}
