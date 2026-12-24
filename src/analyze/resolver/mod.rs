@@ -611,6 +611,7 @@ fn resolve_file_calls(
     module_id: Option<&str>,
 ) -> FileResult {
     let file = &ctx.files[file_idx];
+    let family = file.language.family();
     let indexed = ctx.indexed;
     let mut edges: Vec<Edge> = Vec::new();
     let mut externals: Vec<Node> = Vec::new();
@@ -631,8 +632,15 @@ fn resolve_file_calls(
                 },
             };
 
-        let (resolved, known_external_import) =
-            ctx.resolve_call(file_idx, file, call, caller_container, caller_mod_scope);
+        let site = CallSite {
+            file_idx,
+            file,
+            family,
+            call,
+            container: caller_container,
+            mod_scope: caller_mod_scope,
+        };
+        let (resolved, known_external_import) = ctx.resolve_call(&site);
         let mut push = |callee_key: usize, callee_id: &str, confidence| {
             if seen_edges.insert((caller_key, callee_key, call.line, call.col)) {
                 if callee_key != caller_key && callee_key < indexed.len() {
@@ -833,14 +841,14 @@ fn exact(hits: Vec<usize>) -> Option<Resolution> {
     some_tagged(hits, Confidence::Exact).map(|matches| (matches, false))
 }
 
-fn external_import() -> Option<Resolution> {
-    Some((Vec::new(), true))
+fn external_import() -> Resolution {
+    (Vec::new(), true)
 }
 
 fn import_resolution(lookup: ImportLookup) -> Option<Resolution> {
     match lookup {
         ImportLookup::Matched(matches) => Some((matches, false)),
-        ImportLookup::ExternalImport => external_import(),
+        ImportLookup::ExternalImport => Some(external_import()),
         ImportLookup::NotImported => None,
     }
 }
@@ -962,33 +970,14 @@ impl<'a> ResolverCtx<'a> {
 
     /// Resolves one call through the language-independent ladder: receiver rules, explicit
     /// paths, same-file scope, imports, builtins, then project-wide guesses.
-    fn resolve_call(
-        &self,
-        file_idx: usize,
-        file: &ExtractedFile,
-        call: &RawCall,
-        caller_container: Option<&str>,
-        caller_mod_scope: &str,
-    ) -> Resolution {
-        let site = CallSite {
-            file_idx,
-            file,
-            family: file.language.family(),
-            call,
-            container: caller_container,
-            mod_scope: caller_mod_scope,
-        };
-        self.resolve_receiver_call(&site)
-            .or_else(|| self.resolve_explicit_path(&site))
-            .or_else(|| self.resolve_in_same_file(&site))
-            .or_else(|| {
-                let (file, family) = (site.file, site.family);
-                let lookup = self.resolve_via_imports(file_idx, file, family, call, site.mod_scope);
-                import_resolution(lookup)
-            })
-            .or_else(|| is_builtin_call(&site).then(|| (Vec::new(), true)))
-            .or_else(|| self.resolve_rust_unimported_path(&site))
-            .unwrap_or_else(|| self.resolve_project_wide(&site))
+    fn resolve_call(&self, site: &CallSite) -> Resolution {
+        self.resolve_receiver_call(site)
+            .or_else(|| self.resolve_explicit_path(site))
+            .or_else(|| self.resolve_in_same_file(site))
+            .or_else(|| import_resolution(self.resolve_via_imports(site)))
+            .or_else(|| is_builtin_call(site).then(external_import))
+            .or_else(|| self.resolve_rust_unimported_path(site))
+            .unwrap_or_else(|| self.resolve_project_wide(site))
     }
 
     /// `self.f()` / `Self::f()` / `super.f()`, and every Rust `.method()` call.
@@ -1021,9 +1010,9 @@ impl<'a> ResolverCtx<'a> {
             LanguageFamily::CCpp => {
                 let clean = qual.strip_prefix("::").unwrap_or(qual);
                 let is_std = clean == "std" || clean.starts_with("std::");
-                is_std.then(|| (Vec::new(), true))
+                is_std.then(external_import)
             }
-            LanguageFamily::Rust if is_rust_stdlib_path(qual) => external_import(),
+            LanguageFamily::Rust if is_rust_stdlib_path(qual) => Some(external_import()),
             LanguageFamily::Rust if is_rust_relative_or_crate_path(qual) => {
                 let mut visited = HashSet::new();
                 let (matches, confidence) = self.resolve_rust_module_path(
@@ -1095,7 +1084,7 @@ impl<'a> ResolverCtx<'a> {
                 return found;
             }
         }
-        (Vec::new(), true)
+        external_import()
     }
 
     /// Definitions reachable without an import: lexical scope, class members, same package.
@@ -1128,7 +1117,7 @@ impl<'a> ResolverCtx<'a> {
             // still the constructor.
             if family == LanguageFamily::JsTs
                 && self.file_declares_type(file_idx, name)
-                && !(self.same_file_in_scope(file_idx, family, call, site.mod_scope))
+                && !(self.same_file_in_scope(site))
                     .iter()
                     .any(|&i| self.indexed[i].qualified_name == *name)
             {
@@ -1145,17 +1134,13 @@ impl<'a> ResolverCtx<'a> {
                     return Some(found);
                 }
             }
-            let scoped =
-                self.resolve_ccpp_unqualified_in_scopes(file_idx, site.file, call, site.mod_scope);
-            if let Some(found) = import_resolution(scoped) {
+            if let Some(found) = import_resolution(self.resolve_ccpp_unqualified_in_scopes(site)) {
                 return Some(found);
             }
             if let Some(found) = exact(self.same_file_ccpp_constructor(file_idx, name)) {
                 return Some(found);
             }
-        } else if let Some(found) =
-            exact(self.same_file_in_scope(file_idx, family, call, site.mod_scope))
-        {
+        } else if let Some(found) = exact(self.same_file_in_scope(site)) {
             return Some(found);
         }
         let others = match family {
@@ -1634,23 +1619,18 @@ impl<'a> ResolverCtx<'a> {
             || top_level.is_some_and(|types| types.contains(class_name))
     }
 
-    fn same_file_in_scope(
-        &self,
-        file_idx: usize,
-        family: LanguageFamily,
-        call: &RawCall,
-        caller_mod_scope: &str,
-    ) -> Vec<usize> {
-        if family == LanguageFamily::CCpp && !caller_mod_scope.is_empty() {
-            let mut scopes = ccpp_enclosing_scopes(caller_mod_scope).into_iter();
+    fn same_file_in_scope(&self, site: &CallSite) -> Vec<usize> {
+        let (file_idx, call, mod_scope) = (site.file_idx, site.call, site.mod_scope);
+        if site.family == LanguageFamily::CCpp && !mod_scope.is_empty() {
+            let mut scopes = ccpp_scope_chain(mod_scope);
             return scopes
                 .find_map(|scope| {
-                    let hits = self.same_file_in_exact_scope(file_idx, call, &scope);
+                    let hits = self.same_file_in_exact_scope(file_idx, call, scope);
                     (!hits.is_empty()).then_some(hits)
                 })
                 .unwrap_or_default();
         }
-        self.same_file_in_exact_scope(file_idx, call, caller_mod_scope)
+        self.same_file_in_exact_scope(file_idx, call, mod_scope)
     }
 
     fn same_file_in_exact_scope(
@@ -1779,34 +1759,24 @@ impl<'a> ResolverCtx<'a> {
         Vec::new()
     }
 
-    fn resolve_via_imports(
-        &self,
-        file_idx: usize,
-        file: &ExtractedFile,
-        family: LanguageFamily,
-        call: &RawCall,
-        caller_mod_scope: &str,
-    ) -> ImportLookup {
-        match family {
-            LanguageFamily::Rust => {
-                self.resolve_rust_imports_in_scope(file_idx, file, call, caller_mod_scope)
-            }
-            LanguageFamily::JsTs => self.resolve_jsts_imports(file_idx, file, call),
-            LanguageFamily::Go => self.resolve_go_imports(file_idx, file, call),
-            LanguageFamily::Lua => self.resolve_lua_imports(file_idx, file, call),
-            LanguageFamily::CCpp => {
-                self.resolve_ccpp_imports(file_idx, file, call, caller_mod_scope)
-            }
-            LanguageFamily::Python => self.resolve_python_imports(file_idx, file, call),
+    fn resolve_via_imports(&self, site: &CallSite) -> ImportLookup {
+        match site.family {
+            LanguageFamily::Rust => self.resolve_rust_imports_in_scope(
+                site.file_idx,
+                site.file,
+                site.call,
+                site.mod_scope,
+            ),
+            LanguageFamily::JsTs => self.resolve_jsts_imports(site),
+            LanguageFamily::Go => self.resolve_go_imports(site),
+            LanguageFamily::Lua => self.resolve_lua_imports(site),
+            LanguageFamily::CCpp => self.resolve_ccpp_imports(site),
+            LanguageFamily::Python => self.resolve_python_imports(site),
         }
     }
 
-    fn resolve_python_imports(
-        &self,
-        file_idx: usize,
-        file: &ExtractedFile,
-        call: &RawCall,
-    ) -> ImportLookup {
+    fn resolve_python_imports(&self, site: &CallSite) -> ImportLookup {
+        let (file_idx, file, call) = (site.file_idx, site.file, site.call);
         let family = LanguageFamily::Python;
         let unqualified = call.qualifier.is_none() && !call.is_method_call;
         let mut scan = ImportScan::default();

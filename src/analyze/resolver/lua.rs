@@ -220,12 +220,8 @@ impl<'a> ResolverCtx<'a> {
         requests.collect()
     }
 
-    pub(super) fn resolve_lua_imports(
-        &self,
-        file_idx: usize,
-        file: &ExtractedFile,
-        call: &RawCall,
-    ) -> ImportLookup {
+    pub(super) fn resolve_lua_imports(&self, site: &CallSite) -> ImportLookup {
+        let (file_idx, file, call) = (site.file_idx, site.file, site.call);
         let mut matched_external_import = false;
         let mut matched_project_import = false;
         let mut exact_matches: BTreeSet<usize> = BTreeSet::new();

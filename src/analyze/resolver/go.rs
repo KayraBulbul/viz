@@ -112,12 +112,8 @@ impl<'a> ResolverCtx<'a> {
         (!matching.is_empty()).then_some(matching)
     }
 
-    pub(super) fn resolve_go_imports(
-        &self,
-        _file_idx: usize,
-        file: &ExtractedFile,
-        call: &RawCall,
-    ) -> ImportLookup {
+    pub(super) fn resolve_go_imports(&self, site: &CallSite) -> ImportLookup {
+        let (file, call) = (site.file, site.call);
         let mut matched_external_import = false;
         let mut matched_project_import = false;
         let mut exact_matches: BTreeSet<usize> = BTreeSet::new();

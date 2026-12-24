@@ -119,23 +119,18 @@ impl<'a> ResolverCtx<'a> {
         usings
     }
 
-    pub(super) fn resolve_ccpp_unqualified_in_scopes(
-        &self,
-        file_idx: usize,
-        file: &ExtractedFile,
-        call: &RawCall,
-        caller_mod_scope: &str,
-    ) -> ImportLookup {
+    pub(super) fn resolve_ccpp_unqualified_in_scopes(&self, site: &CallSite) -> ImportLookup {
+        let (file_idx, call) = (site.file_idx, site.call);
         let reachable = self.ccpp_included_files(file_idx);
         let name = call.callee_name.as_str();
-        let usings = self.ccpp_usings(file_idx, file, &reachable, name, true);
+        let usings = self.ccpp_usings(file_idx, site.file, &reachable, name, true);
         if !usings.symbols.is_empty() {
             return lookup_result(usings.symbols, false);
         }
 
         // Walk enclosing namespaces innermost -> global; at EACH scope check same-file first
         // and then included headers BEFORE moving outward to the parent/global scope.
-        for scope in ccpp_scope_chain(caller_mod_scope) {
+        for scope in ccpp_scope_chain(site.mod_scope) {
             let same = self.same_file_in_exact_scope(file_idx, call, scope);
             if !same.is_empty() {
                 return lookup_result(same, false);
@@ -174,17 +169,12 @@ impl<'a> ResolverCtx<'a> {
             .collect()
     }
 
-    pub(super) fn resolve_ccpp_imports(
-        &self,
-        file_idx: usize,
-        file: &ExtractedFile,
-        call: &RawCall,
-        caller_mod_scope: &str,
-    ) -> ImportLookup {
+    pub(super) fn resolve_ccpp_imports(&self, site: &CallSite) -> ImportLookup {
+        let (file_idx, call, caller_mod_scope) = (site.file_idx, site.call, site.mod_scope);
         let reachable = self.ccpp_included_files(file_idx);
         let name = call.callee_name.as_str();
         let plain_call = call.qualifier.is_none() && !call.is_method_call;
-        let usings = self.ccpp_usings(file_idx, file, &reachable, name, plain_call);
+        let usings = self.ccpp_usings(file_idx, site.file, &reachable, name, plain_call);
         let mut exact = usings.symbols;
 
         if call.is_constructor_call {
@@ -306,17 +296,12 @@ fn in_qualifier(info: &IndexedNode, qual: &str) -> bool {
 }
 
 /// C++ enclosing namespace scopes from innermost to outermost, ending with `""` (global).
-fn ccpp_scope_chain(scope: &str) -> impl Iterator<Item = &str> {
+pub(super) fn ccpp_scope_chain(scope: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(scope), |s| {
         s.rsplit_once("::").map(|(parent, _)| parent)
     })
     .take_while(|s| !s.is_empty())
     .chain(once(""))
-}
-
-/// Owned form of `ccpp_scope_chain`.
-pub(super) fn ccpp_enclosing_scopes(scope: &str) -> Vec<String> {
-    ccpp_scope_chain(scope).map(str::to_string).collect()
 }
 
 /// Checks whether `class_name` is declared as a class/struct/union in `expected_class_scope`
