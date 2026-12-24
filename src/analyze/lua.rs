@@ -188,6 +188,9 @@ impl<'a> ExtractCtx<'a> {
         self.open_frame();
         self.fn_ranges.push((func.start_byte(), func.end_byte()));
         self.scopes.extend(scope);
+        if self.takes_self(func) {
+            self.declare_opaque("self");
+        }
         for param in func
             .child_by_field_name("parameters")
             .map_or(vec![], named_children)

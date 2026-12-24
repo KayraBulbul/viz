@@ -1896,6 +1896,9 @@ do local t = require("u") t.eq() end
 local t = t
 t.eq()
 eq()
+local self = require("t")
+local M = {}
+function M:method() local eq = self.eq eq() end
 "#,
         ),
     ];
@@ -1914,6 +1917,7 @@ eq()
             exact("u.lua::M.eq:2"),
             exact("t.lua::M.eq:2"),
             exact("t.lua::M.eq:2"),
+            external("eq"),
         ]
     );
 }
