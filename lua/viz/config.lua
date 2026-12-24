@@ -16,6 +16,7 @@ M.defaults = {
     "package.json",
     "pyproject.toml",
     "compile_commands.json",
+    "ols.json",
     ".stylua.toml",
   },
   window = {
