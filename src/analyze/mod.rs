@@ -828,7 +828,35 @@ pub(crate) fn header<'a>(source: &'a str, span: TsNode<'_>, body: Option<TsNode<
         .map(|body| body.start_byte())
         .filter(|&end| end >= span.start_byte())
         .unwrap_or(span.end_byte());
-    source.get(span.start_byte()..end).unwrap_or("")
+    let text = source.get(span.start_byte()..end).unwrap_or("");
+    // Error recovery can leave the real body's `{` in the header and report a later block (or
+    // none) as the body; where bodies are braced, the first brace is then the best place to stop.
+    let braced = body.is_none_or(|body| source.as_bytes().get(body.start_byte()) == Some(&b'{'));
+    if braced && has_error_before(span, end) {
+        text.split('{').next().unwrap_or(text)
+    } else {
+        text
+    }
+}
+
+/// Whether error recovery left an `ERROR` node inside `span` that starts before byte `end`.
+/// (`has_error` alone is also true for `MISSING` nodes, which valid `Options o = {}` produces.)
+fn has_error_before(span: TsNode<'_>, end: usize) -> bool {
+    let mut cursor = span.walk();
+    loop {
+        let node = cursor.node();
+        let in_header = node.start_byte() < end;
+        if in_header && node.is_error() {
+            return true;
+        }
+        if !(in_header && node.has_error() && cursor.goto_first_child()) {
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 /// Collapses a definition header (see `header`) to one line of at most `MAX_SIGNATURE_LEN`.

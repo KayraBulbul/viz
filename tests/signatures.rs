@@ -116,6 +116,19 @@ fn c_cpp_signatures_stop_at_the_body_when_the_grammar_hides_it() {
         )],
         &[("P", "P() : a{1}, b{2}"), ("W", "W::W(int n) try : n(n)")],
     );
+    check(
+        &[(
+            "b.cpp",
+            "struct A {\n  A(O o = {}) = delete;\n  A(int a, O o = O{}) = default;\n};\n\
+             struct V { int n; V(O o); };\n\
+             V::V(O o = {}) try : n{o} { check(o); } catch (...) { recover(); }\n",
+        )],
+        &[
+            ("A", "A(O o = {}) = delete"),
+            ("A", "A(int a, O o = O{}) = default"),
+            ("V", "V::V(O o = {}) try : n{o}"),
+        ],
+    );
     // Macro calls before a definition make the parser put the body's `{` in an ERROR node and
     // name the function after the macro; the signature must still end before the body.
     check(
@@ -128,6 +141,39 @@ fn c_cpp_signatures_stop_at_the_body_when_the_grammar_hides_it() {
             "IMPLEMENT_DUP_FUNCTION",
             "IMPLEMENT_FUNCTIONS(NAME) IMPLEMENT_DUP_FUNCTION(NAME) static int name_new(int **val)",
         )],
+    );
+}
+
+#[test]
+fn signatures_of_code_that_does_not_parse_stop_at_the_first_brace() {
+    // Error recovery reports a later block (or none) as the body, so the header would run
+    // into the real one.
+    check(
+        &[(
+            "a.cpp",
+            "extern template Tree* Tree::Add<kBack>(Tree* t, Rep* r);\n\n\
+             inline Tree* Tree::Append(Tree* t, Rep* r) {\n  if (IS_DATA(IsEdge(r))) {\n    \
+             return Tree::Add<kBack>(t, r);\n  }\n  return AppendSlow(t, r);\n}\n",
+        )],
+        &[("Append", "* Tree::Append(Tree* t, Rep* r)")],
+    );
+    check(
+        &[(
+            "a.ts",
+            "function useIt(a: number): {\n  const x = go(a);\n  if (x) { b() }\n  return x;\n}\n",
+        )],
+        &[("useIt", "function useIt(a: number)")],
+    );
+    check(
+        &[(
+            "a.go",
+            "package a\n\nfunc From[K any](m map[K]V order []K) Map[K] {\n\tom := New[K, V]()\n\t\
+             if x { om.y() }\n\treturn om\n}\n",
+        )],
+        &[
+            ("<module>", "<module a.go>"), // the broken parse leaves the body's calls outside
+            ("From", "func From[K any](m map[K]V order []K) Map[K]"),
+        ],
     );
 }
 
