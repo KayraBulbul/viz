@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, line_count, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall,
-    RawDef, RawImport,
+    format_signature, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
+    RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -47,19 +47,15 @@ pub(crate) fn extract_ccpp(
     };
     ctx.walk_iterative(tree.root_node());
     ExtractedFile {
-        path: path.to_string(),
-        language,
         defs: ctx.defs,
         imports: ctx.imports,
         calls: ctx.calls,
         class_bases: ctx.class_bases,
         defined_types: ctx.defined_types,
-        declared_mods: Vec::new(),
-        package_name: None,
         // C initializers are constant expressions, so file-scope calls in C are macros
         // (parser tables of `SHIFT(5)`); only C++ initializers run code.
         allow_module_entry: language == Language::Cpp,
-        line_count: line_count(source),
+        ..ExtractedFile::new(path, language, source)
     }
 }
 
@@ -420,12 +416,10 @@ impl<'a> ExtractCtx<'a> {
             col: start.column + 1,
             signature: format_signature(sig_source),
             is_exported,
-            is_export_only: false,
-            inner_self_name: None,
-            in_anon_wrapper: false,
             is_main,
             start_byte: span_node.start_byte(),
             end_byte: node.end_byte(),
+            ..Default::default()
         });
 
         self.scopes.push(name);
@@ -612,8 +606,7 @@ fn new_call(
         line: pos.row + 1,
         col: pos.column + 1,
         byte: node.start_byte(),
-        is_method_call: false,
-        is_constructor_call: false,
+        ..Default::default()
     }
 }
 
@@ -723,13 +716,11 @@ fn last_segment(node: Node<'_>, source: &str) -> String {
 fn glob_import(source_hint: &str, relative_dots: usize, module_scope: String) -> RawImport {
     RawImport {
         local_name: "*".to_string(),
-        imported_name: None,
         source_hint: source_hint.to_string(),
         kind: ImportKind::Glob,
         relative_dots,
         module_scope,
-        is_reexport: false,
-        is_aliased: false,
+        ..Default::default()
     }
 }
 
