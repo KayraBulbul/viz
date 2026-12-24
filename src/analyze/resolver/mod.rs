@@ -323,15 +323,16 @@ impl DefIndexes {
         ix
     }
 
-    /// Adds a synthetic `<module>` entry node to each file whose top-level calls need a caller.
-    /// Returns the node id per file.
+    /// Adds a synthetic `<module>` node to each file whose top-level calls need a caller.
+    /// Returns the index of that node per file.
     fn add_module_nodes(
         &mut self,
         files: &[ExtractedFile],
         enclosing: &[Vec<(usize, Option<usize>)>],
-    ) -> Vec<Option<String>> {
-        let mut ids = vec![None; files.len()];
+    ) -> Vec<Option<usize>> {
+        let mut module_nodes = vec![None; files.len()];
         for (file_idx, file) in files.iter().enumerate() {
+            let family = file.language.family();
             let enclosed =
                 |call: &RawCall| find_enclosing_def(&enclosing[file_idx], call.byte).is_some();
             if !file.allow_module_entry || file.calls.iter().all(enclosed) {
@@ -339,6 +340,7 @@ impl DefIndexes {
             }
             let id = format!("{}::<module>:1", file.path);
             let qualified_name = format!("{}::<module>", file.path);
+            module_nodes[file_idx] = Some(self.indexed.len());
             self.nodes.push(Node {
                 id: id.clone(),
                 name: "<module>".to_string(),
@@ -353,9 +355,9 @@ impl DefIndexes {
                 external: false,
             });
             self.indexed.push(IndexedNode {
-                id: id.clone(),
+                id,
                 file_path: file.path.clone(),
-                file_stem: module_stem(&file.path, file.language.family()),
+                file_stem: module_stem(&file.path, family),
                 qualified_name,
                 container: None,
                 module_scope: String::new(),
@@ -370,15 +372,14 @@ impl DefIndexes {
                 // A script's top level is where it starts; elsewhere initializers only run
                 // before the real `main`, which must stay the first entry point.
                 is_main: matches!(
-                    file.language.family(),
+                    family,
                     LanguageFamily::Python | LanguageFamily::JsTs | LanguageFamily::Lua
                 ),
                 start_byte: 0,
                 end_byte: usize::MAX,
             });
-            ids[file_idx] = Some(id);
         }
-        ids
+        module_nodes
     }
 }
 
@@ -655,7 +656,7 @@ fn resolve_file_calls(
     ctx: &ResolverCtx,
     file_idx: usize,
     enclosing: &EnclosingTable,
-    module_id: Option<&str>,
+    module_node: Option<usize>,
 ) -> FileResult {
     let file = &ctx.files[file_idx];
     let family = file.language.family();
@@ -666,26 +667,17 @@ fn resolve_file_calls(
     let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::new();
     let mut seen_external: HashMap<String, usize> = HashMap::new();
     for call in &file.calls {
-        let (caller_key, caller_id, caller_container, caller_mod_scope) =
-            match find_enclosing_def(enclosing, call.byte) {
-                Some(idx) => {
-                    let info = &indexed[idx];
-                    let container = info.container.as_deref();
-                    (idx, info.id.as_str(), container, info.module_scope.as_str())
-                }
-                None => match module_id {
-                    Some(id) => (usize::MAX, id, None, ""),
-                    None => continue,
-                },
-            };
-
+        let Some(caller_key) = find_enclosing_def(enclosing, call.byte).or(module_node) else {
+            continue;
+        };
+        let caller = &indexed[caller_key];
         let site = CallSite {
             file_idx,
             file,
             family,
             call,
-            container: caller_container,
-            mod_scope: caller_mod_scope,
+            container: caller.container.as_deref(),
+            mod_scope: &caller.module_scope,
         };
         let (resolved, known_external_import) = ctx.resolve_call(&site);
         let mut push = |callee_key: usize, callee_id: &str, confidence| {
@@ -694,7 +686,7 @@ fn resolve_file_calls(
                     called.push(callee_key);
                 }
                 edges.push(Edge {
-                    caller_id: caller_id.to_string(),
+                    caller_id: caller.id.clone(),
                     callee_id: callee_id.to_string(),
                     file: file.path.clone(),
                     line: call.line,
@@ -766,7 +758,7 @@ pub fn resolve_graph(
         .par_iter()
         .map(|nodes| enclosing_table(nodes, &defs.indexed))
         .collect();
-    let module_ids = defs.add_module_nodes(files, &enclosing);
+    let module_nodes = defs.add_module_nodes(files, &enclosing);
     let file_indexes: Vec<FileIndex> = (files.par_iter().zip(&defs.file_nodes))
         .map(|(file, nodes)| FileIndex::build(file, nodes, &defs.indexed))
         .collect();
@@ -805,8 +797,7 @@ pub fn resolve_graph(
             // A thread only ever locks its own slot, so this never blocks.
             let slot = rayon::current_thread_index().unwrap_or(0) % workers.len();
             let ctx = workers[slot].lock().unwrap();
-            let module_id = module_ids[file_idx].as_deref();
-            resolve_file_calls(&ctx, file_idx, &enclosing[file_idx], module_id)
+            resolve_file_calls(&ctx, file_idx, &enclosing[file_idx], module_nodes[file_idx])
         })
         .collect();
 
