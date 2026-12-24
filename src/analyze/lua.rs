@@ -29,6 +29,7 @@ impl LanguageExtractor for LuaExtractor {
             declared: Vec::new(),
             last_binding: 0,
             followable: HashSet::new(),
+            opaque: HashSet::new(),
             factory: None,
         };
         while let Some(event) = ctx.stack.pop() {
@@ -59,6 +60,7 @@ impl LanguageExtractor for LuaExtractor {
                 }
             }
         }
+        ctx.mark_uncertain();
         ctx.out
     }
 }
@@ -104,6 +106,8 @@ struct ExtractCtx<'a> {
     last_binding: usize,
     /// Bindings that hold a module, a part of one, or a table of this file.
     followable: HashSet<usize>,
+    /// Bindings, and fields of them (`M.f`), that may hold a value that cannot be followed.
+    opaque: HashSet<(usize, String)>,
     /// Start of the function the file returns, whose own `return` is what `require("x")()` gives.
     factory: Option<usize>,
 }
@@ -137,9 +141,10 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
-    /// Declares a parameter, loop variable or function.
-    fn declare_new(&mut self, name: &'a str) {
+    /// Declares a name whose value is unknown: a parameter, loop variable or function.
+    fn declare_opaque(&mut self, name: &'a str) {
         let binding = self.new_binding();
+        self.opaque.insert((binding, name.to_string()));
         self.declare(name, binding);
     }
 
@@ -157,6 +162,24 @@ impl<'a> ExtractCtx<'a> {
         global
     }
 
+    /// Marks the imports whose name may also hold something else, so that they only give guesses.
+    fn mark_uncertain(&mut self) {
+        let mut first: HashMap<(usize, &str), &RawImport> = HashMap::new();
+        for imp in self.out.imports.iter().filter(|imp| imp.binding != 0) {
+            let other = first.entry((imp.binding, &imp.local_name)).or_insert(imp);
+            let same = other.imported_name == imp.imported_name
+                && other.source_hint == imp.source_hint
+                && other.target == imp.target;
+            if !same {
+                self.opaque.insert((imp.binding, imp.local_name.clone()));
+            }
+        }
+        for imp in &mut self.out.imports {
+            let key = (imp.binding, imp.local_name.clone());
+            imp.uncertain = self.opaque.contains(&key);
+        }
+    }
+
     /// Descends into a function body; `scope` is the name its contents are qualified under.
     fn enter_fn(&mut self, func: Node<'a>, scope: Option<String>) {
         self.open_frame();
@@ -166,7 +189,7 @@ impl<'a> ExtractCtx<'a> {
             .child_by_field_name("parameters")
             .map_or(vec![], named_children)
         {
-            self.declare_new(text(param, self.source));
+            self.declare_opaque(text(param, self.source));
         }
         self.push_children(func);
     }
@@ -192,6 +215,7 @@ impl<'a> ExtractCtx<'a> {
             "for_generic_clause" | "for_numeric_clause" => {
                 for var in variables(node) {
                     let (name, binding) = (text(var, self.source), self.new_binding());
+                    self.opaque.insert((binding, name.to_string()));
                     self.stack.push(Walk::Declare(name, binding));
                 }
             }
@@ -232,8 +256,14 @@ impl<'a> ExtractCtx<'a> {
         let Some(target) = node.child_by_field_name("name") else {
             return false;
         };
-        if target.kind() == "identifier" && is_local(node) {
-            self.declare_new(text(target, self.source));
+        if target.kind() == "identifier" {
+            let name = text(target, self.source);
+            if is_local(node) {
+                self.declare_opaque(name);
+            } else {
+                let binding = self.binding(name);
+                self.opaque.insert((binding, name.to_string()));
+            }
         }
         self.define_fn(node, node, target, is_local(node))
     }
@@ -301,6 +331,10 @@ impl<'a> ExtractCtx<'a> {
         // siblings or corrupting scopes.
         if !exprs.is_empty() {
             let pairs = vars.len().min(exprs.len());
+            // The other names get further results of the last call, or nothing.
+            for (i, &var) in vars.iter().enumerate().skip(pairs) {
+                self.mark_opaque(var, declares(i));
+            }
             let extra = exprs[pairs..].iter().rev().map(|&e| Walk::Enter(e));
             self.stack.extend(extra);
             let pair = |i: usize| Walk::Pair {
@@ -313,6 +347,14 @@ impl<'a> ExtractCtx<'a> {
             return true;
         }
         false
+    }
+
+    /// Notes that `var` may hold a value that cannot be followed.
+    fn mark_opaque(&mut self, var: Node<'a>, declares: Option<usize>) {
+        if let Some(path) = extract_lua_path(var, self.source) {
+            let binding = declares.unwrap_or_else(|| self.binding(&path));
+            self.opaque.insert((binding, path));
+        }
     }
 
     fn handle_assign_pair(
@@ -348,6 +390,10 @@ impl<'a> ExtractCtx<'a> {
                 }
             }
         }
+        if val.kind() != "nil" {
+            self.mark_opaque(var, declares);
+        }
+
         match val.kind() {
             // `local f = function() ... end` or `M.foo = function() ... end`
             "function_definition" => return self.define_fn(stmt, val, var, declares.is_some()),

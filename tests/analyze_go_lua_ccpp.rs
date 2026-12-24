@@ -1917,6 +1917,51 @@ eq()
 }
 
 #[test]
+fn lua_names_that_may_hold_something_else_are_guesses() {
+    let files = [
+        ("t.lua", "local M = {}\nfunction M.eq() end\nreturn M\n"),
+        ("u.lua", "local M = {}\nfunction M.eq() end\nreturn M\n"),
+        (
+            "main.lua",
+            r#"local either
+if x then either = require("t") else either = require("u") end
+local eq = either.eq
+eq()
+local A, B = {}, {}
+function A.find() end
+function B.find() end
+local class = (x and A) or B
+class.find()
+class = B
+class.find()
+local maybe = nil
+maybe = require("t")
+maybe.eq()
+local gone = require("not.here")
+if x then gone = require("t") end
+gone.eq()
+local t = require("t")
+local original = t.eq
+t.eq = function() original() end
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            heuristic("t.lua::M.eq:2"),
+            heuristic("u.lua::M.eq:2"),
+            heuristic("main.lua::B.find:7"),
+            heuristic("main.lua::B.find:7"),
+            exact("t.lua::M.eq:2"),
+            heuristic("t.lua::M.eq:2"),
+            heuristic("main.lua::t.eq:20"),
+            heuristic("t.lua::M.eq:2"),
+        ]
+    );
+}
+
+#[test]
 fn lua_names_match_only_what_the_calling_file_can_reach() {
     let files = [
         (

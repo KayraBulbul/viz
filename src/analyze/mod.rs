@@ -68,6 +68,8 @@ pub struct RawImport {
     /// is a path in the same file.
     pub binding: usize,
     pub target: usize,
+    /// Lua: the name may hold something else as well.
+    pub uncertain: bool,
 }
 
 #[derive(Debug, Clone, Default)]

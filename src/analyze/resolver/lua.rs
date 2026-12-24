@@ -38,6 +38,8 @@ struct LuaWalk {
     /// File, binding and path of each step.
     visited: HashSet<(usize, usize, String)>,
     scan: ImportScan,
+    /// A name on the way to a hit may hold something else too.
+    uncertain: bool,
 }
 
 impl<'a> ResolverCtx<'a> {
@@ -76,25 +78,28 @@ impl<'a> ResolverCtx<'a> {
 
     /// The functions `path` (`f`, `M.sub.f`) names in file `fidx`: defined under that name, or
     /// bound to it by reference (`M.f = f`, `M.sub = require("sub")`, `local f = require("m").f`).
-    /// `binding` is the one its first name refers to.
+    /// `binding` is the one its first name refers to. With `is_alias`, `path` was read before the
+    /// file ended, so it may have been what it is bound to rather than a later definition
+    /// (`local open = m.open`, then `m.open = function() open() end`).
     fn resolve_lua_path(
         &self,
         fidx: usize,
         path: &str,
         binding: usize,
+        is_alias: bool,
         walk: &mut LuaWalk,
     ) -> Vec<usize> {
         if !walk.visited.insert((fidx, binding, path.to_string())) {
             return Vec::new();
         }
-        let own: Vec<usize> = match path.rsplit_once('.') {
+        let mut hits: Vec<usize> = match path.rsplit_once('.') {
             Some((table, name)) => self.methods_in(fidx, name, table).collect(),
             None => self.package_level_named(fidx, path).collect(),
         };
-        if !own.is_empty() {
-            return own;
+        if hits.is_empty() || is_alias {
+            hits.extend(self.resolve_lua_bindings(fidx, path, binding, walk));
         }
-        self.resolve_lua_bindings(fidx, path, binding, walk)
+        hits
     }
 
     /// The functions that `path` leads to through what file `fidx` binds by reference.
@@ -113,8 +118,15 @@ impl<'a> ResolverCtx<'a> {
             let Some(target) = lua_target(imp, path).filter(|_| imp.binding == binding) else {
                 continue;
             };
+            let known = hits.len();
             if imp.source_hint.is_empty() {
-                hits.extend(self.resolve_lua_path(fidx, &target, imp.target, walk));
+                hits.extend(self.resolve_lua_path(
+                    fidx,
+                    &target,
+                    imp.target,
+                    !imp.is_reexport,
+                    walk,
+                ));
             } else {
                 let modules = self.files_matching_lua_import(fidx, &imp.source_hint);
                 walk.scan.external |= modules.is_empty();
@@ -123,6 +135,7 @@ impl<'a> ResolverCtx<'a> {
                     hits.extend(self.resolve_lua_module_path(module, &target, walk));
                 }
             }
+            walk.uncertain |= imp.uncertain && hits.len() > known;
         }
         hits
     }
@@ -130,7 +143,7 @@ impl<'a> ResolverCtx<'a> {
     /// The functions `path` names in what `require` returns for file `fidx` (empty for that value
     /// itself), falling back to the global functions the file defines.
     fn resolve_lua_module_path(&self, fidx: usize, path: &str, walk: &mut LuaWalk) -> Vec<usize> {
-        let mut hits = self.resolve_lua_path(fidx, &join_dot("default", path), 0, walk);
+        let mut hits = self.resolve_lua_path(fidx, &join_dot("default", path), 0, false, walk);
         if hits.is_empty() {
             let globals = self.package_level_named(fidx, path);
             hits.extend(globals.filter(|&i| self.indexed[i].is_exported));
@@ -151,7 +164,12 @@ impl<'a> ResolverCtx<'a> {
         let mut walk = LuaWalk::default();
         let hits = self.resolve_lua_bindings(file_idx, &key.2, call.binding, &mut walk);
         walk.scan.exact.extend(hits);
-        let lookup = walk.scan.finish();
+        let uncertain = walk.uncertain || walk.scan.external;
+        let mut lookup = walk.scan.finish();
+        if let (ImportLookup::Matched(hits), true) = (&mut lookup, uncertain) {
+            hits.iter_mut()
+                .for_each(|hit| hit.1 = Confidence::Heuristic);
+        }
         self.lua_lookups.borrow_mut().insert(key, lookup.clone());
         lookup
     }
