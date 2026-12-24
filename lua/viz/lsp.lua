@@ -331,7 +331,7 @@ local function estimate_python_class_end(abs_path, bufnr, class_line)
 end
 
 --- Return the node already registered under `node.id`, or register `node` and return it.
---- Project nodes are also appended to `index.all_project_nodes`.
+--- `all_project_nodes` (the fallback root list) is left alone so LSP never adds roots.
 local function get_or_add_node(index, node)
   local existing = index.nodes_by_id[node.id]
   if existing then
@@ -339,9 +339,6 @@ local function get_or_add_node(index, node)
   end
   node.is_entry_point = false
   index.nodes_by_id[node.id] = node
-  if not node.external then
-    index.all_project_nodes[#index.all_project_nodes + 1] = node
-  end
   return node
 end
 

@@ -815,7 +815,7 @@ run_test("ui redraws roots when a non-empty LSP reply changes what a filter reac
   cleanup_dir(tmp)
 end)
 
-run_test("ui redraws roots for an LSP reply that lands after a mode switch", function()
+run_test("ui stays consistent when an LSP reply lands after a mode switch", function()
   local tmp = make_temp_dir("lsp_mode")
   vim.fn.writefile({ "def main():", "    pass", "def helper():", "    pass", "def synth():", "    pass" }, tmp .. "/a.py")
   local function node(name, line)
@@ -831,6 +831,7 @@ run_test("ui redraws roots for an LSP reply that lands after a mode switch", fun
     return { name = name, kind = 12, uri = vim.uri_from_fname(tmp .. "/a.py"), range = range(line, 0, 99), selectionRange = range(line, 4, 4 + #name) }
   end
   local orig_get_clients = vim.lsp.get_clients
+  local replied = false
   vim.lsp.get_clients = function()
     return { lsp_client({
       id = 902,
@@ -842,6 +843,7 @@ run_test("ui redraws roots for an LSP reply that lands after a mode switch", fun
       request = function(_, method, _, cb)
         vim.schedule(function()
           cb(nil, method:find("prepare") and { item("main", 0) } or { { to = item("synth", 4), fromRanges = { range(1, 4, 5) } } })
+          replied = not method:find("prepare")
         end)
         return true, 1
       end,
@@ -854,7 +856,11 @@ run_test("ui redraws roots for an LSP reply that lands after a mode switch", fun
   vim.api.nvim_win_set_cursor(s.tree_win, { 1, 0 })
   vim.api.nvim_feedkeys("l", "tx", false) -- asks the server about `main` (outgoing)
   vim.api.nvim_feedkeys("i", "tx", false) -- switches to incoming before the reply lands
-  assert(vim.wait(2000, function() return #s.rows == 3 end, 10), "synthesised node must become a root")
+  assert(vim.wait(2000, function() return replied end, 10), "LSP reply did not arrive")
+  local flushed = false
+  vim.schedule(function() flushed = true end) -- queued after the enrichment callback
+  assert(vim.wait(2000, function() return flushed end, 10))
+  assert_eq(#s.rows, 2, "a synthesised node does not become a root")
   local _, lines = tree_mod.render(s.tree)
   assert_eq(vim.api.nvim_buf_get_lines(s.tree_buf, 0, -1, false), lines, "buffer equals a fresh render")
 
@@ -1303,6 +1309,25 @@ run_test("lsp position picks the declaration, not a later qualified call, on one
   assert_eq(at("foo", 8, 1), { line = 7, character = 2 }, "optional TypeScript method")
   assert_eq(at("Error", 9, 1), { line = 8, character = 19 }, "method named like its generic receiver type")
   assert_eq(at("Set", 10, 1), { line = 9, character = 16 }, "method named like its generic receiver type, value receiver")
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp-synthesized nodes never become fallback roots", function()
+  local tmp = make_temp_dir("lsp_roots")
+  local f = tmp .. "/a.py"
+  vim.fn.writefile({ "def x():", "    y()", "def y():", "    pass", "class Klass: pass" }, f)
+  local function node(name, line)
+    return { id = name, name = name, qualified_name = name, kind = "function", file = "a.py", line = line, end_line = line + 1, col = 1, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = tmp, files = {}, nodes = { node("x", 1), node("y", 3) }, edges = {}, entry_points = {} })
+  local state = tree_mod.new(idx, {})
+  local before = tree_mod.get_root_ids(state)
+  local r = { start = { line = 4, character = 6 }, ["end"] = { line = 4, character = 11 } }
+  local merged = lsp.merge_edges(idx, idx.nodes_by_id.x, "outgoing", {
+    { to = { name = "Klass", kind = 5, uri = vim.uri_from_fname(f), range = r, selectionRange = r }, fromRanges = {} },
+  })
+  assert_eq(merged[1].callee_id, "lsp::a.py::Klass:5", "Klass synthesized")
+  assert_eq(tree_mod.get_root_ids(state), before, "root list unchanged by LSP-synthesized nodes")
   cleanup_dir(tmp)
 end)
 
