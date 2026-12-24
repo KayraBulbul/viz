@@ -4947,3 +4947,75 @@ fn rust_external_import_is_not_shadowed_by_memoized_deep_query() {
         "{callees:?}"
     );
 }
+
+#[test]
+fn rust_static_and_const_initializer_calls_belong_to_module_caller() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.rs"),
+        r#"static CONFIG: Lazy<Config> = Lazy::new(|| load_config());
+const N: usize = compute();
+thread_local! { static X: T = T { #[cfg(a)] f: make() }; }
+lazy_static! { static ref Y: T = build(); }
+criterion_main!(benches);
+impl_trait!(Foo);
+wrap! { #[cfg(b)] fn wrapped() { let v = inner(); } pub const fn w2() -> u8 { inner() } }
+wrap! { const fn w3<T>() where T: X<Y = u8> { inner() } fn z<T, const N: usize>() where T: 'static + X<Y = u8> { inner() } static W: T = make(); fn z2() { inner() } }
+static V: T = m!(a());
+wrap! { pub fn check<const N: usize>() { const { assert!(N > 0) } let v = inner(); } }
+#[doc = include_str!("x.md")]
+struct D;
+struct S;
+impl S { const K: usize = assoc(); }
+mod m { static Q: u8 = modded(); }
+
+fn load_config() {}
+fn compute() {}
+fn make() {}
+fn build() {}
+fn assoc() {}
+fn modded() {}
+fn inner() {}
+fn a() {}
+fn main() { static Z: u8 = inner(); }
+"#,
+    )
+    .expect("write main.rs");
+    // A stray `}` or a half-typed `const` spills function code to file level: not initializer calls.
+    fs::write(
+        dir.path().join("spill.rs"),
+        "fn t() { if x { a(); }}\n    a();\n}\nconst A: u8 =\nfn f(x: u8) { a(); }\n",
+    )
+    .expect("write spill.rs");
+
+    let graph = scan_no_cache(&dir);
+    let module = find_node(&graph, "main.rs", "main.rs::<module>");
+    let edges = edges_from(&graph, &module.id);
+    for callee in ["load_config", "compute", "make", "build", "a"] {
+        let node = find_node(&graph, "main.rs", callee);
+        assert!(!node.is_entry_point, "{callee} has a caller");
+        assert!(edges.iter().any(|(id, _)| *id == node.id), "{callee} edge");
+    }
+    // Initializers inside an impl or inline mod would resolve against the wrong scope: dropped.
+    for callee in ["assoc", "modded"] {
+        assert!(
+            find_node(&graph, "main.rs", callee).is_entry_point,
+            "{callee}"
+        );
+    }
+    // `Lazy::new`, `m!` and the second `make` are the only other real calls: item-level macro invocations, attributes and
+    // calls in macro-wrapped fn bodies are not initializer calls.
+    assert_eq!(edges.len(), 8, "{edges:?}");
+    assert!(!graph
+        .nodes
+        .iter()
+        .any(|n| n.file.as_deref() == Some("spill.rs") && n.name == "<module>"));
+    let main = find_node(&graph, "main.rs", "main");
+    let inner = find_node(&graph, "main.rs", "inner");
+    assert_eq!(
+        edges_from(&graph, &main.id),
+        [(inner.id.as_str(), Confidence::Exact)]
+    );
+    let entries: Vec<_> = graph.entry_points.iter().map(String::as_str).collect();
+    assert_eq!(&entries[..2], [main.id.as_str(), module.id.as_str()]);
+}

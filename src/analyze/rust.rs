@@ -43,7 +43,7 @@ impl LanguageExtractor for RustExtractor {
             defined_types: ctx.defined_types,
             declared_mods: ctx.declared_mods,
             package_name: None,
-            allow_module_entry: false,
+            allow_module_entry: true,
             line_count: line_count(source),
         }
     }
@@ -77,6 +77,9 @@ struct ExtractCtx<'a> {
     /// Enclosing impl/trait names.
     containers: Vec<String>,
     fn_ranges: Vec<(usize, usize)>,
+    /// Furthest end byte of the well-formed `const`/`static` items seen so far; anything
+    /// starting before it is inside an initializer.
+    init_end: usize,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -181,6 +184,9 @@ impl<'a> ExtractCtx<'a> {
                     self.collect_use_tree(arg, has_pub_visibility(node, source));
                 }
                 return;
+            }
+            "const_item" | "static_item" if !node.has_error() => {
+                self.init_end = self.init_end.max(node.end_byte())
             }
             "call_expression" => self.record_call(node),
             "macro_invocation" => return self.record_macro(node),
@@ -326,8 +332,23 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
+    /// Whether a call here has no enclosing function and would need the caller's module or
+    /// impl scope to resolve. Those stay dropped: the `<module>` caller only knows the file root.
+    fn is_unattributed(&self) -> bool {
+        self.fn_ranges.is_empty() && !(self.mod_scopes.is_empty() && self.containers.is_empty())
+    }
+
+    /// Whether `node` is outside any function and any `static`/`const` initializer, so it
+    /// is no call (e.g. calls the parser spilled out of a function body after a syntax error).
+    fn outside_initializer(&self, node: Node<'_>) -> bool {
+        self.fn_ranges.is_empty() && node.start_byte() >= self.init_end
+    }
+
     fn record_call(&mut self, node: Node<'a>) {
         let source = self.source;
+        if self.is_unattributed() || self.outside_initializer(node) {
+            return;
+        }
         let Some(function) = node.child_by_field_name("function") else {
             return;
         };
@@ -378,7 +399,13 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn record_macro(&mut self, node: Node<'a>) {
-        if let Some(macro_node) = node.child_by_field_name("macro") {
+        if self.is_unattributed() {
+            return;
+        }
+        // Outside any function only `static`/`const` initializers have calls; an item-level
+        // `criterion_main!(..)` or a `#[doc = include_str!(..)]` is not one.
+        let is_item = self.outside_initializer(node);
+        if let Some(macro_node) = node.child_by_field_name("macro").filter(|_| !is_item) {
             let full = text(macro_node, self.source);
             if !full.is_empty() {
                 let (qualifier, base_name) = full
@@ -398,28 +425,51 @@ impl<'a> ExtractCtx<'a> {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             if child.kind() == "token_tree" {
-                self.scan_macro_token_tree(child);
+                self.scan_macro_token_tree(child, is_item);
             }
         }
     }
 
     /// Finds calls inside a macro's unparsed token tree: `f(..)`, `a::f(..)`, `x.f(..)`,
-    /// `f::<T>(..)` and nested `m!(..)`.
-    fn scan_macro_token_tree(&mut self, root: Node<'a>) {
+    /// `f::<T>(..)` and nested `m!(..)`. Inside an item-level macro (`thread_local! { .. }`) only
+    /// `static`/`const` initializers count: the rest is declarations and attributes.
+    fn scan_macro_token_tree(&mut self, root: Node<'a>, item_level: bool) {
         let source = self.source;
         let mut cursor = root.walk();
         let mut children = Vec::new();
-        let mut stack = vec![root];
-        while let Some(tree_node) = stack.pop() {
+        let mut stack = vec![(root, !item_level)];
+        while let Some((tree_node, outer_init)) = stack.pop() {
             children.clear();
             children.extend(tree_node.children(&mut cursor));
+            let (mut in_init, mut is_decl) = (outer_init, false);
 
             for (i, &curr) in children.iter().enumerate() {
                 if curr.kind() == "token_tree" {
-                    stack.push(curr);
+                    // The `[..]` of an item-level `#[cfg(..)]` attribute holds no calls.
+                    let is_attr = item_level && i > 0 && node_text(children[i - 1], source) == "#";
+                    if !is_attr {
+                        stack.push((curr, in_init));
+                    }
                     continue;
                 }
-                if curr.kind() != "identifier" {
+                let token = |j: Option<usize>| {
+                    j.and_then(|j| children.get(j))
+                        .map_or("", |n| node_text(*n, source))
+                };
+                match token(Some(i)) {
+                    // Not a declaration: `const fn`, `const { .. }`, a const generic or a `'static` lifetime.
+                    "static" | "const"
+                        if !matches!(token(Some(i + 1)), "fn" | "unsafe" | "async" | "extern")
+                            && !token(Some(i + 1)).starts_with('{')
+                            && !matches!(token(i.checked_sub(1)), "<" | "," | "'" | "*") =>
+                    {
+                        is_decl = true
+                    }
+                    "=" if is_decl => in_init = true,
+                    ";" => (in_init, is_decl) = (outer_init, false),
+                    _ => {}
+                }
+                if !in_init || curr.kind() != "identifier" {
                     continue;
                 }
                 let is_macro = children
