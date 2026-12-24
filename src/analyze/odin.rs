@@ -10,6 +10,8 @@ pub struct OdinExtractor;
 
 /// Key in `defined_types` of the names that only their own file may use.
 pub const FILE_PRIVATE: &str = "__file_private__";
+/// Key in `defined_types` for the procedures a file marks `@(builtin)`.
+pub const BUILTIN: &str = "__builtin__";
 
 impl LanguageExtractor for OdinExtractor {
     fn ts_language(&self) -> tree_sitter::Language {
@@ -114,8 +116,8 @@ impl<'a> ExtractCtx<'a> {
                 self.private_tag =
                     Some(text(node, self.source).split_whitespace().nth(1) == Some("file"));
             }
-            "foreign_block" if self.private_attribute(node).is_some() => {
-                let scope = self.private_attribute(node).flatten();
+            "foreign_block" if self.attribute(node, "private").is_some() => {
+                let scope = self.attribute(node, "private").flatten();
                 self.private_block = (node.start_byte(), node.end_byte(), scope == Some("file"));
             }
             "procedure" => return self.enter_fn(node),
@@ -282,6 +284,9 @@ impl<'a> ExtractCtx<'a> {
             // Sibling files of the package must not see it; the resolver reads this set.
             define_type(&mut self.out.defined_types, FILE_PRIVATE, name);
         }
+        if self.attribute(decl, "builtin").is_some() {
+            define_type(&mut self.out.defined_types, BUILTIN, name);
+        }
         self.out.defs.push(RawDef {
             name: name.to_string(),
             qualified_name,
@@ -304,20 +309,21 @@ impl<'a> ExtractCtx<'a> {
     fn privacy(&self, decl: Node<'_>) -> Option<bool> {
         let (start, end, file_only) = self.private_block;
         let in_private_block = start <= decl.start_byte() && decl.end_byte() <= end;
-        match self.private_attribute(decl) {
+        match self.attribute(decl, "private") {
             Some(scope) => Some(scope == Some("file")),
             None if in_private_block => Some(file_only),
             None => self.private_tag,
         }
     }
 
-    /// `private` among the attributes of `decl`: `Some(Some("file"))` for `@(private="file")`.
-    fn private_attribute(&self, decl: Node<'_>) -> Option<Option<&'a str>> {
+    /// `name` among the attributes of `decl`, with its value if it has one:
+    /// `Some(Some("file"))` for `private` in `@(private="file")`.
+    fn attribute(&self, decl: Node<'_>, name: &str) -> Option<Option<&'a str>> {
         let attrs = decl.named_child(0).filter(|c| c.kind() == "attributes")?;
         named_children(attrs).into_iter().find_map(|attr| {
             let parts = named_children(attr);
             let at = (parts.iter())
-                .position(|a| a.kind() == "identifier" && text(*a, self.source) == "private")?;
+                .position(|a| a.kind() == "identifier" && text(*a, self.source) == name)?;
             let value = parts.get(at + 1).filter(|v| v.kind() == "string");
             Some(value.map(|v| text(*v, self.source).trim_matches(['"', '`'])))
         })
@@ -350,7 +356,12 @@ impl<'a> ExtractCtx<'a> {
         let last = (node.named_child_count() as u32).checked_sub(1);
         let call = last.and_then(|i| node.named_child(i));
         let receiver = last.and_then(|i| node.named_child(i.checked_sub(1)?));
-        if let (Some(call), Some(receiver)) = (call, receiver) {
+        if let (Some(mut call), Some(receiver)) = (call, receiver) {
+            // In `pkg.f(a)(b)` the member is the innermost call, `f(a)`.
+            let callee = |call: Node<'a>| call.child_by_field_name("function");
+            while let Some(inner) = callee(call).filter(|f| f.kind() == "call_expression") {
+                call = inner;
+            }
             if call.kind() == "call_expression" {
                 let is_value = node.kind() == "selector_call_expression";
                 self.receivers

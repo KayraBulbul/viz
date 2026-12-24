@@ -178,9 +178,19 @@ impl<'a> ResolverCtx<'a> {
                 .map(|(f, t, e, h)| (f, t, e, 1, h))
                 .collect();
             let mut hits = self.odin_walk(start, false).0;
-            for dir in IMPLICIT_PACKAGE_DIRS {
+            // An alias of the package hides the implicit packages. Of `base:runtime`, only
+            // `@(builtin)` procedures are in every package's scope.
+            let implicit = if hits.is_empty() {
+                &IMPLICIT_PACKAGE_DIRS[..]
+            } else {
+                &[]
+            };
+            for &dir in implicit {
                 let files = self.odin_dir_files.get(dir).map_or(&[][..], Vec::as_slice);
-                hits.extend(self.odin_member(files, name, true, false).0);
+                let builtin = |&f: &usize| declares_odin_builtin(&self.files[f], name);
+                if dir != "base/runtime" || files.iter().any(builtin) {
+                    hits.extend(self.odin_member(files, name, true, false).0);
+                }
             }
             return if hits.is_empty() {
                 ImportLookup::NotImported

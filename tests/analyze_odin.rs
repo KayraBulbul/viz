@@ -607,3 +607,41 @@ fn file_private_names_stay_out_of_alias_walks_and_foreign_blocks() {
         [("ext::tagged", Confidence::External)]
     );
 }
+
+#[test]
+fn curried_package_calls_local_aliases_and_runtime_procedures_keep_their_scope() {
+    let (_dir, graph) = scan(&[
+        (
+            "lib/lib.odin",
+            "package lib\n\nmaker :: proc(n: int) -> proc(int) { return nil }\none :: proc() {}\n",
+        ),
+        (
+            "base/runtime/core.odin",
+            "package runtime\n\n@builtin\nabs :: proc() {}\n\n@(builtin, require_results)\nmin :: proc() {}\n\nprint_string :: proc(s: string) {}\n",
+        ),
+        (
+            "app/main.odin",
+            "package main\n\nimport \"../lib\"\n\nmaker :: proc() {}\nabs :: lib.one\n\n\
+             curried :: proc() {\n\tlib.maker(1)(2)\n}\n\n\
+             aliased :: proc() {\n\tabs()\n\tmin()\n}\n\n\
+             visit :: proc(print_string: proc(s: string)) {\n\tprint_string(\"x\")\n}\n",
+        ),
+    ]);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    let from = |name| edges_from(&graph, find_node(&graph, "app/main.odin", name));
+    // `lib.maker(1)(2)`: the member of `lib` is the inner call, not this package's `maker`.
+    assert_eq!(
+        from("curried"),
+        [(id("lib/lib.odin", "maker"), Confidence::Exact)]
+    );
+    // The package's own `abs` alias hides the builtin; `min` is a builtin of `base:runtime`.
+    assert_eq!(
+        from("aliased"),
+        [
+            (id("lib/lib.odin", "one"), Confidence::Exact),
+            (id("base/runtime/core.odin", "min"), Confidence::Exact),
+        ]
+    );
+    // `print_string` is exported by `base:runtime` but not `@(builtin)`, so it is not in scope.
+    assert_eq!(from("visit"), [("ext::print_string", Confidence::External)]);
+}

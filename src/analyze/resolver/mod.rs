@@ -1,4 +1,4 @@
-use crate::analyze::odin::FILE_PRIVATE;
+use crate::analyze::odin::{BUILTIN, FILE_PRIVATE};
 use crate::analyze::{
     rust_crate_context, ExtractedFile, ImportKind, RawCall, RawDef, RawImport, RustCrateContext,
     RustWorkspaceInfo,
@@ -487,6 +487,11 @@ fn declared_namespaces(file: &ExtractedFile) -> impl Iterator<Item = &str> {
 /// stores these in `defined_types` under a reserved key.
 fn declares_file_private(file: &ExtractedFile, name: &str) -> bool {
     declares_type_in(file, FILE_PRIVATE, name)
+}
+
+/// Whether `file` marks the Odin procedure `name` as `@(builtin)`.
+fn declares_odin_builtin(file: &ExtractedFile, name: &str) -> bool {
+    declares_type_in(file, BUILTIN, name)
 }
 
 fn external_node(call: &RawCall, id: String, label: String) -> Node {
