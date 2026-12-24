@@ -2038,6 +2038,29 @@ fn lua_saved_functions_that_the_file_also_sets_are_guesses() {
 }
 
 #[test]
+fn lua_calls_of_what_the_file_sets_and_binds_are_guesses() {
+    let original = || heuristic("t.lua::M.f:2");
+    assert_lua_calls(&[
+        (
+            "local t = require('t')\nif X then t.f = function() end end\nt.f()\n",
+            &[heuristic("main.lua::t.f:2"), original()],
+        ),
+        (
+            "local function f() end\nf = require('t').f\nf()\n",
+            &[heuristic("main.lua::f:1"), original()],
+        ),
+        (
+            "local t = require('t')\nt.f = X(t.f)\nt.f()\n",
+            &[external("X"), original()],
+        ),
+        (
+            "local gone = require('gone')\ngone.f = function() end\ngone.f()\n",
+            &[heuristic("main.lua::gone.f:2")],
+        ),
+    ]);
+}
+
+#[test]
 fn lua_names_match_only_what_the_calling_file_can_reach() {
     let files = [
         (

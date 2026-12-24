@@ -160,6 +160,25 @@ impl<'a> ResolverCtx<'a> {
         hits
     }
 
+    /// Adds to the functions `found` in the calling file what it also binds that name to.
+    pub(super) fn or_lua_bindings(&self, site: &CallSite, found: Resolution) -> Option<Resolution> {
+        if site.family != LanguageFamily::Lua {
+            return Some(found);
+        }
+        let (file_idx, call) = (site.file_idx, site.call);
+        let path = join_dot(call.qualifier.as_deref().unwrap_or(""), &call.callee_name);
+        let bound = self.lua_bindings_of(file_idx, &path, call.binding);
+        if bound.is_empty() {
+            return Some(found);
+        }
+        let bound = match self.resolve_lua_imports(site) {
+            ImportLookup::Matched(bound) => bound,
+            _ => Vec::new(),
+        };
+        let hits = found.0.into_iter().chain(bound).map(|(i, _)| i).collect();
+        some_tagged(hits, Confidence::Heuristic).map(|hits| (hits, false))
+    }
+
     pub(super) fn resolve_lua_imports(&self, site: &CallSite) -> ImportLookup {
         let (file_idx, call) = (site.file_idx, site.call);
         if call.binding == 0 {
@@ -174,7 +193,7 @@ impl<'a> ResolverCtx<'a> {
         let bound = self.lua_bindings_of(file_idx, &key.2, call.binding);
         let hits = self.follow_lua_bindings(file_idx, bound, &mut walk);
         walk.scan.exact.extend(hits);
-        let uncertain = walk.uncertain || walk.scan.external;
+        let uncertain = call.uncertain || walk.uncertain || walk.scan.external;
         let mut lookup = walk.scan.finish();
         if let (ImportLookup::Matched(hits), true) = (&mut lookup, uncertain) {
             hits.iter_mut()

@@ -84,6 +84,8 @@ pub struct RawCall {
     pub is_constructor_call: bool,
     /// Lua: the binding that the first name of the callee refers to; `0` if it has none.
     pub binding: usize,
+    /// Lua: the callee may be something else than what it is bound to.
+    pub uncertain: bool,
 }
 
 impl RawDef {
@@ -125,6 +127,7 @@ impl RawCall {
             is_method_call,
             is_constructor_call: false,
             binding: 0,
+            uncertain: false,
         }
     }
 }

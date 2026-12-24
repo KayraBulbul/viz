@@ -920,7 +920,7 @@ impl<'a> ResolverCtx<'a> {
     fn resolve_call(&self, site: &CallSite) -> Resolution {
         self.resolve_receiver_call(site)
             .or_else(|| self.resolve_explicit_path(site))
-            .or_else(|| self.resolve_in_same_file(site))
+            .or_else(|| self.or_lua_bindings(site, self.resolve_in_same_file(site)?))
             .or_else(|| import_resolution(self.resolve_via_imports(site)))
             .or_else(|| is_builtin_call(site).then(external_import))
             .or_else(|| self.resolve_rust_unimported_path(site))

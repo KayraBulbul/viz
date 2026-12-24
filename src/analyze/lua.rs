@@ -186,6 +186,13 @@ impl<'a> ExtractCtx<'a> {
             let alias = imp.imported_name.as_deref().filter(|_| is_alias);
             imp.uncertain |= alias.is_some_and(|path| is_unknown(&self.opaque, imp.target, path));
         }
+        for call in &mut self.out.calls {
+            let table = call.qualifier.as_ref();
+            if let Some(table) = table.filter(|_| self.followable.contains(&call.binding)) {
+                let path = format!("{table}.{}", call.callee_name);
+                call.uncertain = is_unknown(&self.opaque, call.binding, &path);
+            }
+        }
     }
 
     /// Descends into a function body; `scope` is the name its contents are qualified under.
