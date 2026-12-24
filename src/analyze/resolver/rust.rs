@@ -66,14 +66,8 @@ impl Tally {
     }
 
     fn into_lookup(self) -> Option<ImportLookup> {
-        let lookup = |hits, conf| Some(ImportLookup::Matched(tag_matches(hits, conf)));
-        if !self.exact.is_empty() {
-            lookup(self.exact, Confidence::Exact)
-        } else if !self.heur.is_empty() {
-            lookup(self.heur, Confidence::Heuristic)
-        } else {
-            None
-        }
+        let (hits, conf) = self.finish();
+        (!hits.is_empty()).then(|| ImportLookup::Matched(tag_matches(hits, conf)))
     }
 
     fn finish(self) -> Resolved {
@@ -92,6 +86,16 @@ fn mod_splits<'s>(segs: &'s [&str]) -> impl Iterator<Item = (String, String)> + 
     (0..=segs.len())
         .rev()
         .map(move |i| (segs[..i].join("/"), segs[i..].join("::")))
+}
+
+/// The non-empty segments of a `/`-separated module path.
+fn path_segs(path: &str) -> Vec<&str> {
+    path.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+/// The non-empty segments of a `::`-separated inline scope.
+fn scope_segs(scope: &str) -> Vec<&str> {
+    scope.split("::").filter(|s| !s.is_empty()).collect()
 }
 
 /// `a` joined with the `::` path `b` as a `/` path.
@@ -542,10 +546,7 @@ impl<'a> ResolverCtx<'a> {
         let (scope, rest, is_super) = if let Some(rest) = strip_keyword(qual, "self") {
             (Cow::Borrowed(caller_mod_scope), rest, false)
         } else if super_count > 0 {
-            let inline_parts: Vec<&str> = caller_mod_scope
-                .split("::")
-                .filter(|s| !s.is_empty())
-                .collect();
+            let inline_parts = scope_segs(caller_mod_scope);
             if super_count > inline_parts.len() {
                 let base_dir =
                     module_dir_above(&self.files[file_idx].path, super_count - inline_parts.len());
@@ -609,82 +610,65 @@ impl<'a> ResolverCtx<'a> {
         min_attr_seg: usize,
         lk: &mut Lookup,
     ) -> Resolved {
-        let segs: Vec<&str> = full_mod_path.split('/').filter(|s| !s.is_empty()).collect();
+        let segs = path_segs(full_mod_path);
 
         // 0. Before matching literal files on disk, check whether any module segment at or after
         // `min_attr_seg` is declared with `#[path]` / `#[cfg_attr(..., path = "...")]` in its
         // parent module. Passing `min_attr_seg = variant_seg_count` on recursion ensures expanded
         // file paths (e.g. `#[path = "sys.rs"] mod sys_common;`) are never re-expanded through a
         // sibling `#[path = "sys_linux.rs"] mod sys;`.
-        if !self.rust_path_attr_names.is_empty()
-            && min_attr_seg < segs.len()
-            && lk.depth < MAX_REEXPORT_DEPTH
-        {
-            for sym_idx in min_attr_seg..segs.len() {
-                let next_sym = segs[sym_idx];
-                if !self.rust_path_attr_names.contains(next_sym) {
-                    continue;
-                }
+        if lk.depth < MAX_REEXPORT_DEPTH {
+            for (sym_idx, inline_scope, mut split) in
+                self.path_attr_splits(&segs, min_attr_seg, explicit_root_file)
+            {
+                split.add_default_variant();
                 let tail = segs[sym_idx + 1..].join("/");
-                let default_here = segs[..=sym_idx].join("/");
-                for (file_mod, inline_scope) in mod_splits(&segs[..sym_idx]) {
-                    let Some(mut split) = self.attr_split(
-                        &file_mod,
-                        &inline_scope,
-                        next_sym,
-                        &default_here,
-                        explicit_root_file,
-                    ) else {
+                let is_multi = split.file_variants.len() + split.inline_fidxs.len() > 1;
+                let mut tally = Tally::default();
+                let mut any_dispatched = false;
+
+                for variant in &split.file_variants {
+                    let full_expanded = join_slash(variant, &tail);
+                    let vkey = (
+                        split.first_fidx,
+                        inline_scope.clone(),
+                        format!("path-attr:{full_expanded}::{}", lk.name),
+                    );
+                    if !lk.visited.insert(vkey) {
                         continue;
-                    };
-                    split.add_default_variant(&default_here);
-                    let is_multi = split.file_variants.len() + split.inline_fidxs.len() > 1;
-                    let mut tally = Tally::default();
-                    let mut any_dispatched = false;
-
-                    for variant in &split.file_variants {
-                        let full_expanded = join_slash(variant, &tail);
-                        let vkey = (
-                            split.first_fidx,
-                            inline_scope.clone(),
-                            format!("path-attr:{full_expanded}::{}", lk.name),
-                        );
-                        if !lk.visited.insert(vkey) {
-                            continue;
-                        }
-                        any_dispatched = true;
-                        let found = self.resolve_rust_absolute_path_from(
-                            &full_expanded,
-                            None,
-                            seg_count(variant),
-                            lk,
-                        );
-                        tally.add(found, is_multi);
                     }
+                    any_dispatched = true;
+                    let found = self.resolve_rust_absolute_path_from(
+                        &full_expanded,
+                        None,
+                        seg_count(variant),
+                        lk,
+                    );
+                    tally.add(found, is_multi);
+                }
 
-                    let rest_colons = segs[sym_idx..].join("::");
-                    for &infidx in &split.inline_fidxs {
-                        let vkey = (
-                            infidx,
-                            inline_scope.clone(),
-                            format!("path-attr-inline:{rest_colons}::{}", lk.name),
-                        );
-                        if !lk.visited.insert(vkey) {
-                            continue;
-                        }
-                        any_dispatched = true;
-                        let found = self.find_in_same_file_rust_scope(
-                            infidx,
-                            &inline_scope,
-                            &rest_colons,
-                            &mut lk.deeper(),
-                        );
-                        tally.add(found, is_multi);
+                let rest_colons = segs[sym_idx..].join("::");
+                for &infidx in &split.inline_fidxs {
+                    let vkey = (
+                        infidx,
+                        inline_scope.clone(),
+                        format!("path-attr-inline:{rest_colons}::{}", lk.name),
+                    );
+                    if !lk.visited.insert(vkey) {
+                        continue;
                     }
+                    any_dispatched = true;
+                    let found = self.find_in_same_file_rust_scope(
+                        infidx,
+                        &inline_scope,
+                        &rest_colons,
+                        &mut lk.deeper(),
+                    );
+                    tally.add(found, is_multi);
+                }
 
-                    if any_dispatched {
-                        return tally.finish();
-                    }
+                if any_dispatched {
+                    return tally.finish();
                 }
             }
         }
@@ -787,6 +771,32 @@ impl<'a> ResolverCtx<'a> {
         (split_matches, Confidence::Heuristic)
     }
 
+    /// Every module segment of `segs` at or after `min_attr_seg` that is declared with
+    /// `#[path]` somewhere, as `(segment index, inline scope, variants)`, once for each
+    /// `(file_mod, inline_scope)` split of the segments before it that declares it.
+    fn path_attr_splits<'s>(
+        &'s self,
+        segs: &'s [&str],
+        min_attr_seg: usize,
+        explicit_root_file: Option<&'s str>,
+    ) -> impl Iterator<Item = (usize, String, AttrSplit)> + 's {
+        (min_attr_seg..segs.len())
+            .filter(|&i| self.rust_path_attr_names.contains(segs[i]))
+            .flat_map(move |sym_idx| {
+                let default_here = segs[..=sym_idx].join("/");
+                mod_splits(&segs[..sym_idx]).filter_map(move |(file_mod, inline_scope)| {
+                    let split = self.attr_split(
+                        &file_mod,
+                        &inline_scope,
+                        segs[sym_idx],
+                        &default_here,
+                        explicit_root_file,
+                    )?;
+                    Some((sym_idx, inline_scope, split))
+                })
+            })
+    }
+
     /// The `#[path]` variants of module `next_sym` declared in `inline_scope` of the files of
     /// `file_mod`, or `None` if no such file declares it with `#[path]`.
     fn attr_split(
@@ -800,6 +810,7 @@ impl<'a> ResolverCtx<'a> {
         let fidxs = self.candidate_rust_fidxs_for_mod(file_mod, explicit_root_file);
         let mut split = AttrSplit {
             first_fidx: *fidxs.first()?,
+            default_here: default_here.to_string(),
             ..AttrSplit::default()
         };
         let mut saw_attr = false;
@@ -961,62 +972,45 @@ impl<'a> ResolverCtx<'a> {
         min_attr_seg: usize,
         depth: usize,
     ) -> Vec<SimpleModTarget> {
-        let segs: Vec<&str> = mod_path.split('/').filter(|s| !s.is_empty()).collect();
-        if !self.rust_path_attr_names.is_empty()
-            && depth < MAX_REEXPORT_DEPTH
-            && min_attr_seg < segs.len()
-        {
-            for sym_idx in min_attr_seg..segs.len() {
-                let next_sym = segs[sym_idx];
-                if !self.rust_path_attr_names.contains(next_sym) {
-                    continue;
-                }
+        let segs = path_segs(&mod_path);
+        if depth < MAX_REEXPORT_DEPTH {
+            for (sym_idx, _, mut split) in
+                self.path_attr_splits(&segs, min_attr_seg, exp_root.as_deref())
+            {
                 let tail = segs[sym_idx + 1..].join("/");
-                let default_here = segs[..=sym_idx].join("/");
-                for (file_mod, inline_scope) in mod_splits(&segs[..sym_idx]) {
-                    let Some(mut split) = self.attr_split(
-                        &file_mod,
-                        &inline_scope,
-                        next_sym,
-                        &default_here,
-                        exp_root.as_deref(),
-                    ) else {
-                        continue;
-                    };
-                    let has_inline = !split.inline_fidxs.is_empty();
-                    let mut out = Vec::new();
-                    if has_inline {
-                        // Preserve the unexpanded path with `min_attr_seg = sym_idx` and
-                        // `has_inline_variant = true` alongside the expanded file variants so
-                        // Pass 2 module re-exports and external-import checks see the file variants
-                        // while hybrid dispatches keep both file and inline variants.
-                        out.push(SimpleModTarget {
-                            mod_path: mod_path.clone(),
-                            exp_root: exp_root.clone(),
-                            min_attr_seg: sym_idx,
-                            has_inline_variant: true,
-                        });
+                let has_inline = !split.inline_fidxs.is_empty();
+                let mut out = Vec::new();
+                if has_inline {
+                    // Preserve the unexpanded path with `min_attr_seg = sym_idx` and
+                    // `has_inline_variant = true` alongside the expanded file variants so
+                    // Pass 2 module re-exports and external-import checks see the file variants
+                    // while hybrid dispatches keep both file and inline variants.
+                    out.push(SimpleModTarget {
+                        mod_path: mod_path.clone(),
+                        exp_root: exp_root.clone(),
+                        min_attr_seg: sym_idx,
+                        has_inline_variant: true,
+                    });
+                } else {
+                    split.add_default_variant();
+                }
+                for variant in &split.file_variants {
+                    let full = join_slash(variant, &tail);
+                    let sub_exp = if full == mod_path && !has_inline {
+                        exp_root.clone()
                     } else {
-                        split.add_default_variant(&default_here);
-                    }
-                    for variant in &split.file_variants {
-                        let full = join_slash(variant, &tail);
-                        let sub_exp = if full == mod_path && !has_inline {
-                            exp_root.clone()
-                        } else {
-                            None
-                        };
-                        let subs = self.expand_rust_path_attr_targets(
-                            full,
-                            sub_exp,
-                            seg_count(variant),
-                            depth + 1,
-                        );
-                        extend_unique(&mut out, subs);
-                    }
-                    if !out.is_empty() {
-                        return out;
-                    }
+                        None
+                    };
+                    let subs = self.expand_rust_path_attr_targets(
+                        full,
+                        sub_exp,
+                        seg_count(variant),
+                        depth + 1,
+                    );
+                    extend_unique(&mut out, subs);
+                }
+                if !out.is_empty() {
+                    return out;
                 }
             }
         }
@@ -1058,7 +1052,7 @@ impl<'a> ResolverCtx<'a> {
         }
         let (super_count, rest) = count_leading_supers(hint);
         if super_count > 0 {
-            let inline_depth = inline_scope.split("::").filter(|s| !s.is_empty()).count();
+            let inline_depth = scope_segs(inline_scope).len();
             if super_count <= inline_depth {
                 return Vec::new();
             }
@@ -1451,10 +1445,7 @@ impl<'a> ResolverCtx<'a> {
         }
         // Case 1: `use super::*;` inside an inline `mod` -> inspect parent scope in the same file.
         let (super_count, rest) = count_leading_supers(glob_source);
-        let inline_parts: Vec<&str> = caller_mod_scope
-            .split("::")
-            .filter(|s| !s.is_empty())
-            .collect();
+        let inline_parts = scope_segs(caller_mod_scope);
         if super_count > 0 && super_count <= inline_parts.len() {
             let parent_scope = inline_parts[..inline_parts.len() - super_count].join("::");
             let target_scope = join_colons(&parent_scope, rest);
@@ -1477,11 +1468,7 @@ impl<'a> ResolverCtx<'a> {
         // file-based `use super::*;`, or workspace crate prelude).
         let targets = self.resolve_rust_simple_mod_targets(file_idx, glob_source, caller_mod_scope);
         targets.iter().any(|target| {
-            let segs: Vec<&str> = target
-                .mod_path
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .collect();
+            let segs = path_segs(&target.mod_path);
             let found = mod_splits(&segs).any(|(file_mod, inline_scope)| {
                 self.rust_files_in(&file_mod, target.exp_root.as_deref())
                     .any(|tfidx| {
@@ -1655,7 +1642,7 @@ fn is_rust_proc_macro_crate(crate_name: &str) -> bool {
 }
 
 pub(super) fn resolve_relative_rust_path_attr(base_dir: &str, attr_path: &str) -> String {
-    let mut segs: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let mut segs = path_segs(base_dir);
     let attr_path = attr_path.replace('\\', "/");
     for part in attr_path.split('/') {
         match part {
@@ -1688,7 +1675,7 @@ fn count_leading_supers(qual: &str) -> (usize, &str) {
 /// The module directory of `file_path` with its last `ups` segments removed.
 fn module_dir_above(file_path: &str, ups: usize) -> String {
     let norm_path = normalize_module_path(file_path, LanguageFamily::Rust);
-    let mut dir_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut dir_segs = path_segs(&norm_path);
     dir_segs.truncate(dir_segs.len().saturating_sub(ups));
     dir_segs.join("/")
 }
@@ -1699,14 +1686,16 @@ struct AttrSplit {
     first_fidx: usize,
     file_variants: Vec<String>,
     inline_fidxs: Vec<usize>,
-    /// Another file of the same module has no `#[path]` and the plain `default_here` file exists.
+    /// The module path the segment has when it carries no `#[path]`.
+    default_here: String,
+    /// Another file of the same module has no `#[path]` and the `default_here` file exists.
     plain_other_root: bool,
 }
 
 impl AttrSplit {
-    fn add_default_variant(&mut self, default_here: &str) {
-        if self.plain_other_root && !self.file_variants.iter().any(|v| v == default_here) {
-            self.file_variants.push(default_here.to_string());
+    fn add_default_variant(&mut self) {
+        if self.plain_other_root && !self.file_variants.contains(&self.default_here) {
+            self.file_variants.push(self.default_here.clone());
         }
     }
 }
