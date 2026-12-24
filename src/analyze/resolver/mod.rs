@@ -1095,7 +1095,8 @@ impl<'a> ResolverCtx<'a> {
             if let Some(found) = exact(ctors) {
                 return Some(found);
             }
-            if family == LanguageFamily::JsTs && self.file_has_class(file_idx, name) {
+            // Members assigned to a name (`Ctor.make = ...`) do not make it a class.
+            if family == LanguageFamily::JsTs && self.file_declares_type(file_idx, name) {
                 return Some((Vec::new(), false));
             }
         }
@@ -1585,11 +1586,17 @@ impl<'a> ResolverCtx<'a> {
     }
 
     fn file_has_class(&self, file_idx: usize, class_name: &str) -> bool {
+        self.file_declares_type(file_idx, class_name)
+            || self.file_containers[file_idx].contains(class_name)
+    }
+
+    /// Whether the file declares a class, object or namespace of that name, as opposed to
+    /// only having members assigned to it (`Ctor.make = ...`).
+    fn file_declares_type(&self, file_idx: usize, class_name: &str) -> bool {
         let file = &self.files[file_idx];
         let top_level = file.defined_types.get("");
         file.class_bases.contains_key(class_name)
             || top_level.is_some_and(|types| types.contains(class_name))
-            || self.file_containers[file_idx].contains(class_name)
     }
 
     fn same_file_in_scope(

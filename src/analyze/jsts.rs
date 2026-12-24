@@ -497,7 +497,8 @@ impl<'a> ExtractCtx<'a> {
         true
     }
 
-    /// `f = function () {}` / `f = () => {}` defines function `f`.
+    /// `f = function () {}` defines function `f`; `X.m = fn` / `X.prototype.m = fn` define method
+    /// `m` of `X`.
     fn handle_fn_assignment(&mut self, node: Node<'a>) -> bool {
         let (Some(left), Some(right)) = (
             node.child_by_field_name("left"),
@@ -506,20 +507,65 @@ impl<'a> ExtractCtx<'a> {
             return false;
         };
         let val = unwrap_expr(right);
-        // Only at module level: further in, the variable is usually declared outside the
-        // function that assigns it, where its callers could not find this definition.
-        if left.kind() != "identifier" || !self.fn_ranges.is_empty() || !is_fn_value(val) {
+        if !is_fn_value(val) {
             return false;
         }
-        // A name that is already imported or defined stays that one, and `exports = ...` is
-        // not a function.
-        let name = trimmed(left, self.source);
-        if self.imported.contains(name) || self.is_defined(&self.qualify(name)) || name == "exports"
-        {
-            return false;
+        let source = self.source;
+        let (name, owner) = match left.kind() {
+            // Only at module level: further in, the variable is usually declared outside the
+            // function that assigns it, where its callers could not find this definition.
+            // A name that is already imported or defined stays that one, and `exports = ...` is
+            // not a function.
+            "identifier" if self.fn_ranges.is_empty() => {
+                let name = trimmed(left, source);
+                if self.imported.contains(name)
+                    || self.is_defined(&self.qualify(name))
+                    || name == "exports"
+                {
+                    return false;
+                }
+                (name, None)
+            }
+            "member_expression" if self.named_fn_depth == 0 => {
+                let (Some(mut object), Some(name)) = (
+                    left.child_by_field_name("object"),
+                    prop_name(left, "property", source),
+                ) else {
+                    return false;
+                };
+                if field_text(object, "property", source) == Some("prototype") {
+                    let Some(proto_owner) = object.child_by_field_name("object") else {
+                        return false;
+                    };
+                    object = proto_owner;
+                }
+                let owner = trimmed(object, source);
+                // Only functions, classes, objects and namespaces this file declares have members
+                // assigned (not `el.onclick = ...` or a stub `service.load = ...`). An imported
+                // owner (also when shadowed) and an already defined method keep their definition.
+                let declared = self.is_defined(&self.qualify(owner))
+                    || (self.defined_types.get("")).is_some_and(|t| t.contains(owner));
+                if object.kind() != "identifier"
+                    || !declared
+                    || self.imported.contains(owner)
+                    || self.is_defined(&self.qualify(&format!("{owner}.{name}")))
+                {
+                    return false;
+                }
+                (name, Some(owner.to_string()))
+            }
+            _ => return false,
+        };
+        let (kind, is_exported) = match owner {
+            Some(_) => (SymbolKind::Method, true),
+            None => (SymbolKind::Function, false),
+        };
+        if let Some(owner) = &owner {
+            self.scopes.push(owner.clone());
+            self.stack.push(WalkEvent::Leave(SCOPE));
         }
-        self.push_def(node, val, name, SymbolKind::Function, None, false, false);
-        self.enter_fn(name, val, binds_this(val, None));
+        self.push_def(node, val, name, kind, owner.clone(), is_exported, false);
+        self.enter_fn(name, val, binds_this(val, owner));
         true
     }
 

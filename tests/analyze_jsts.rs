@@ -1687,3 +1687,179 @@ function callsH() { h(); }
         assert!(!names.contains(&name), "unexpected node {name}: {names:?}");
     }
 }
+
+#[test]
+fn member_function_assignments_define_methods() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.js"),
+        r#"
+export function Ctor() {}
+Ctor.prototype.run = function () { this.stop(); };
+Ctor.prototype.stop = function () {};
+Ctor.make = function () { return new Ctor(); };
+function use() { new Ctor(); Ctor.make(); }
+window.w = function () {};
+function Other() { this.g = function () {}; }
+"#,
+    )
+    .expect("write a.js");
+    fs::write(
+        dir.path().join("b.js"),
+        "import { Ctor } from './a'; export function t() { Ctor.make(); new Ctor(); }\n",
+    )
+    .expect("write b.js");
+
+    let graph = scan_no_cache(&dir);
+
+    let ctor = find_node(&graph, "a.js", "Ctor");
+    let run = find_node(&graph, "a.js", "Ctor.run");
+    let stop = find_node(&graph, "a.js", "Ctor.stop");
+    let make = find_node(&graph, "a.js", "Ctor.make");
+    fn exact(n: &Node) -> (&str, Confidence) {
+        (n.id.as_str(), Confidence::Exact)
+    }
+    assert_eq!(edges_from(&graph, &run.id), vec![exact(stop)]);
+    assert_eq!(edges_from(&graph, &make.id), vec![exact(ctor)]);
+    // `new Ctor()` still reaches the function although `Ctor` now also has methods.
+    let user = find_node(&graph, "a.js", "use");
+    assert_eq!(edges_from(&graph, &user.id), vec![exact(ctor), exact(make)]);
+    let t = find_node(&graph, "b.js", "t");
+    assert_eq!(edges_from(&graph, &t.id), vec![exact(make), exact(ctor)]);
+    let names: Vec<_> = graph
+        .nodes
+        .iter()
+        .map(|n| n.qualified_name.as_str())
+        .collect();
+    for name in ["w", "g", "window.w", "this.g", "Other.g"] {
+        assert!(!names.contains(&name), "unexpected node {name}: {names:?}");
+    }
+}
+
+#[test]
+fn member_function_assignments_leave_imported_and_defined_owners_alone() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("foo.js"),
+        "export class Foo { constructor() {} }\nexport function Old() {}\n",
+    )
+    .expect("write foo.js");
+    fs::write(
+        dir.path().join("a.js"),
+        r#"
+import { Foo, Old } from './foo';
+Foo.extra = () => {};
+Old.prototype.x = function () {};
+export function mk() { new Foo(); new Old(); }
+const api = { get() {} };
+if (process.env.DEV) api.get = () => {};
+process.on("x", () => { api.get = () => {}; });
+function u() { api.get(); }
+class K { run() {} go() { this.run(); } }
+K.prototype.run = function () {};
+"#,
+    )
+    .expect("write a.js");
+
+    let graph = scan_no_cache(&dir);
+
+    let exact = |file: &str, caller: &str, callees: &[(&str, &str)]| {
+        let want: Vec<_> = callees
+            .iter()
+            .map(|(f, q)| (find_node(&graph, f, q).id.as_str(), Confidence::Exact))
+            .collect();
+        assert_eq!(
+            edges_from(&graph, &find_node(&graph, file, caller).id),
+            want
+        );
+    };
+    // The imported class and function keep their constructor edges.
+    exact(
+        "a.js",
+        "mk",
+        &[("foo.js", "Foo.constructor"), ("foo.js", "Old")],
+    );
+    // An already defined method is not defined again.
+    exact("a.js", "u", &[("a.js", "api.get")]);
+    exact("a.js", "K.go", &[("a.js", "K.run")]);
+}
+
+#[test]
+fn member_function_assignments_in_wrappers_and_global_scripts() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.js"),
+        r#"
+(function () {
+  const api = { get() {} };
+  if (dev) api.get = () => {};
+  function u() { api.get(); }
+  class K { run() {} go() { this.run(); } }
+  K.prototype.run = function () {};
+})();
+"#,
+    )
+    .expect("write a.js");
+    fs::write(
+        dir.path().join("g1.js"),
+        "class App { constructor() {} init() {} }\n",
+    )
+    .expect("write g1.js");
+    fs::write(
+        dir.path().join("g2.js"),
+        "App.boot = function () {};\nfunction run() { new App(); }\nclass Sub extends App { start() { super.init(); } }\n",
+    )
+    .expect("write g2.js");
+    fs::write(
+        dir.path().join("logs.js"),
+        "export const logger = { info() {} };\n",
+    )
+    .expect("write logs.js");
+    fs::write(
+        dir.path().join("shadow.js"),
+        "import { logger } from './logs';\nexport function go() { logger.info(); }\nit('x', () => { const logger = {}; logger.info = () => {}; });\n",
+    )
+    .expect("write shadow.js");
+    fs::write(
+        dir.path().join("svc.js"),
+        "export class UserService { load() {} }\nexport function handle(s) { return s.load(); }\n",
+    )
+    .expect("write svc.js");
+    fs::write(
+        dir.path().join("svc.test.js"),
+        "it('x', () => { const service = new UserService(); service.load = async () => {}; });\n",
+    )
+    .expect("write svc.test.js");
+
+    let graph = scan_no_cache(&dir);
+
+    let one = |file: &str, caller: &str, callee: (&str, &str)| {
+        let want = vec![(
+            find_node(&graph, callee.0, callee.1).id.as_str(),
+            Confidence::Exact,
+        )];
+        assert_eq!(
+            edges_from(&graph, &find_node(&graph, file, caller).id),
+            want
+        );
+    };
+    // A duplicate definition inside a wrapper is skipped like one at module level.
+    one("a.js", "u", ("a.js", "api.get"));
+    one("a.js", "K.go", ("a.js", "K.run"));
+    // Members assigned to a class of another script do not hide the class.
+    let ctor = find_node(&graph, "g1.js", "App.constructor");
+    let run = find_node(&graph, "g2.js", "run");
+    assert!(edges_from(&graph, &run.id)
+        .iter()
+        .any(|&(callee, _)| callee == ctor.id));
+    one("g2.js", "Sub.start", ("g1.js", "App.init"));
+    // A shadowing local object does not take over an imported one.
+    one("shadow.js", "go", ("logs.js", "logger.info"));
+    // A stub assigned to a local object defines nothing and does not take over its callers.
+    let load = find_node(&graph, "svc.js", "UserService.load");
+    let handle = find_node(&graph, "svc.js", "handle");
+    assert_eq!(
+        edges_from(&graph, &handle.id),
+        vec![(load.id.as_str(), Confidence::Heuristic)]
+    );
+}
