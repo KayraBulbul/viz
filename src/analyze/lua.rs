@@ -496,7 +496,7 @@ impl<'a> ExtractCtx<'a> {
             line: start.row + 1,
             end_line: span_node.end_position().row + 1,
             col: start.column + 1,
-            signature: format_signature(sig_source, false),
+            signature: format_signature(sig_source),
             is_exported,
             is_export_only: false,
             inner_self_name: None,

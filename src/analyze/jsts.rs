@@ -1077,7 +1077,7 @@ impl<'a> ExtractCtx<'a> {
             line: start.row + 1,
             end_line: end.row + 1,
             col: start.column + 1,
-            signature: format_signature(sig_source, true),
+            signature: format_signature(sig_source),
             is_exported,
             is_export_only,
             inner_self_name: extract_fn_expr_name(fn_node, self.source).map(str::to_string),

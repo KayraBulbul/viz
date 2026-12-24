@@ -397,7 +397,7 @@ impl<'a> ExtractCtx<'a> {
             line: start.row + 1,
             end_line: span_node.end_position().row + 1,
             col: start.column + 1,
-            signature: format_signature(sig_source, true),
+            signature: format_signature(sig_source),
             // Closures are only exported at package level.
             is_exported: is_go_exported(name)
                 && (fn_node.kind() != "func_literal" || self.fn_ranges.is_empty()),

@@ -378,15 +378,29 @@ impl<'a> ExtractCtx<'a> {
             .collect::<Vec<_>>()
             .join("::");
 
-        let sig_end = node
-            .child_by_field_name("body")
+        // A constructor `try` block keeps the body on its `try_statement` child.
+        let body = node.child_by_field_name("body").or_else(|| {
+            let try_block = node
+                .children(&mut cursor)
+                .find(|ch| ch.kind() == "try_statement");
+            try_block.and_then(|ch| ch.child_by_field_name("body"))
+        });
+        let sig_end = body
             .map(|body| body.start_byte())
             .filter(|&body_start| body_start >= span_node.start_byte())
             .unwrap_or(span_node.end_byte());
-        let sig_source = self
+        let mut sig_source = self
             .source
             .get(span_node.start_byte()..sig_end)
             .unwrap_or("");
+        // Without a body, or with one that error recovery placed after the real `{`, the text
+        // can run into the function body; the first brace is the best cut there.
+        let error_after_decl = node
+            .children(&mut cursor)
+            .any(|ch| ch.is_error() && ch.start_byte() >= decl.end_byte());
+        if body.is_none() || error_after_decl {
+            sig_source = sig_source.split('{').next().unwrap_or(sig_source);
+        }
 
         let start = span_node.start_position();
         let end = node.end_position();
@@ -404,7 +418,7 @@ impl<'a> ExtractCtx<'a> {
             line: start.row + 1,
             end_line: end.row + 1,
             col: start.column + 1,
-            signature: format_signature(sig_source, true),
+            signature: format_signature(sig_source),
             is_exported,
             is_export_only: false,
             inner_self_name: None,

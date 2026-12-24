@@ -230,7 +230,7 @@ impl<'a> ExtractCtx<'a> {
             line: start.row + 1,
             end_line: end.row + 1,
             col: start.column + 1,
-            signature: format_signature(signature.unwrap_or(""), true),
+            signature: format_signature(signature.unwrap_or("")),
             is_exported: signature_only || has_pub_visibility(node, self.source),
             is_export_only: false,
             inner_self_name: None,

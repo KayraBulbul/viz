@@ -142,7 +142,7 @@ impl<'a> ExtractCtx<'a> {
             line: start.row + 1,
             end_line: end.row + 1,
             col: start.column + 1,
-            signature: format_signature(signature.unwrap_or(""), false),
+            signature: format_signature(signature.unwrap_or("")),
             is_exported: self.scopes.is_empty() && !name.starts_with('_'),
             is_export_only: false,
             inner_self_name: None,

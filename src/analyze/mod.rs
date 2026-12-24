@@ -698,13 +698,11 @@ pub(crate) fn node_text<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> &'a
     source.get(node.byte_range()).unwrap_or("")
 }
 
-pub(crate) fn format_signature(raw: &str, split_at_brace: bool) -> String {
-    let header_src = if split_at_brace {
-        raw.split('{').next().unwrap_or(raw)
-    } else {
-        raw
-    };
-    let header = header_src
+/// Formats a definition header. Extractors cut `raw` at the body's start byte, so a `{` left in
+/// it (`interface{}`, `({ x }) =>`, `= {}`) belongs to the signature; when the grammar exposes
+/// no body (declarations) `raw` is the whole definition.
+pub(crate) fn format_signature(raw: &str) -> String {
+    let header = raw
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
