@@ -1,6 +1,7 @@
 use crate::analyze::{
-    field_text, format_signature, named_child_of_kind, node_text, qualify, strip_quotes, text,
-    ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport, MAX_QUALIFIED_SCOPES,
+    field_text, format_signature, header, named_child_of_kind, node_text, qualify, strip_quotes,
+    text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -1041,14 +1042,6 @@ impl<'a> ExtractCtx<'a> {
         self.defined.insert((scope, qualified_name.clone()));
         let is_main = kind == SymbolKind::Function && name == "main" && self.scopes.is_empty();
 
-        let sig_source = match fn_node.child_by_field_name("body") {
-            Some(body) if body.start_byte() >= span_node.start_byte() => self
-                .source
-                .get(span_node.start_byte()..body.start_byte())
-                .unwrap_or(""),
-            _ => node_text(span_node, self.source),
-        };
-
         let start = span_node.start_position();
         let end = span_node.end_position();
         self.defs.push(RawDef {
@@ -1060,7 +1053,11 @@ impl<'a> ExtractCtx<'a> {
             line: start.row + 1,
             end_line: end.row + 1,
             col: start.column + 1,
-            signature: format_signature(sig_source),
+            signature: format_signature(header(
+                self.source,
+                span_node,
+                fn_node.child_by_field_name("body"),
+            )),
             is_exported,
             is_export_only,
             inner_self_name: extract_fn_expr_name(fn_node, self.source).map(str::to_string),

@@ -1,5 +1,5 @@
 use crate::analyze::{
-    format_signature, name_of, qualify, text, ExtractedFile, ImportKind, LanguageExtractor,
+    format_signature, header, name_of, qualify, text, ExtractedFile, ImportKind, LanguageExtractor,
     RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
@@ -108,10 +108,7 @@ impl<'a> ExtractCtx<'a> {
         let container = self.class_stack.last();
         let in_class_directly = container.is_some_and(|c| self.scopes.last() == Some(c));
         let qualified_name = qualify(&self.scopes, ".", name);
-        let body_start = node
-            .child_by_field_name("body")
-            .map_or(node.end_byte(), |body| body.start_byte());
-        let signature = self.source.get(node.start_byte()..body_start);
+        let signature = header(self.source, node, node.child_by_field_name("body"));
         let (start, end) = (node.start_position(), node.end_position());
 
         self.defs.push(RawDef {
@@ -127,7 +124,7 @@ impl<'a> ExtractCtx<'a> {
             line: start.row + 1,
             end_line: end.row + 1,
             col: start.column + 1,
-            signature: format_signature(signature.unwrap_or("")),
+            signature: format_signature(signature),
             is_exported: self.scopes.is_empty() && !name.starts_with('_'),
             is_main: self.scopes.is_empty() && name == "main",
             start_byte: node.start_byte(),

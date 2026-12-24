@@ -1,5 +1,5 @@
 use crate::analyze::{
-    format_signature, node_text, qualify, strip_quotes, text, ExtractedFile, ImportKind,
+    format_signature, header, node_text, qualify, strip_quotes, text, ExtractedFile, ImportKind,
     LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
@@ -370,14 +370,7 @@ impl<'a> ExtractCtx<'a> {
                 .find(|ch| ch.kind() == "try_statement");
             try_block.and_then(|ch| ch.child_by_field_name("body"))
         });
-        let sig_end = body
-            .map(|body| body.start_byte())
-            .filter(|&body_start| body_start >= span_node.start_byte())
-            .unwrap_or(span_node.end_byte());
-        let mut sig_source = self
-            .source
-            .get(span_node.start_byte()..sig_end)
-            .unwrap_or("");
+        let mut sig_source = header(self.source, span_node, body);
         // Without a body, or with one that error recovery placed after the real `{`, the text
         // can run into the function body; the first brace is the best cut there.
         let error_after_decl = node

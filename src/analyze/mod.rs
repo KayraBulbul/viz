@@ -773,9 +773,18 @@ pub(crate) fn named_child_of_kind<'a>(node: TsNode<'a>, kind: &str) -> Option<Ts
         .find(|child| child.kind() == kind)
 }
 
-/// Formats a definition header. Extractors cut `raw` at the body's start byte, so a `{` left in
-/// it (`interface{}`, `({ x }) =>`, `= {}`) belongs to the signature; when the grammar exposes
-/// no body (declarations) `raw` is the whole definition.
+/// Source text of a definition from the start of `span` to the start of its `body`. A `{` left
+/// in it (`interface{}`, `({ x }) =>`, `= {}`) belongs to the signature; when the grammar exposes
+/// no body (declarations) it is the whole of `span`.
+pub(crate) fn header<'a>(source: &'a str, span: TsNode<'_>, body: Option<TsNode<'_>>) -> &'a str {
+    let end = body
+        .map(|body| body.start_byte())
+        .filter(|&end| end >= span.start_byte())
+        .unwrap_or(span.end_byte());
+    source.get(span.start_byte()..end).unwrap_or("")
+}
+
+/// Collapses a definition header (see `header`) to one line of at most `MAX_SIGNATURE_LEN`.
 pub(crate) fn format_signature(raw: &str) -> String {
     let header = raw
         .lines()
