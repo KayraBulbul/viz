@@ -656,6 +656,7 @@ function M.open(index, opts)
   end
   style_win(tree_win, false)
   style_win(preview_win, true)
+  vim.cmd.stopinsert() -- the panes are read-only; insert mode would swallow every key
 
   local s = {
     origin_win = origin_win,

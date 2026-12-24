@@ -1397,6 +1397,20 @@ run_test("ui opened from another tab replaces the old modal without jumping back
   vim.cmd("only")
 end)
 
+run_test("ui opened from insert mode leaves insert mode so keys reach the modal", function()
+  local chan = vim.fn.jobstart({ vim.v.progpath, "--embed", "--headless", "-u", "NONE", "-i", "NONE", "-n", "--cmd", "set rtp^=" .. REPO_ROOT }, { rpc = true })
+  local function lua(code) return vim.rpcrequest(chan, "nvim_exec_lua", code, {}) end
+  vim.rpcrequest(chan, "nvim_input", "i")
+  assert(vim.wait(2000, function() return vim.rpcrequest(chan, "nvim_get_mode").mode == "i" end, 5), "child enters insert mode")
+  lua([[require("viz.ui").open(require("viz.cli").index_graph({ version = 1, root = "/proj", files = {}, nodes = {}, edges = {}, entry_points = {} }))]])
+  local left = vim.wait(2000, function() return vim.rpcrequest(chan, "nvim_get_mode").mode == "n" end, 5)
+  vim.rpcrequest(chan, "nvim_input", "q")
+  local closed = vim.wait(2000, function() return not lua("return require('viz.ui').is_open()") end, 5)
+  vim.fn.jobstop(chan)
+  assert(left, "modal must not stay in insert mode")
+  assert(closed, "q must reach the modal's keymap")
+end)
+
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")
