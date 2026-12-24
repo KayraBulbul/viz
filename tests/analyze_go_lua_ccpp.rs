@@ -1942,6 +1942,14 @@ maybe.eq()
 local gone = require("not.here")
 if x then gone = require("t") end
 gone.eq()
+require("fallback").clear()
+"#,
+        ),
+        (
+            "fallback.lua",
+            r#"local has, clear = pcall(require, "table.clear")
+if not has then clear = function() end end
+return { clear = clear }
 "#,
         ),
     ];
@@ -1954,6 +1962,7 @@ gone.eq()
             heuristic("main.lua::B.find:7"),
             exact("t.lua::M.eq:2"),
             heuristic("t.lua::M.eq:2"),
+            heuristic("fallback.lua::clear:2"),
         ]
     );
 }

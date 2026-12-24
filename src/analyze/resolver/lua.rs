@@ -107,7 +107,10 @@ impl<'a> ResolverCtx<'a> {
             });
         }
         // The table of a later definition may have replaced the one that was read.
-        if hits.is_empty() || hits.iter().any(is_later) {
+        let also_bound = self.file_indexes[fidx]
+            .lua_bindings
+            .contains_key(&(binding, path));
+        if hits.is_empty() || also_bound || hits.iter().any(is_later) {
             hits.extend(self.resolve_lua_bindings(fidx, path, binding, walk));
         }
         hits
