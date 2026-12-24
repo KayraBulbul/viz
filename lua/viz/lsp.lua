@@ -523,8 +523,8 @@ local function sort_merged_edges(edges, mode, nodes_by_id)
 end
 
 --- Merge exact LSP edges over Tree-sitter edges for `(node, mode)`.
---- Replaces heuristic/duplicate/external Tree-sitter edges only for matching targets or
---- matching call-site columns (so `log(dyn.process())` resolving `log` never drops `process`).
+--- An LSP edge replaces a Tree-sitter edge to the same target, or a heuristic/external one at the
+--- same call site (an LSP call range ends where the callee text ends), so `log(dyn.process())` resolving `log` keeps `process`.
 function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
   if not raw_calls or #raw_calls == 0 then
     return nil
@@ -573,14 +573,11 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
       end
 
       lsp_targets[target_node.id] = true
+      local abs_file = index.root .. "/" .. call_file
       local ranges = type(call.fromRanges) == "table" and call.fromRanges or {}
       for _, rng in ipairs(ranges) do
-        local line = rng.start.line + 1
-        local col = call_file ~= "" and to_col(index.root .. "/" .. call_file, rng.start) or rng.start.character + 1
-        add_edge(line, col)
-        local site_key = call_file .. ":" .. line
-        covered_calls[site_key] = covered_calls[site_key] or {}
-        table.insert(covered_calls[site_key], { col = col, name = target_node.name })
+        add_edge(rng.start.line + 1, to_col(abs_file, rng.start))
+        covered_calls[call_file .. ":" .. (rng["end"].line + 1) .. ":" .. to_col(abs_file, rng["end"])] = true
       end
       if #ranges == 0 then
         add_edge((mode == "incoming" and target_node or source_node).line, 1)
@@ -596,18 +593,16 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
   for _, ts_edge in ipairs(index[mode][source_node.id] or {}) do
     local target_id = mode == "incoming" and ts_edge.caller_id or ts_edge.callee_id
     local target_node = index.nodes_by_id[target_id]
-    local skip = lsp_targets[target_id]
-    local covered = covered_calls[ts_edge.file .. ":" .. ts_edge.line]
-    if not skip and covered and (ts_edge.confidence == "heuristic" or (target_node and target_node.external)) then
-      local ts_name = target_node and target_node.name or ""
-      for _, cov in ipairs(covered) do
-        if (ts_edge.col > 0 and math.abs(ts_edge.col - cov.col) <= 2) or (ts_name ~= "" and ts_name == cov.name) then
-          skip = true
-          break
-        end
-      end
+    -- Covered when an LSP range ends where the callee text (path segments, generics) at the edge ends.
+    local replaced = false
+    if ts_edge.confidence == "heuristic" or (target_node and target_node.external) then
+      local text, e = line_text(index.root .. "/" .. ts_edge.file, ts_edge.line), ts_edge.col
+      repeat
+        e = text:match("^[%w_$~#\128-\255]+()", e) or text:match("^::()", e) or text:match("^%b<>()", e)
+        replaced = replaced or (e and covered_calls[ts_edge.file .. ":" .. ts_edge.line .. ":" .. e])
+      until not e
     end
-    if not skip then
+    if not (lsp_targets[target_id] or replaced) then
       lsp_edges[#lsp_edges + 1] = ts_edge
     end
   end

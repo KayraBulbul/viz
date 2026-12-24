@@ -1156,6 +1156,125 @@ run_test("lsp converts server columns to byte columns using the client's offset 
   cleanup_dir(tmp)
 end)
 
+run_test("lsp merge replaces only the Tree-sitter edge of the same call site", function()
+  local tmp = make_temp_dir("lsp_site")
+  local f = tmp .. "/a.py"
+  vim.fn.writefile({ "def main():", "    f(len(x))", "    run(); q.w.run()", "    m.get(1)", "def f(x):", "    pass", "def run():", "    std::move(s)", "    size_of::<u8>()" }, f)
+  local function node(id, name, line, external)
+    return { id = id, name = name, qualified_name = name, kind = external and "external" or "function", file = not external and "a.py" or nil, line = line, end_line = line + 1, col = 1, external = external or false }
+  end
+  local function edge(callee, line, col, confidence)
+    return { caller_id = "main", callee_id = callee, file = "a.py", line = line, col = col, confidence = confidence }
+  end
+  local idx = cli.index_graph({
+    version = 1,
+    root = tmp,
+    files = {},
+    nodes = { node("main", "main", 1), node("f", "f", 5), node("run", "run", 7), node("ext::len", "len", 0, true), node("ext::run", "run", 0, true), node("guess", "run", 4), node("guess2", "get", 4), node("ext::std::move", "move", 0, true), node("ext::size_of", "size_of", 0, true) },
+    edges = {
+      edge("f", 2, 5, "exact"),
+      edge("ext::len", 2, 7, "external"),
+      edge("guess", 3, 5, "heuristic"),
+      edge("ext::run", 3, 16, "external"),
+      edge("guess2", 4, 7, "heuristic"),
+      edge("ext::std::move", 8, 5, "external"),
+      edge("ext::size_of", 9, 5, "external"),
+    },
+    entry_points = {},
+  })
+  idx.nodes_by_id["ext::std::move"].qualified_name = "std::move"
+  local function item(name, line)
+    local r = { start = { line = line, character = 4 }, ["end"] = { line = line, character = 5 } }
+    return { name = name, kind = 12, uri = vim.uri_from_fname(f), range = r, selectionRange = r }
+  end
+  local function from(line, col, len) return { start = { line = line, character = col }, ["end"] = { line = line, character = col + (len or 1) } } end
+  local function external(name) return { name = name, kind = 12, uri = "file:///usr/lib/x.rs", range = from(0, 0), selectionRange = from(0, 0) } end
+  local merged = lsp.merge_edges(idx, idx.nodes_by_id.main, "outgoing", {
+    { to = item("f", 4), fromRanges = { from(1, 4), from(3, 4, 5) } }, -- 4:5 starts at the receiver `m` of `m.get`
+    { to = item("run", 6), fromRanges = { from(2, 4, 3) } },
+    { to = external("move"), fromRanges = { from(7, 9, 4) } }, -- the TS column is at `std`, the range at `move`
+    { to = external("size_of"), fromRanges = { from(8, 4, 13) } }, -- the range spans `size_of::<u8>`
+  })
+  local got = {}
+  for _, e in ipairs(merged) do
+    got[#got + 1] = string.format("%s %d:%d %s", e.callee_id, e.line, e.col, e.source)
+  end
+  assert_eq(got, { "f 2:5 lsp", "ext::len 2:7 treesitter", "run 3:5 lsp", "ext::run 3:16 treesitter", "f 4:5 lsp", "lsp_ext::file:///usr/lib/x.rs::move:1 8:10 lsp", "lsp_ext::file:///usr/lib/x.rs::size_of:1 9:5 lsp" }, "other calls on the line survive; guesses at resolved sites are replaced")
+
+  -- Incoming: the covered text is the callee's (`get`), not the LSP caller's.
+  local idx2 = cli.index_graph({
+    version = 1,
+    root = tmp,
+    files = {},
+    nodes = { node("outer", "outer", 1), node("inner", "inner", 5), node("get", "get", 1) },
+    edges = { { caller_id = "outer", callee_id = "get", file = "a.py", line = 4, col = 7, confidence = "heuristic" } },
+    entry_points = {},
+  })
+  local incoming = lsp.merge_edges(idx2, idx2.nodes_by_id.get, "incoming", { { from = item("inner", 4), fromRanges = { from(3, 4, 5) } } })
+  assert_eq({ #incoming, incoming[1].caller_id, incoming[1].source }, { 1, "inner", "lsp" }, "stale heuristic caller replaced")
+  cleanup_dir(tmp)
+end)
+
+run_test("lsp merge drops a Tree-sitter guess only when the LSP range ends where its callee text ends", function()
+  -- Each case: source lines by number, the LSP range {line, col, end line, end col} (1-based, end exclusive) and its
+  -- text, and the Tree-sitter guesses {qualified name, line, col, kept}. One LSP edge is always produced.
+  local cases = {
+    { "pyright: np.array(ab()) keeps np.array", { [2] = "    np.array(ab())" }, { 2, 14, 2, 16 }, "ab", { { "np.array", 2, 8, true } } },
+    { "m.get(b.run()) keeps Cache.get", { [2] = "    m.get(b.run())" }, { 2, 11, 2, 16 }, "b.run", { { "Cache.get", 2, 7, true } } },
+    { "json.loads(read()) keeps json.loads", { [2] = "    json.loads(read())" }, { 2, 16, 2, 20 }, "read", { { "json.loads", 2, 10, true } } },
+    { "Go y.Get(f()) keeps y.Get", { [2] = "    y.Get(f())" }, { 2, 11, 2, 12 }, "f", { { "y.Get", 2, 7, true } } },
+    { "tsserver new m2.Cache replaces the constructor guess", { [5] = "  new m2.Cache(1);" }, { 5, 7, 5, 15 }, "m2.Cache", { { "Cache.constructor", 5, 10, false } } },
+    { "range of just Foo in new m.Foo()", { [5] = "  new m.Foo()" }, { 5, 9, 5, 12 }, "Foo", { { "Foo.constructor", 5, 9, false } } },
+    { "clangd new ns::Point(2): the range covers only ns", { [7] = "  new ns::Point(2)" }, { 7, 7, 7, 9 }, "ns", { { "ns::Point", 7, 7, false } } },
+    { "clangd ns::Point(3)", { [7] = "  ns::Point(3)" }, { 7, 3, 7, 5 }, "ns", { { "ns::Point", 7, 3, false } } },
+    { "clangd Stack<int>::make(): the edge name has no <int>", { [10] = "  Stack<int>::make()" }, { 10, 15, 10, 19 }, "make", { { "Stack::make", 10, 3, false } } },
+    { "inner get survives the outer c.wrap(...).get range", { [4] = "    c.wrap(m.get(1)).get(2)" }, { 4, 5, 4, 25 }, "c.wrap(m.get(1)).get", { { "Cache.get", 4, 14, true } } },
+    {
+      "both inner gets survive a multi-line outer range",
+      { [4] = "  c", [5] = "    .a(m.get(1), m.get(2)).get(2)" },
+      { 4, 3, 5, 31 },
+      "c\n    .a(m.get(1), m.get(2)).get",
+      { { "Cache.get", 5, 10, true }, { "Cache.get", 5, 20, true } },
+    },
+  }
+  local tmp = make_temp_dir("lsp_text")
+  for _, case in ipairs(cases) do
+    local label, src, r, text, guesses = unpack(case)
+    local lines = { "def main():" }
+    for i = 2, math.max(unpack(vim.tbl_keys(src))) do
+      lines[i] = src[i] or ""
+    end
+    vim.fn.writefile(lines, tmp .. "/a.py")
+    local covered = r[1] == r[3] and lines[r[1]]:sub(r[2], r[4] - 1)
+      or lines[r[1]]:sub(r[2]) .. "\n" .. lines[r[3]]:sub(1, r[4] - 1)
+    assert_eq(covered, text, label .. ": the range covers the text it claims")
+
+    local nodes, edges, want = { { id = "main", name = "main", qualified_name = "main", kind = "function", file = "a.py", line = 1, end_line = 1, col = 1, external = false } }, {}, {}
+    for i, g in ipairs(guesses) do
+      local id = "guess" .. i
+      nodes[#nodes + 1] = { id = id, name = g[1]:match("[%w_]+$"), qualified_name = g[1], kind = "function", file = "a.py", line = 1, end_line = 1, col = 1, external = false }
+      edges[#edges + 1] = { caller_id = "main", callee_id = id, file = "a.py", line = g[2], col = g[3], confidence = "heuristic" }
+      if g[4] then
+        want[#want + 1] = id
+      end
+    end
+    local idx = cli.index_graph({ version = 1, root = tmp, files = {}, nodes = nodes, edges = edges, entry_points = {} })
+    local pos = function(l, c) return { line = l - 1, character = c - 1 } end
+    local target = { name = "x", kind = 12, uri = "file:///usr/lib/x.rs", range = { start = pos(1, 1), ["end"] = pos(1, 2) }, selectionRange = { start = pos(1, 1), ["end"] = pos(1, 2) } }
+    local merged = lsp.merge_edges(idx, idx.nodes_by_id.main, "outgoing", { { to = target, fromRanges = { { start = pos(r[1], r[2]), ["end"] = pos(r[3], r[4]) } } } })
+    local got = {}
+    for _, e in ipairs(merged) do
+      if e.source ~= "lsp" then
+        got[#got + 1] = e.callee_id
+      end
+    end
+    table.sort(got)
+    assert_eq(got, want, label)
+    assert_eq(#merged, #want + 1, label .. ": exactly one LSP edge")
+  end
+  cleanup_dir(tmp)
+end)
+
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")
