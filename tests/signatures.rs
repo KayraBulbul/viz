@@ -164,6 +164,18 @@ fn signatures_of_code_that_does_not_parse_stop_at_the_first_brace() {
         )],
         &[("useIt", "function useIt(a: number)")],
     );
+    // A missing return type makes the body an object type closed by a MISSING `}`: no ERROR node.
+    check(
+        &[(
+            "b.ts",
+            "class A { list(q: Q): { const { id } = q; return go(id); } }\n\
+             function save(user: User): { validate(user); if (user.ok) { store(user); } }\n",
+        )],
+        &[
+            ("list", "list(q: Q)"),
+            ("save", "function save(user: User)"),
+        ],
+    );
     check(
         &[(
             "a.go",
@@ -174,6 +186,30 @@ fn signatures_of_code_that_does_not_parse_stop_at_the_first_brace() {
             ("<module>", "<module a.go>"), // the broken parse leaves the body's calls outside
             ("From", "func From[K any](m map[K]V order []K) Map[K]"),
         ],
+    );
+}
+
+#[test]
+fn an_unrelated_parse_error_does_not_truncate_a_signature() {
+    check(
+        &[(
+            "a.cpp",
+            "struct D {\n  D(D&& x, const A& a) : D(std::move(x), a, typename T::is_always_equal{}) { go(); }\n};\n\
+             struct S {\n  S(const T& v ATTR, Sink&& sink = {}) : a(v) { go(); }\n  \
+             void f(this S& self, O o = {}) { go(); }\n};\n",
+        )],
+        &[
+            (
+                "D",
+                "D(D&& x, const A& a) : D(std::move(x), a, typename T::is_always_equal{})",
+            ),
+            ("S", "S(const T& v ATTR, Sink&& sink = {}) : a(v)"),
+            ("f", "void f(this S& self, O o = {})"),
+        ],
+    );
+    check(
+        &[("a.rs", "fn f(a: impl const Tr<{ 1 }>, b: u8) -> u8 { b }\n")],
+        &[("f", "fn f(a: impl const Tr<{ 1 }>, b: u8) -> u8")],
     );
 }
 

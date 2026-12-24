@@ -85,7 +85,7 @@ impl RawDef {
             line: start.row + 1,
             end_line: end.row + 1,
             col: start.column + 1,
-            signature: format_signature(header(source, span, body)),
+            signature: format_signature(header(source, span, span, body)),
             start_byte: func.start_byte(),
             end_byte: func.end_byte(),
             ..Self::default()
@@ -811,39 +811,58 @@ pub(crate) fn named_child_of_kind<'a>(node: TsNode<'a>, kind: &str) -> Option<Ts
         .find(|child| child.kind() == kind)
 }
 
-/// Source text of a definition from the start of `span` to the start of its `body`. A `{` left
-/// in it (`interface{}`, `({ x }) =>`, `= {}`) belongs to the signature; when the grammar exposes
-/// no body (declarations) it is the whole of `span`.
-pub(crate) fn header<'a>(source: &'a str, span: TsNode<'_>, body: Option<TsNode<'_>>) -> &'a str {
+/// Source text of the definition `def` from the start of `span` (`def`, or the part of it that
+/// names the function) to the start of its `body`. A `{` left in it (`interface{}`,
+/// `({ x }) =>`, `= {}`) belongs to the signature; when the grammar exposes no body
+/// (declarations) the text runs to the end of `span`.
+pub(crate) fn header<'a>(
+    source: &'a str,
+    def: TsNode<'_>,
+    span: TsNode<'_>,
+    body: Option<TsNode<'_>>,
+) -> &'a str {
+    let start = span.start_byte();
     let end = body
         .map(|body| body.start_byte())
-        .filter(|&end| end >= span.start_byte())
+        .filter(|&end| end >= start)
         .unwrap_or(span.end_byte());
-    let text = source.get(span.start_byte()..end).unwrap_or("");
-    // Error recovery can leave the real body's `{` in the header and report a later block (or
-    // none) as the body; where bodies are braced, the first brace is then the best place to stop.
-    let braced = body.is_none_or(|body| source.as_bytes().get(body.start_byte()) == Some(&b'{'));
-    if braced && has_error_before(span, end) {
-        text.split('{').next().unwrap_or(text)
-    } else {
-        text
+    let text = source.get(start..end).unwrap_or("");
+    if !def.has_error() {
+        return text;
     }
+    // Error recovery can leave the real body's `{` in the header and report a later block (or
+    // none) as the body. Such a brace never closes within the header, or sits in an ERROR node.
+    let mut open = Vec::new();
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'{' => open.push(at),
+            b'}' => drop(open.pop()),
+            _ => {}
+        }
+    }
+    let in_error = first_error_brace(def, source, start..end).map(|at| at - start);
+    let cut = open.first().copied().into_iter().chain(in_error).min();
+    cut.map_or(text, |at| &text[..at])
 }
 
-/// Whether error recovery left an `ERROR` node inside `span` that starts before byte `end`.
-/// (`has_error` alone is also true for `MISSING` nodes, which valid `Options o = {}` produces.)
-fn has_error_before(span: TsNode<'_>, end: usize) -> bool {
-    let mut cursor = span.walk();
+/// Byte offset of the first `{` that lies in an `ERROR` node of `def` and in `range`.
+fn first_error_brace(def: TsNode<'_>, source: &str, range: Range<usize>) -> Option<usize> {
+    let mut cursor = def.walk();
     loop {
         let node = cursor.node();
-        let in_header = node.start_byte() < end;
-        if in_header && node.is_error() {
-            return true;
+        // `has_error` is also true for `MISSING` nodes, which valid `Options o = {}` produces.
+        let relevant = node.start_byte() < range.end && node.has_error();
+        if relevant && node.is_error() {
+            let from = node.start_byte().max(range.start);
+            let text = source.get(from..node.end_byte().min(range.end));
+            if let Some(at) = text.and_then(|text| text.find('{')) {
+                return Some(from + at);
+            }
         }
-        if !(in_header && node.has_error() && cursor.goto_first_child()) {
+        if !(relevant && !node.is_error() && cursor.goto_first_child()) {
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
-                    return false;
+                    return None;
                 }
             }
         }

@@ -365,18 +365,7 @@ impl<'a> ExtractCtx<'a> {
                 .find(|ch| ch.kind() == "try_statement");
             try_block.and_then(|ch| ch.child_by_field_name("body"))
         });
-        let mut sig_source = header(self.source, span_node, body);
-        // Without a body (other than `= default` / `= delete`), or with one that error recovery
-        // placed after the real `{`, the text can run into the function body; the first brace
-        // is the best cut there.
-        let (mut bodiless, mut error_after_decl) = (body.is_none(), false);
-        for ch in node.children(&mut cursor) {
-            bodiless &= !matches!(ch.kind(), "default_method_clause" | "delete_method_clause");
-            error_after_decl |= ch.is_error() && ch.start_byte() >= decl.end_byte();
-        }
-        if bodiless || error_after_decl {
-            sig_source = sig_source.split('{').next().unwrap_or(sig_source);
-        }
+        let sig_source = header(self.source, node, span_node, body);
 
         let start = span_node.start_position();
         let end = node.end_position();
