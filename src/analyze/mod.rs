@@ -459,7 +459,7 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, (boo
     let is_cpp = file.language == Language::Cpp;
     let is_dot_h = file.language == Language::C && file.path.to_ascii_lowercase().ends_with(".h");
     if is_cpp || (is_dot_h && looks_like_cpp_header(&source)) {
-        if let Some((_, ext)) = extract_cpp_best(&file.path, &source, file.language, &mut parser) {
+        if let Some((_, ext)) = extract_cpp_best(file, &source, &mut parser) {
             return Ok(ext);
         }
         if is_cpp {
@@ -481,9 +481,7 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, (boo
     // `.h` headers that didn't trip the C++ heuristic may still fail C parsing (e.g. macros,
     // templates, or C++ syntax); fall back to C++ when C++ parses with fewer errors.
     if is_dot_h && tree.root_node().has_error() {
-        if let Some((cpp_tree, cpp_ext)) =
-            extract_cpp_best(&file.path, &source, Language::C, &mut parser)
-        {
+        if let Some((cpp_tree, cpp_ext)) = extract_cpp_best(file, &source, &mut parser) {
             let cpp_root = cpp_tree.root_node();
             if !cpp_root.has_error()
                 || count_tree_errors(cpp_root) < count_tree_errors(tree.root_node())
@@ -500,9 +498,8 @@ fn parse_single_file(root: &Path, file: &FileInfo) -> Result<ExtractedFile, (boo
 /// compares extracted definition counts against the raw parse so error-recovery regressions
 /// (e.g. complex macro-heavy headers like `doctest.h`) never lose definitions.
 fn extract_cpp_best(
-    path: &str,
+    file: &FileInfo,
     source: &str,
-    lang_for_output: Language,
     parser: &mut Parser,
 ) -> Option<(tree_sitter::Tree, ExtractedFile)> {
     parser
@@ -510,7 +507,7 @@ fn extract_cpp_best(
         .ok()?;
     let mut parse = |text: &str| {
         let tree = parser.parse(text, None)?;
-        let ext = ccpp::extract_ccpp(path, source, &tree, lang_for_output);
+        let ext = ccpp::extract_ccpp(&file.path, source, &tree, file.language);
         Some((tree, ext))
     };
     let Some(sanitized) = sanitize_cpp_macros(source) else {
