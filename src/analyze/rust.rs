@@ -1,6 +1,6 @@
 use crate::analyze::{
-    define_type, format_signature, header, name_of, node_text, qualify, text, ExtractedFile,
-    ImportKind, LanguageExtractor, RawCall, RawDeclaredMod, RawDef, RawImport,
+    define_type, name_of, node_text, qualify, text, ExtractedFile, ImportKind, LanguageExtractor,
+    RawCall, RawDeclaredMod, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -194,8 +194,6 @@ impl<'a> ExtractCtx<'a> {
         // Direct child of an impl/trait is a method even if the impl lives inside a function.
         let is_direct_method = container.is_some_and(|c| self.scopes.last() == Some(c));
         let qualified_name = qualify(&self.scopes, "::", name);
-        let signature = header(self.source, node, node.child_by_field_name("body"));
-        let (start, end) = (node.start_position(), node.end_position());
         let module_scope = self.module_scope().to_string();
 
         self.defs.push(RawDef {
@@ -209,15 +207,9 @@ impl<'a> ExtractCtx<'a> {
             } else {
                 SymbolKind::Function
             },
-            line: start.row + 1,
-            end_line: end.row + 1,
-            col: start.column + 1,
-            signature: format_signature(signature),
             is_exported: signature_only || has_pub_visibility(node, self.source),
             is_main: name == "main" && self.scopes.is_empty(),
-            start_byte: node.start_byte(),
-            end_byte: node.end_byte(),
-            ..Default::default()
+            ..RawDef::of_function(self.source, node, node)
         });
         Some(name)
     }

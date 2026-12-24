@@ -83,6 +83,24 @@ pub struct RawCall {
     pub is_constructor_call: bool,
 }
 
+impl RawDef {
+    /// The function `func` as bound at `span` (itself, or the statement that names it): the
+    /// position and signature are `span`'s, the byte range is `func`'s. Callers fill in the rest.
+    pub(crate) fn of_function(source: &str, span: TsNode<'_>, func: TsNode<'_>) -> Self {
+        let (start, end) = (span.start_position(), span.end_position());
+        let body = func.child_by_field_name("body");
+        Self {
+            line: start.row + 1,
+            end_line: end.row + 1,
+            col: start.column + 1,
+            signature: format_signature(header(source, span, body)),
+            start_byte: func.start_byte(),
+            end_byte: func.end_byte(),
+            ..Self::default()
+        }
+    }
+}
+
 impl RawCall {
     /// A call reported at the start of `at` and attributed to the expression starting at `byte`.
     pub(crate) fn new(

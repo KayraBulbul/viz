@@ -1,7 +1,6 @@
 use crate::analyze::{
-    define_type, field_text, format_signature, header, named_child_of_kind, node_text, qualify,
-    strip_quotes, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
-    MAX_QUALIFIED_SCOPES,
+    define_type, field_text, named_child_of_kind, node_text, qualify, strip_quotes, text,
+    ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport, MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -1024,30 +1023,18 @@ impl<'a> ExtractCtx<'a> {
         self.defined.insert((scope, qualified_name.clone()));
         let is_main = kind == SymbolKind::Function && name == "main" && self.scopes.is_empty();
 
-        let start = span_node.start_position();
-        let end = span_node.end_position();
         self.defs.push(RawDef {
             name: name.to_string(),
             qualified_name,
             container,
             lexical_parent_range: self.fn_ranges.last().copied(),
             kind,
-            line: start.row + 1,
-            end_line: end.row + 1,
-            col: start.column + 1,
-            signature: format_signature(header(
-                self.source,
-                span_node,
-                fn_node.child_by_field_name("body"),
-            )),
             is_exported,
             is_export_only,
             inner_self_name: extract_fn_expr_name(fn_node, self.source).map(str::to_string),
             in_anon_wrapper: self.named_fn_depth == 0 && !self.fn_ranges.is_empty(),
             is_main,
-            start_byte: fn_node.start_byte(),
-            end_byte: fn_node.end_byte(),
-            ..Default::default()
+            ..RawDef::of_function(self.source, span_node, fn_node)
         });
     }
 }
