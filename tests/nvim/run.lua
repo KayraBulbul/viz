@@ -1411,6 +1411,18 @@ run_test("ui opened from insert mode leaves insert mode so keys reach the modal"
   assert(closed, "q must reach the modal's keymap")
 end)
 
+run_test("cursor-mode filter reaches every node of a long call chain", function()
+  local nodes, edges = {}, {}
+  for i = 1, 6000 do
+    nodes[i] = { id = "f.py::c" .. i, name = "c" .. i, qualified_name = "c" .. i, kind = "function", file = "f.py", line = i, end_line = i, col = 1, signature = "", is_entry_point = false, external = false }
+    edges[i] = { caller_id = "f.py::c" .. i, callee_id = "f.py::c" .. i + 1, file = "f.py", line = i, col = 1, confidence = "exact" }
+  end
+  edges[6000] = nil
+  local idx = cli.index_graph({ version = 1, root = "/proj", files = {}, nodes = nodes, edges = edges, entry_points = {} })
+  local state = tree_mod.new(idx, { root_node_ids = { "f.py::c1" }, filter = "c6000" })
+  assert_eq(tree_mod.get_root_ids(state), { "f.py::c6000" }, "node 6000 calls deep is found")
+end)
+
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")

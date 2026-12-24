@@ -1,7 +1,6 @@
 local M = {}
 
 local MAX_DEPTH = 64
-local MAX_FILTER_VISIT = 4000
 
 local CONFIDENCE_RANK = { exact = 3, heuristic = 2, external = 1 }
 
@@ -195,7 +194,7 @@ local function collect_base_roots(state)
   end, index.all_project_nodes)
 end
 
---- In cursor mode, search the subgraph reachable from the cursor root(s) via bounded BFS.
+--- In cursor mode, search the subgraph reachable from the cursor root(s) via BFS (the visited set bounds it).
 local function collect_reachable_matches(state, needle_lower)
   local nodes_by_id = state.index.nodes_by_id
   local matched = {}
@@ -206,7 +205,7 @@ local function collect_reachable_matches(state, needle_lower)
   end
 
   local head = 1
-  while head <= #queue and head <= MAX_FILTER_VISIT do
+  while head <= #queue do
     local curr_id = queue[head]
     head = head + 1
     local node = nodes_by_id[curr_id]
@@ -216,7 +215,7 @@ local function collect_reachable_matches(state, needle_lower)
       end
       for _, edge in ipairs(raw_edges(state, curr_id)) do
         local target_id = visible_target(state, edge)
-        if target_id and not visited[target_id] and #queue < MAX_FILTER_VISIT then
+        if target_id and not visited[target_id] then
           visited[target_id] = true
           queue[#queue + 1] = target_id
         end
