@@ -585,7 +585,18 @@ fn extract_ccpp_leaf_text(node: Node<'_>, source: &str) -> String {
         "template_type" | "template_function" => template_name(node),
         _ => Some(node),
     };
-    named.map_or_else(String::new, |n| node_text(n, source).trim().to_string())
+    named.map_or_else(String::new, |n| {
+        let text = node_text(n, source).trim();
+        // The `name` of `a::b::c` is the nested `b::c`: drop spaces around its `::`.
+        match n.kind() {
+            "qualified_identifier" => text
+                .split("::")
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("::"),
+            _ => text.to_string(),
+        }
+    })
 }
 
 /// The last `::` segment of a (possibly qualified or templated) name.

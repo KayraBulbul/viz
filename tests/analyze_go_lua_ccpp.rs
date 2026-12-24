@@ -1348,3 +1348,70 @@ func main() { cmd.Execute() }
     let main = find_node(&graph, "main.go", "main");
     assert_eq!(graph.entry_points, [main.id.clone(), module.id.clone()]);
 }
+
+#[test]
+fn cpp_qualified_call_written_with_spaces_resolves() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.cpp"),
+        "namespace ns { class Widget { public: static void run(); }; }\n\
+         void ns::Widget::run() {}\n\
+         void f() { ns :: Widget :: run(); }\n",
+    )
+    .expect("write a.cpp");
+
+    let graph = scan_no_cache(&dir);
+    let run = find_node(&graph, "a.cpp", "ns::Widget::run");
+    let f = find_node(&graph, "a.cpp", "f");
+    assert_eq!(
+        edges_from(&graph, &f.id),
+        [(run.id.as_str(), Confidence::Exact)]
+    );
+    assert!(graph.nodes.iter().all(|n| !n.external), "no external node");
+}
+
+#[test]
+fn cpp_new_with_missing_name_part_is_not_a_constructor_call() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.cpp"),
+        "struct Foo { Foo() {} };\nvoid g() { auto p = new Foo::; }\n",
+    )
+    .expect("write a.cpp");
+
+    let graph = scan_no_cache(&dir);
+    let g = find_node(&graph, "a.cpp", "g");
+    assert!(edges_from(&graph, &g.id).is_empty());
+}
+
+#[test]
+fn cpp_macro_prefixed_out_of_line_methods_keep_their_class() {
+    let dir = TempDir::new().expect("temp dir");
+    // `API std::string App::name()` parses with the class inside an `ERROR` node.
+    fs::write(
+        dir.path().join("a.cpp"),
+        "int size() { return 1; }\n\
+         class Opt { public: std::string name() const; };\n\
+         class App { public: std::string name() const; std::string help() const; };\n\
+         API std::string Opt::name() const { return \"o\"; }\n\
+         API std::string App::name() const { return \"a\"; }\n\
+         API std::string App::help() const { return name(); }\n\
+         API std::string Q::size() { return \"q\"; }\n\
+         API std::string R::run() { return size(); }\n",
+    )
+    .expect("write a.cpp");
+
+    let graph = scan_no_cache(&dir);
+    let help = find_node(&graph, "a.cpp", "std::string App::help");
+    let app_name = find_node(&graph, "a.cpp", "std::string App::name");
+    assert_eq!(
+        edges_from(&graph, &help.id),
+        [(app_name.id.as_str(), Confidence::Exact)]
+    );
+    let run = find_node(&graph, "a.cpp", "std::string R::run");
+    let size = find_node(&graph, "a.cpp", "size");
+    assert_eq!(
+        edges_from(&graph, &run.id),
+        [(size.id.as_str(), Confidence::Exact)]
+    );
+}
