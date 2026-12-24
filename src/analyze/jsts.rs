@@ -1,6 +1,6 @@
 use crate::analyze::{
-    format_signature, line_count, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall,
-    RawDef, RawImport,
+    format_signature, node_text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
+    RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -55,17 +55,12 @@ fn extract_jsts(path: &str, source: &str, tree: &Tree, language: Language) -> Ex
     };
     ctx.walk(tree.root_node());
     ExtractedFile {
-        path: path.to_string(),
-        language,
         defs: ctx.defs,
         imports: ctx.imports,
         calls: ctx.calls,
         class_bases: ctx.class_bases,
         defined_types: ctx.defined_types,
-        declared_mods: Vec::new(),
-        package_name: None,
-        allow_module_entry: true,
-        line_count: line_count(source),
+        ..ExtractedFile::new(path, language, source)
     }
 }
 
@@ -939,10 +934,9 @@ impl<'a> ExtractCtx<'a> {
             imported_name: imported.map(str::to_string),
             source_hint: hint.to_string(),
             kind,
-            relative_dots: 0,
-            module_scope: String::new(),
             is_reexport,
             is_aliased,
+            ..Default::default()
         });
     }
 
@@ -1071,7 +1065,6 @@ impl<'a> ExtractCtx<'a> {
             name: name.to_string(),
             qualified_name,
             container,
-            module_scope: String::new(),
             lexical_parent_range: self.fn_ranges.last().copied(),
             kind,
             line: start.row + 1,
@@ -1085,6 +1078,7 @@ impl<'a> ExtractCtx<'a> {
             is_main,
             start_byte: fn_node.start_byte(),
             end_byte: fn_node.end_byte(),
+            ..Default::default()
         });
     }
 }
