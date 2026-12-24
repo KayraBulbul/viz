@@ -145,7 +145,7 @@ fn c_cpp_signatures_stop_at_the_body_when_the_grammar_hides_it() {
 }
 
 #[test]
-fn signatures_of_code_that_does_not_parse_stop_at_the_first_brace() {
+fn signatures_of_code_that_does_not_parse_stop_before_the_body() {
     // Error recovery reports a later block (or none) as the body, so the header would run
     // into the real one.
     check(

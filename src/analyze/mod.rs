@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::ops::Range;
 use std::path::Path;
 use tree_sitter::{Node as TsNode, Parser};
@@ -210,7 +210,7 @@ pub fn analyze_files(
             Ok(file) => extracted.push(file),
             Err((transient, msg)) => {
                 complete &= !transient;
-                warn(msg);
+                crate::walker::warn(msg);
             }
         }
     }
@@ -889,10 +889,6 @@ pub(crate) fn format_signature(raw: &str) -> String {
         out.push_str("...");
         out
     }
-}
-
-fn warn(msg: impl std::fmt::Display) {
-    let _ = writeln!(io::stderr(), "viz: warning: {msg}");
 }
 
 #[cfg(test)]
