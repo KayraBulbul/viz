@@ -226,3 +226,184 @@ main :: proc() {
         ]
     );
 }
+
+#[test]
+fn unqualified_calls_resolve_in_the_file_then_the_whole_package() {
+    let (_dir, graph) = scan(&[
+        (
+            "app/main.odin",
+            "package main\n\nmain :: proc() {\n\tshared()\n\tonly_here()\n\tplatform()\n\tlen(x)\n}\nonly_here :: proc() {}\n",
+        ),
+        ("app/util.odin", "package main\n\nshared :: proc() { only_here() }\n"),
+        ("app/os_windows.odin", "package main\n\nplatform :: proc() {}\n"),
+        ("app/os_linux.odin", "package main\n\nplatform :: proc() {}\n"),
+        // Another package in another directory is not in scope without an import.
+        ("other/lib.odin", "package other\n\nshared :: proc() {}\nonly_here :: proc() {}\n"),
+    ]);
+    let main = find_node(&graph, "app/main.odin", "main");
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, main),
+        [
+            (id("app/util.odin", "shared"), Confidence::Exact),
+            (id("app/main.odin", "only_here"), Confidence::Exact),
+            // Two files define `platform`: either may be built, so both are guesses.
+            (id("app/os_linux.odin", "platform"), Confidence::Heuristic),
+            (id("app/os_windows.odin", "platform"), Confidence::Heuristic),
+            ("ext::len", Confidence::External),
+        ]
+    );
+    // The sibling file's call stays in the same package, not in `other`.
+    let shared = find_node(&graph, "app/util.odin", "shared");
+    assert_eq!(
+        edges_from(&graph, shared),
+        [(id("app/main.odin", "only_here"), Confidence::Exact)]
+    );
+}
+
+#[test]
+fn imported_packages_resolve_with_and_without_alias() {
+    let (_dir, graph) = scan(&[
+        (
+            "app/main.odin",
+            r#"package main
+
+import "../util"
+import u "../util/deep"
+import "core:fmt"
+
+main :: proc() {
+	util.exported()
+	util.hidden()
+	util.missing()
+	u.deeper()
+	util.exported(1).chained()
+	fmt.println("x")
+}
+"#,
+        ),
+        (
+            "util/util.odin",
+            "package util\n\nexported :: proc() {}\n\n@(private)\nhidden :: proc() {}\n",
+        ),
+        (
+            "util/deep/deep.odin",
+            "package deep\n\ndeeper :: proc() {}\n",
+        ),
+    ]);
+    let main = find_node(&graph, "app/main.odin", "main");
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, main),
+        [
+            (id("util/util.odin", "exported"), Confidence::Exact),
+            // Private and unknown members are not part of the package's interface.
+            ("ext::.hidden", Confidence::External),
+            ("ext::.missing", Confidence::External),
+            (id("util/deep/deep.odin", "deeper"), Confidence::Exact),
+            (id("util/util.odin", "exported"), Confidence::Exact),
+            ("ext::.chained", Confidence::External),
+            ("ext::fmt.println", Confidence::External),
+        ]
+    );
+}
+
+#[test]
+fn collections_resolve_inside_an_installation_tree_and_are_external_outside() {
+    let (_dir, graph) = scan(&[
+        (
+            "core/io/io.odin",
+            "package io\n\nwrite :: proc() {}\n",
+        ),
+        (
+            "core/fmt/fmt.odin",
+            "package fmt\n\nimport \"core:io\"\nimport \"base:runtime\"\n\nprintln :: proc() {\n\tio.write()\n\truntime.panic_handler()\n\tappend(&xs, 1)\n\tdelete(xs)\n\tlen(xs)\n}\n",
+        ),
+        (
+            "base/runtime/core.odin",
+            "package runtime\n\npanic_handler :: proc() {}\n\n@(builtin)\nappend :: proc{append_elem}\nappend_elem :: proc() {}\n",
+        ),
+        (
+            "vendor/raylib/raylib.odin",
+            "package raylib\n\nforeign import lib \"system:raylib\"\n\nforeign lib {\n\tInitWindow :: proc(w, h: i32, title: cstring) ---\n}\n",
+        ),
+        (
+            "game/main.odin",
+            "package main\n\nimport \"core:fmt\"\nimport rl \"vendor:raylib\"\nimport \"vendor:sdl2\"\nimport \"shared:missing\"\n\nmain :: proc() {\n\tfmt.println()\n\trl.InitWindow(1, 2, \"t\")\n\tsdl2.Init()\n\tmissing.run()\n}\n",
+        ),
+    ]);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    let fmt = find_node(&graph, "core/fmt/fmt.odin", "println");
+    assert_eq!(
+        edges_from(&graph, fmt),
+        [
+            (id("core/io/io.odin", "write"), Confidence::Exact),
+            (
+                id("base/runtime/core.odin", "panic_handler"),
+                Confidence::Exact
+            ),
+            // Procedures of `base:runtime` marked `@(builtin)` are in every package's scope.
+            (id("base/runtime/core.odin", "append"), Confidence::Exact),
+            ("ext::delete", Confidence::External),
+            ("ext::len", Confidence::External),
+        ]
+    );
+    let main = find_node(&graph, "game/main.odin", "main");
+    assert_eq!(
+        edges_from(&graph, main),
+        [
+            (id("core/fmt/fmt.odin", "println"), Confidence::Exact),
+            (
+                id("vendor/raylib/raylib.odin", "InitWindow"),
+                Confidence::Exact
+            ),
+            ("ext::sdl2.Init", Confidence::External),
+            ("ext::missing.run", Confidence::External),
+        ]
+    );
+}
+
+#[test]
+fn same_directory_and_package_name_do_not_mix_languages() {
+    let (_dir, graph) = scan(&[
+        (
+            "mixed/a.odin",
+            "package main\n\nmain :: proc() { helper() }\n",
+        ),
+        ("mixed/b.go", "package main\n\nfunc helper() {}\n"),
+    ]);
+    let main = find_node(&graph, "mixed/a.odin", "main");
+    assert_eq!(
+        edges_from(&graph, main),
+        [("ext::helper", Confidence::External)]
+    );
+}
+
+#[test]
+fn aliases_lead_to_the_procedures_they_name() {
+    let (_dir, graph) = scan(&[
+        (
+            "mem/mem.odin",
+            "package mem\n\nimport \"base:runtime\"\n\ncopy :: runtime.mem_copy\nfree :: release\nrelease :: proc() {}\nloop_a :: loop_b\nloop_b :: loop_a\nOffset :: uintptr\n",
+        ),
+        ("base/runtime/mem.odin", "package runtime\n\nmem_copy :: proc() {}\n"),
+        (
+            "app/main.odin",
+            "package main\n\nimport \"../mem\"\n\nmain :: proc() {\n\tmem.copy()\n\tmem.free()\n\tmem.loop_a()\n\tmem.Offset(1)\n\tshort()\n\tget().len = 1\n}\n\nshort :: mem.copy\nget :: proc() -> ^T { return nil }\n",
+        ),
+    ]);
+    let main = find_node(&graph, "app/main.odin", "main");
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, main),
+        [
+            (id("base/runtime/mem.odin", "mem_copy"), Confidence::Exact),
+            (id("mem/mem.odin", "release"), Confidence::Exact),
+            // Alias cycles and aliases of types lead nowhere.
+            ("ext::.loop_a", Confidence::External),
+            ("ext::.Offset", Confidence::External),
+            (id("base/runtime/mem.odin", "mem_copy"), Confidence::Exact),
+            (id("app/main.odin", "get"), Confidence::Exact),
+        ]
+    );
+}

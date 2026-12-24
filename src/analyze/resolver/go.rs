@@ -18,6 +18,7 @@ const GO_BUILTINS: &[&str] = &[
 ];
 
 impl<'a> ResolverCtx<'a> {
+    /// Package-level `callee_name` in the other files of `file`'s package (Go and Odin).
     pub(super) fn same_go_package_fn(
         &self,
         file_idx: usize,
