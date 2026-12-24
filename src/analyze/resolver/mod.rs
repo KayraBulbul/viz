@@ -100,9 +100,7 @@ struct PathIndexes {
     python_packages: HashSet<String>,
     go_packages: HashMap<(String, String), Vec<usize>>,
     go_dir_files: HashMap<String, Vec<usize>>,
-    ccpp_by_stem: HashMap<String, Vec<usize>>,
-    ccpp_by_basename_stem: HashMap<String, Vec<usize>>,
-    ccpp_by_filename: HashMap<String, Vec<usize>>,
+    ccpp: CcppFiles,
     ccpp_known_namespaces: HashSet<String>,
     rust_contexts: Vec<Option<RustCrateContext>>,
     rust_aliased_names: HashSet<String>,
@@ -114,6 +112,7 @@ impl PathIndexes {
             by_file_path: (files.iter().enumerate())
                 .map(|(i, file)| (file.path.clone(), i))
                 .collect(),
+            ccpp: CcppFiles::new(files.len()),
             ..Default::default()
         };
         for (file_idx, file) in files.iter().enumerate() {
@@ -156,9 +155,9 @@ impl PathIndexes {
                     let stem = p.file_stem().and_then(|s| s.to_str());
                     let name = p.file_name().and_then(|s| s.to_str());
                     for (map, key) in [
-                        (&mut ix.ccpp_by_stem, Some(strip_extension(path))),
-                        (&mut ix.ccpp_by_basename_stem, stem),
-                        (&mut ix.ccpp_by_filename, name),
+                        (&mut ix.ccpp.by_stem, Some(strip_extension(path))),
+                        (&mut ix.ccpp.by_basename_stem, stem),
+                        (&mut ix.ccpp.by_filename, name),
                     ] {
                         if let Some(key) = key {
                             map.entry(key.to_string()).or_default().push(file_idx);
@@ -222,13 +221,14 @@ impl DefIndexes {
             ..Default::default()
         };
         let mut used_ids: HashSet<String> = HashSet::new();
+        let includes = IncludeIndex::new(files, paths);
         for (file_idx, file) in files.iter().enumerate() {
             let family = file.language.family();
             let stem = module_stem(&file.path, family);
             let mut classes: HashSet<&str> = file.class_bases.keys().map(String::as_str).collect();
             for def in &file.defs {
                 let (kind, container, module_scope) = if family == LanguageFamily::CCpp {
-                    reclassify_ccpp_def(def, file_idx, files, paths)
+                    reclassify_ccpp_def(def, file_idx, &paths.ccpp_known_namespaces, &includes)
                 } else {
                     (def.kind, def.container.as_deref(), def.module_scope.clone())
                 };
@@ -359,29 +359,18 @@ impl DefIndexes {
 fn reclassify_ccpp_def<'a>(
     def: &'a RawDef,
     file_idx: usize,
-    files: &[ExtractedFile],
-    paths: &PathIndexes,
+    known: &HashSet<String>,
+    includes: &IncludeIndex,
 ) -> (SymbolKind, Option<&'a str>, String) {
     let unchanged = (def.kind, def.container.as_deref(), def.module_scope.clone());
     let (SymbolKind::Method, Some(class)) = (def.kind, def.container.as_deref()) else {
         return unchanged;
     };
-    let known = &paths.ccpp_known_namespaces;
     let qual_prefix = def.qualified_name.rsplit_once("::").map_or("", |(p, _)| p);
     let is_ctor_or_dtor = def.name == class || def.name.strip_prefix('~') == Some(class);
     if !qual_prefix.is_empty() && known.contains(qual_prefix) && !is_ctor_or_dtor {
         let class_scope = qual_prefix.rsplit_once("::").map_or("", |(ns, _)| ns);
-        let declared_here = ccpp_file_or_headers_declare_class(
-            file_idx,
-            class_scope,
-            class,
-            files,
-            &paths.by_file_path,
-            &paths.ccpp_by_stem,
-            &paths.ccpp_by_basename_stem,
-            &paths.ccpp_by_filename,
-        );
-        if !declared_here {
+        if !includes.declares_class(file_idx, class_scope, class) {
             return (SymbolKind::Function, None, qual_prefix.to_string());
         }
     }
@@ -776,9 +765,7 @@ pub fn resolve_graph(
         go_packages: &paths.go_packages,
         go_dir_files: &paths.go_dir_files,
         go_modules: &rust_ws.go_modules,
-        ccpp_by_stem: &paths.ccpp_by_stem,
-        ccpp_by_basename_stem: &paths.ccpp_by_basename_stem,
-        ccpp_by_filename: &paths.ccpp_by_filename,
+        includes: IncludeIndex::new(files, &paths),
         rust_contexts: &paths.rust_contexts,
         rust_aliased_names: &paths.rust_aliased_names,
         rust_crates: &rust_ws.crate_srcs,
@@ -786,7 +773,6 @@ pub fn resolve_graph(
         rust_path_attr_names: &rust_path_attr_names,
         reexported_mod_cache: RefCell::new(HashMap::new()),
         external_import_cache: RefCell::new(HashMap::new()),
-        ccpp_includes_cache: RefCell::new(HashMap::new()),
     };
     let workers: Vec<Mutex<ResolverCtx>> = (0..rayon::current_num_threads().max(1))
         .map(|_| Mutex::new(make_ctx()))
@@ -899,9 +885,7 @@ struct ResolverCtx<'a> {
     go_packages: &'a HashMap<(String, String), Vec<usize>>,
     go_dir_files: &'a HashMap<String, Vec<usize>>,
     go_modules: &'a [(String, String)],
-    ccpp_by_stem: &'a HashMap<String, Vec<usize>>,
-    ccpp_by_basename_stem: &'a HashMap<String, Vec<usize>>,
-    ccpp_by_filename: &'a HashMap<String, Vec<usize>>,
+    includes: IncludeIndex<'a>,
     rust_contexts: &'a [Option<RustCrateContext>],
     rust_aliased_names: &'a HashSet<String>,
     rust_crates: &'a HashMap<String, String>,
@@ -915,8 +899,6 @@ struct ResolverCtx<'a> {
     reexported_mod_cache: RefCell<HashMap<VisitKey, Vec<ReexportedModTarget>>>,
     /// Memoizes `(file_idx, scope, sym) -> bool` for `scope_has_external_named_import` at depth 0.
     external_import_cache: RefCell<HashMap<VisitKey, bool>>,
-    /// Memoizes reachable header/impl files per C/C++ file to avoid repeated include-graph BFS.
-    ccpp_includes_cache: RefCell<HashMap<usize, Vec<usize>>>,
 }
 
 impl<'a> ResolverCtx<'a> {
@@ -1474,11 +1456,11 @@ impl<'a> ResolverCtx<'a> {
         }
         let candidates = match family {
             LanguageFamily::CCpp => self.ccpp_included_files(file_idx),
-            LanguageFamily::Go => self.go_package_files(file).to_vec(),
-            _ => Vec::new(),
+            LanguageFamily::Go => self.go_package_files(file),
+            _ => &[],
         };
-        let bases_in = |f: usize| Some((f, self.files[f].class_bases.get(class_name)?));
-        candidates.into_iter().filter_map(bases_in).collect()
+        let bases_in = |&f: &usize| Some((f, self.files[f].class_bases.get(class_name)?));
+        candidates.iter().filter_map(bases_in).collect()
     }
 
     /// Pushes the `(file, class)` pairs of `class_name`'s base classes onto `queue`.
@@ -1494,7 +1476,7 @@ impl<'a> ResolverCtx<'a> {
                 match family {
                     LanguageFamily::Go => self.enqueue_go_base(src_fidx, expr, queue),
                     LanguageFamily::CCpp => {
-                        let headers = self.ccpp_included_files(src_fidx).into_iter();
+                        let headers = self.ccpp_included_files(src_fidx).iter().copied();
                         let files =
                             std::iter::once(src_fidx).chain(headers.filter(|&f| f != src_fidx));
                         for f in files.filter(|&f| self.file_has_class(f, expr)) {

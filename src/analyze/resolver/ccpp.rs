@@ -1,5 +1,6 @@
 use super::*;
 use std::iter::once;
+use std::sync::OnceLock;
 
 impl<'a> ResolverCtx<'a> {
     /// Definitions called `name` that `file_idx` can see: the exported ones of every `reachable`
@@ -41,36 +42,15 @@ impl<'a> ResolverCtx<'a> {
             return own;
         }
         self.ccpp_included_files(file_idx)
-            .into_iter()
-            .flat_map(|fidx| self.methods_in(fidx, callee_name, container))
+            .iter()
+            .flat_map(|&fidx| self.methods_in(fidx, callee_name, container))
             .collect()
     }
 
-    fn includes(&self) -> IncludeIndex<'a> {
-        IncludeIndex {
-            files: self.files,
-            by_file_path: self.by_file_path,
-            by_stem: self.ccpp_by_stem,
-            by_basename_stem: self.ccpp_by_basename_stem,
-            by_filename: self.ccpp_by_filename,
-        }
-    }
-
-    /// Returns all project C/C++ header and paired implementation files reachable from `file_idx`
-    /// via `#include "..."` (up to depth 4) plus same-stem header/source pairs (`foo.cpp` <-> `foo.hpp`).
-    pub(super) fn ccpp_included_files(&self, start_fidx: usize) -> Vec<usize> {
-        if let Some(cached) = self.ccpp_includes_cache.borrow().get(&start_fidx) {
-            return cached.clone();
-        }
-        let mut reachable = Vec::new();
-        self.includes().walk(start_fidx, true, |fidx| {
-            reachable.push(fidx);
-            false
-        });
-        self.ccpp_includes_cache
-            .borrow_mut()
-            .insert(start_fidx, reachable.clone());
-        reachable
+    /// All project C/C++ header and paired implementation files reachable from `file_idx` via
+    /// `#include "..."` (up to depth 4) plus same-stem header/source pairs (`foo.cpp` <-> `foo.hpp`).
+    pub(super) fn ccpp_included_files(&self, file_idx: usize) -> &'a [usize] {
+        self.includes.reachable(file_idx)
     }
 
     /// Splits `file`'s `using` declarations into `using namespace` targets and the definitions that
@@ -108,7 +88,7 @@ impl<'a> ResolverCtx<'a> {
         let (file_idx, call) = (site.file_idx, site.call);
         let reachable = self.ccpp_included_files(file_idx);
         let name = call.callee_name.as_str();
-        let usings = self.ccpp_usings(file_idx, site.file, &reachable, name, true);
+        let usings = self.ccpp_usings(file_idx, site.file, reachable, name, true);
         if !usings.symbols.is_empty() {
             return lookup_result(usings.symbols, false);
         }
@@ -120,15 +100,14 @@ impl<'a> ResolverCtx<'a> {
             if !same.is_empty() {
                 return lookup_result(same, false);
             }
-            let in_headers =
-                self.ccpp_free_fns(file_idx, &reachable, false, name, |ns| ns == scope);
+            let in_headers = self.ccpp_free_fns(file_idx, reachable, false, name, |ns| ns == scope);
             if !in_headers.is_empty() {
                 return lookup_result(in_headers, false);
             }
         }
 
         // `using namespace ...;` across same file and included headers.
-        let in_namespaces = self.ccpp_free_fns(file_idx, &reachable, true, name, |ns| {
+        let in_namespaces = self.ccpp_free_fns(file_idx, reachable, true, name, |ns| {
             usings.namespaces.contains(&ns)
         });
         lookup_result(in_namespaces, usings.std_symbol)
@@ -155,7 +134,7 @@ impl<'a> ResolverCtx<'a> {
         let reachable = self.ccpp_included_files(file_idx);
         let name = call.callee_name.as_str();
         let plain_call = call.qualifier.is_none() && !call.is_method_call;
-        let usings = self.ccpp_usings(file_idx, site.file, &reachable, name, plain_call);
+        let usings = self.ccpp_usings(file_idx, site.file, reachable, name, plain_call);
         let mut exact = usings.symbols;
 
         if call.is_constructor_call {
@@ -175,20 +154,20 @@ impl<'a> ResolverCtx<'a> {
             let scopes: Vec<&str> = ccpp_scope_chain(caller_mod_scope).collect();
             for scope in &scopes {
                 exact.extend(
-                    self.ccpp_free_fns(file_idx, &reachable, false, name, |ns| ns == *scope),
+                    self.ccpp_free_fns(file_idx, reachable, false, name, |ns| ns == *scope),
                 );
                 if !exact.is_empty() {
                     break;
                 }
             }
             if exact.is_empty() {
-                exact = self.ccpp_free_fns(file_idx, &reachable, false, name, |ns| {
+                exact = self.ccpp_free_fns(file_idx, reachable, false, name, |ns| {
                     usings.namespaces.contains(&ns)
                 });
             }
             // Value-style C++ construction without `new` (`Foo(1)`).
             if exact.is_empty() {
-                for &fidx in &reachable {
+                for &fidx in reachable {
                     for i in self.methods_in(fidx, name, name) {
                         let ns = self.indexed[i].module_scope.as_str();
                         if scopes.contains(&ns) || usings.namespaces.contains(&ns) {
@@ -214,7 +193,7 @@ impl<'a> ResolverCtx<'a> {
                 } else {
                     format!("{prefix}::{qual}::{name}")
                 };
-                for (i, info) in self.ccpp_visible(file_idx, &reachable, true, name) {
+                for (i, info) in self.ccpp_visible(file_idx, reachable, true, name) {
                     if info.qualified_name == expected {
                         exact.push(i);
                     }
@@ -225,7 +204,7 @@ impl<'a> ResolverCtx<'a> {
             }
             if exact.is_empty() {
                 let qual_leaf = qual.rsplit("::").next().unwrap_or(qual);
-                for (i, info) in self.ccpp_visible(file_idx, &reachable, true, name) {
+                for (i, info) in self.ccpp_visible(file_idx, reachable, true, name) {
                     let is_method = info.kind == SymbolKind::Method;
                     if (is_method && info.container.as_deref() == Some(qual_leaf))
                         || (!is_method && info.module_scope == qual)
@@ -281,58 +260,82 @@ pub(super) fn ccpp_scope_chain(scope: &str) -> impl Iterator<Item = &str> {
     .chain(once(""))
 }
 
-/// Checks whether `class_name` is declared as a class/struct/union in `expected_class_scope`
-/// inside `file_idx`, its paired same-stem header, or its transitively `#include "..."`d headers
-/// (so an unrelated `namespace Foo` elsewhere never reclassifies `Foo::method` into a free
-/// function, and an unrelated `gui::util` class never blocks `app::util::run`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn ccpp_file_or_headers_declare_class(
-    file_idx: usize,
-    expected_class_scope: &str,
-    class_name: &str,
-    files: &[ExtractedFile],
-    by_file_path: &HashMap<String, usize>,
-    ccpp_by_stem: &HashMap<String, Vec<usize>>,
-    ccpp_by_basename_stem: &HashMap<String, Vec<usize>>,
-    ccpp_by_filename: &HashMap<String, Vec<usize>>,
-) -> bool {
-    let declares_class = |fidx: usize| {
-        files[fidx]
-            .defined_types
-            .get(expected_class_scope)
-            .is_some_and(|types| types.contains(class_name))
-    };
-    let includes = IncludeIndex {
-        files,
-        by_file_path,
-        by_stem: ccpp_by_stem,
-        by_basename_stem: ccpp_by_basename_stem,
-        by_filename: ccpp_by_filename,
-    };
-    declares_class(file_idx) || includes.walk(file_idx, false, declares_class)
+/// C/C++ files by path stem, by basename stem and by file name, plus the memoized include walks.
+#[derive(Default)]
+pub(super) struct CcppFiles {
+    pub(super) by_stem: HashMap<String, Vec<usize>>,
+    pub(super) by_basename_stem: HashMap<String, Vec<usize>>,
+    pub(super) by_filename: HashMap<String, Vec<usize>>,
+    /// Per file, `IncludeIndex::reachable`, filled on first use.
+    reachable: Vec<OnceLock<Box<[usize]>>>,
 }
 
-/// The project-wide lookup tables needed to follow C/C++ `#include "..."` edges.
-struct IncludeIndex<'a> {
+impl CcppFiles {
+    pub(super) fn new(file_count: usize) -> Self {
+        CcppFiles {
+            reachable: (0..file_count).map(|_| OnceLock::new()).collect(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Everything needed to follow C/C++ `#include "..."` edges.
+#[derive(Clone, Copy)]
+pub(super) struct IncludeIndex<'a> {
     files: &'a [ExtractedFile],
     by_file_path: &'a HashMap<String, usize>,
-    by_stem: &'a HashMap<String, Vec<usize>>,
-    by_basename_stem: &'a HashMap<String, Vec<usize>>,
-    by_filename: &'a HashMap<String, Vec<usize>>,
+    ccpp: &'a CcppFiles,
 }
 
 impl<'a> IncludeIndex<'a> {
+    pub(super) fn new(files: &'a [ExtractedFile], paths: &'a PathIndexes) -> Self {
+        IncludeIndex {
+            files,
+            by_file_path: &paths.by_file_path,
+            ccpp: &paths.ccpp,
+        }
+    }
+
+    /// Files reachable from `start`, as `walk` visits them with its include-graph mode.
+    fn reachable(&self, start: usize) -> &'a [usize] {
+        self.ccpp.reachable[start].get_or_init(|| {
+            let mut reachable = Vec::new();
+            self.walk(start, true, |fidx| {
+                reachable.push(fidx);
+                false
+            });
+            reachable.into()
+        })
+    }
+
+    /// Whether `class_name` is declared as a class/struct/union in `class_scope` inside `file_idx`,
+    /// its paired same-stem header, or its transitively `#include "..."`d headers (so an unrelated
+    /// `namespace Foo` elsewhere never reclassifies `Foo::method` into a free function, and an
+    /// unrelated `gui::util` class never blocks `app::util::run`).
+    pub(super) fn declares_class(
+        &self,
+        file_idx: usize,
+        class_scope: &str,
+        class_name: &str,
+    ) -> bool {
+        let declares = |fidx: usize| {
+            let types = self.files[fidx].defined_types.get(class_scope);
+            types.is_some_and(|types| types.contains(class_name))
+        };
+        declares(file_idx) || self.walk(file_idx, false, declares)
+    }
+
     /// Files paired with `fidx`: same-path-stem siblings (`foo.c` <-> `foo.h`) or, when there are
     /// none, files with the same basename stem in a split `include/foo.h` + `src/foo.c` layout.
     fn paired(&self, fidx: usize) -> impl Iterator<Item = usize> + 'a {
         let path = &self.files[fidx].path;
-        let same_stem = self.by_stem.get(strip_extension(path));
+        let same_stem = self.ccpp.by_stem.get(strip_extension(path));
         let candidates = match same_stem.filter(|c| c.iter().any(|&f| f != fidx)) {
             Some(siblings) => siblings.as_slice(),
             None => Path::new(path)
                 .file_stem()
                 .and_then(|stem| stem.to_str())
-                .and_then(|stem| self.by_basename_stem.get(stem))
+                .and_then(|stem| self.ccpp.by_basename_stem.get(stem))
                 .filter(|c| c.len() <= 4)
                 .map_or(&[][..], Vec::as_slice),
         };
@@ -381,7 +384,7 @@ impl<'a> IncludeIndex<'a> {
         let by_name = Path::new(trimmed)
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| self.by_filename.get(name));
+            .and_then(|name| self.ccpp.by_filename.get(name));
         by_name
             .into_iter()
             .flatten()
