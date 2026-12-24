@@ -4,7 +4,7 @@ use crate::analyze::{
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::HashMap;
-use tree_sitter::{Node, Tree};
+use tree_sitter::{Node, Tree, TreeCursor};
 
 /// Receiver/target text is cut to this length in a call, so long method chains stay linear.
 const MAX_TARGET_LEN: usize = 256;
@@ -55,6 +55,7 @@ struct ExtractCtx<'a> {
 impl<'a> ExtractCtx<'a> {
     fn walk(&mut self, root: Node<'a>) {
         let mut stack = vec![Walk::Enter(root)];
+        let mut cursor = root.walk();
         while let Some(event) = stack.pop() {
             match event {
                 Walk::Leave { is_class } => {
@@ -65,12 +66,12 @@ impl<'a> ExtractCtx<'a> {
                         self.fn_ranges.pop();
                     }
                 }
-                Walk::Enter(node) => self.visit(node, &mut stack),
+                Walk::Enter(node) => self.visit(node, &mut stack, &mut cursor),
             }
         }
     }
 
-    fn visit(&mut self, node: Node<'a>, stack: &mut Vec<Walk<'a>>) {
+    fn visit(&mut self, node: Node<'a>, stack: &mut Vec<Walk<'a>>, cursor: &mut TreeCursor<'a>) {
         match node.kind() {
             "class_definition" => {
                 if let Some(name) = name_of(node, self.source) {
@@ -98,8 +99,7 @@ impl<'a> ExtractCtx<'a> {
             _ => {}
         }
         let start = stack.len();
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor).map(Walk::Enter));
+        stack.extend(node.children(cursor).map(Walk::Enter));
         stack[start..].reverse();
     }
 
