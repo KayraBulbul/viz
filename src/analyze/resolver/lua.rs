@@ -78,17 +78,16 @@ impl<'a> ResolverCtx<'a> {
 
     /// The functions `path` (`f`, `M.sub.f`) names in file `fidx`: defined under that name, or
     /// bound to it by reference (`M.f = f`, `M.sub = require("sub")`, `local f = require("m").f`).
-    /// `binding` is the one its first name refers to. With `is_alias`, `path` was read before the
-    /// file ended, so it may have been what it is bound to rather than a later definition
-    /// (`local open = m.open`, then `m.open = function() open() end`).
+    /// `via` is the binding in the same file that leads to `path`; without one, `path` is a part
+    /// of what the file returns.
     fn resolve_lua_path(
         &self,
         fidx: usize,
         path: &str,
-        binding: usize,
-        is_alias: bool,
+        via: Option<&RawImport>,
         walk: &mut LuaWalk,
     ) -> Vec<usize> {
+        let binding = via.map_or(0, |imp| imp.target);
         if !walk.visited.insert((fidx, binding, path.to_string())) {
             return Vec::new();
         }
@@ -96,7 +95,19 @@ impl<'a> ResolverCtx<'a> {
             Some((table, name)) => self.methods_in(fidx, name, table).collect(),
             None => self.package_level_named(fidx, path).collect(),
         };
-        if hits.is_empty() || is_alias {
+        let is_later =
+            |&i: &usize| via.is_some_and(|imp| imp.later.contains(&self.indexed[i].start_byte));
+        if let Some(read) = via.filter(|imp| imp.imported_name.as_deref() == Some(path)) {
+            // `local open = m.open` is not the `m.open = function() open() end` that follows,
+            // and one set by another function may not have been there yet.
+            hits.retain(|i| !is_later(i));
+            walk.uncertain |= hits.iter().any(|&i| {
+                let parent = self.indexed[i].lexical_parent_range;
+                parent.is_some_and(|(start, end)| !(start..end).contains(&read.later.start))
+            });
+        }
+        // The table of a later definition may have replaced the one that was read.
+        if hits.is_empty() || hits.iter().any(is_later) {
             hits.extend(self.resolve_lua_bindings(fidx, path, binding, walk));
         }
         hits
@@ -126,13 +137,7 @@ impl<'a> ResolverCtx<'a> {
             let target = join_dot(bound_to, rest.trim_start_matches('.'));
             let known = hits.len();
             if imp.source_hint.is_empty() {
-                hits.extend(self.resolve_lua_path(
-                    fidx,
-                    &target,
-                    imp.target,
-                    !imp.is_reexport,
-                    walk,
-                ));
+                hits.extend(self.resolve_lua_path(fidx, &target, Some(imp), walk));
             } else {
                 let modules = self.files_matching_lua_import(fidx, &imp.source_hint);
                 walk.scan.external |= modules.is_empty();
@@ -149,7 +154,7 @@ impl<'a> ResolverCtx<'a> {
     /// The functions `path` names in what `require` returns for file `fidx` (empty for that value
     /// itself), falling back to the global functions the file defines.
     fn resolve_lua_module_path(&self, fidx: usize, path: &str, walk: &mut LuaWalk) -> Vec<usize> {
-        let mut hits = self.resolve_lua_path(fidx, &join_dot("default", path), 0, false, walk);
+        let mut hits = self.resolve_lua_path(fidx, &join_dot("default", path), None, walk);
         if hits.is_empty() {
             let globals = self.package_level_named(fidx, path);
             hits.extend(globals.filter(|&i| self.indexed[i].is_exported));

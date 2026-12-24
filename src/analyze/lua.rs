@@ -31,6 +31,7 @@ impl LanguageExtractor for LuaExtractor {
             followable: HashSet::new(),
             opaque: HashSet::new(),
             factory: None,
+            at: 0,
         };
         while let Some(event) = ctx.stack.pop() {
             match event {
@@ -110,6 +111,8 @@ struct ExtractCtx<'a> {
     opaque: HashSet<(usize, String)>,
     /// Start of the function the file returns, whose own `return` is what `require("x")()` gives.
     factory: Option<usize>,
+    /// Start of the node or assignment being visited.
+    at: usize,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -205,6 +208,7 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn handle_node(&mut self, node: Node<'a>) {
+        self.at = node.start_byte();
         match node.kind() {
             "function_declaration" if self.handle_function_decl(node) => return,
             "assignment_statement" if self.handle_assignment(node, None) => return,
@@ -365,6 +369,7 @@ impl<'a> ExtractCtx<'a> {
         declares: Option<usize>,
     ) -> bool {
         let val = unwrap_lua_expr(raw_val);
+        self.at = stmt.start_byte();
 
         // `local mod = require("a.b")`, `local fn = require("a.b").fn` or `local fn = mod.fn`
         if var.kind() == "identifier" {
@@ -568,6 +573,7 @@ impl<'a> ExtractCtx<'a> {
             is_reexport,
             binding,
             target,
+            later: self.at..self.fn_ranges.last().map_or(usize::MAX, |f| f.1),
             ..Default::default()
         });
     }

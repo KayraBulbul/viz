@@ -1942,9 +1942,6 @@ maybe.eq()
 local gone = require("not.here")
 if x then gone = require("t") end
 gone.eq()
-local t = require("t")
-local original = t.eq
-t.eq = function() original() end
 "#,
         ),
     ];
@@ -1957,8 +1954,55 @@ t.eq = function() original() end
             heuristic("main.lua::B.find:7"),
             exact("t.lua::M.eq:2"),
             heuristic("t.lua::M.eq:2"),
-            heuristic("main.lua::t.eq:20"),
-            heuristic("t.lua::M.eq:2"),
+        ]
+    );
+}
+
+#[test]
+fn lua_saved_originals_are_not_the_functions_that_replace_them() {
+    let files = [
+        (
+            "t.lua",
+            "local M = { sub = {} }\nfunction M.f() end\nfunction M.sub.f() end\nreturn M\n",
+        ),
+        (
+            "main.lua",
+            r#"local t = require("t")
+local M = {}
+M.keep = t.f
+local original = t.f
+t.f = function() M.keep() original() end
+local a = vim.foo
+vim.foo = function() a() end
+local b = vim.bar
+vim.bar = function() b() end
+M._get = vim.get
+function M.setup() vim.get = function() M._get() end end
+function M.patch() vim.late = function() M.late() end end
+M.late = vim.late
+local sub = t.sub
+t.sub = { f = function() sub.f() end }
+local own = {}
+M.own = own
+function own.f() end
+M.own.f()
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            exact("t.lua::M.f:2"),
+            exact("t.lua::M.f:2"),
+            external("a"),
+            external("b"),
+            external("._get"),
+            // `patch` may or may not have run by then.
+            heuristic("main.lua::M.patch.vim.late:12"),
+            // `sub.f` was read from the table that was replaced, but could be added to it too.
+            heuristic("main.lua::t.sub.f:15"),
+            heuristic("t.lua::M.sub.f:3"),
+            exact("main.lua::own.f:18"),
         ]
     );
 }

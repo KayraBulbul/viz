@@ -70,6 +70,9 @@ pub struct RawImport {
     pub target: usize,
     /// Lua: the name may hold something else as well.
     pub uncertain: bool,
+    /// Lua: from here to the end of the enclosing function; the value was read before what is
+    /// defined there.
+    pub later: std::ops::Range<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
