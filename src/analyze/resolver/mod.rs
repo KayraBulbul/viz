@@ -169,16 +169,38 @@ fn go_package_key(file: &ExtractedFile) -> (String, String) {
     (parent_dir(&file.path).to_string(), package)
 }
 
+/// One table per language family, so lookups by `&str` need no `(family, String)` key.
+#[derive(Default)]
+struct ByFamily<T>([T; 6]);
+
+// `ByFamily` holds one slot per `LanguageFamily` variant, indexed by discriminant.
+const _: () = assert!(LanguageFamily::CCpp as usize == 5);
+
+impl<T> ByFamily<T> {
+    fn of(&self, family: LanguageFamily) -> &T {
+        &self.0[family as usize]
+    }
+
+    fn of_mut(&mut self, family: LanguageFamily) -> &mut T {
+        &mut self.0[family as usize]
+    }
+}
+
+/// Node or file indices in index order, by name.
+type NameIndex = ByFamily<HashMap<String, Vec<usize>>>;
+
 /// Nodes plus the definition-level indexes built while creating them.
 #[derive(Default)]
 struct DefIndexes {
     nodes: Vec<Node>,
     indexed: Vec<IndexedNode>,
     file_nodes: Vec<Vec<usize>>,
-    by_name: HashMap<(LanguageFamily, String), Vec<usize>>,
-    by_qualified: HashMap<(LanguageFamily, String), Vec<usize>>,
-    by_container_and_name: HashMap<(LanguageFamily, String, String), Vec<usize>>,
-    by_class_name: HashMap<(LanguageFamily, String), Vec<usize>>,
+    by_name: NameIndex,
+    by_qualified: NameIndex,
+    /// Methods by container, then name.
+    by_container_and_name: ByFamily<HashMap<String, HashMap<String, Vec<usize>>>>,
+    /// Files by the classes and types they declare or add members to.
+    by_class_name: NameIndex,
 }
 
 impl DefIndexes {
@@ -233,23 +255,28 @@ impl DefIndexes {
                     end_byte: def.end_byte,
                 });
                 ix.file_nodes[file_idx].push(idx);
-                let name_key = (family, def.name.clone());
-                ix.by_name.entry(name_key).or_default().push(idx);
+                let by_name = ix.by_name.of_mut(family);
+                by_name.entry(def.name.clone()).or_default().push(idx);
                 if def.lexical_parent_range.is_none() {
-                    let key = (family, def.qualified_name.clone());
-                    ix.by_qualified.entry(key).or_default().push(idx);
+                    let by_qualified = ix.by_qualified.of_mut(family);
+                    let key = def.qualified_name.clone();
+                    by_qualified.entry(key).or_default().push(idx);
                 }
                 if let (Some(container), SymbolKind::Method) = (container, kind) {
                     classes.insert(container);
-                    let key = (family, container.to_string(), def.name.clone());
-                    ix.by_container_and_name.entry(key).or_default().push(idx);
+                    let methods = ix.by_container_and_name.of_mut(family);
+                    let methods = methods.entry(container.to_string()).or_default();
+                    methods.entry(def.name.clone()).or_default().push(idx);
                 }
             }
             let top_types = file.defined_types.get("").into_iter().flatten();
             classes.extend(top_types.filter(|ty| *ty != "default").map(String::as_str));
+            let by_class = ix.by_class_name.of_mut(family);
             for class in classes {
-                let key = (family, class.to_string());
-                ix.by_class_name.entry(key).or_default().push(file_idx);
+                by_class
+                    .entry(class.to_string())
+                    .or_default()
+                    .push(file_idx);
             }
         }
         ix
@@ -842,12 +869,12 @@ struct ResolverCtx<'a> {
     self_named: &'a [Vec<usize>],
     /// Per file: the containers (classes, types) that own at least one definition.
     file_containers: &'a [HashSet<&'a str>],
-    by_name: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
-    by_qualified: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
-    by_container_and_name: &'a HashMap<(LanguageFamily, String, String), Vec<usize>>,
+    by_name: &'a NameIndex,
+    by_qualified: &'a NameIndex,
+    by_container_and_name: &'a ByFamily<HashMap<String, HashMap<String, Vec<usize>>>>,
     by_module_path: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
     by_file_path: &'a HashMap<String, usize>,
-    by_class_name: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
+    by_class_name: &'a NameIndex,
     python_packages: &'a HashSet<String>,
     go_packages: &'a HashMap<(String, String), Vec<usize>>,
     go_dir_files: &'a HashMap<String, Vec<usize>>,
@@ -875,22 +902,21 @@ struct ResolverCtx<'a> {
 impl<'a> ResolverCtx<'a> {
     /// Project-wide definitions called `name`.
     fn named(&self, family: LanguageFamily, name: &str) -> &'a [usize] {
-        let found = self.by_name.get(&(family, name.to_string()));
+        let found = self.by_name.of(family).get(name);
         found.map_or(&[], Vec::as_slice)
     }
 
     /// Project-wide top-level definitions with this exact qualified name.
     fn qualified(&self, family: LanguageFamily, qualified_name: &str) -> &'a [usize] {
-        let found = self.by_qualified.get(&(family, qualified_name.to_string()));
+        let found = self.by_qualified.of(family).get(qualified_name);
         found.map_or(&[], Vec::as_slice)
     }
 
     /// Project-wide methods called `name` on the type or class `container`.
     fn methods_named(&self, family: LanguageFamily, container: &str, name: &str) -> &'a [usize] {
-        let key = (family, container.to_string(), name.to_string());
-        self.by_container_and_name
-            .get(&key)
-            .map_or(&[], Vec::as_slice)
+        let methods = self.by_container_and_name.of(family).get(container);
+        let found = methods.and_then(|methods| methods.get(name));
+        found.map_or(&[], Vec::as_slice)
     }
 
     /// Files whose normalized module path is `module_path`.
@@ -901,7 +927,7 @@ impl<'a> ResolverCtx<'a> {
 
     /// Files that declare a class or type called `class_name`.
     fn class_files(&self, family: LanguageFamily, class_name: &str) -> &'a [usize] {
-        let found = self.by_class_name.get(&(family, class_name.to_string()));
+        let found = self.by_class_name.of(family).get(class_name);
         found.map_or(&[], Vec::as_slice)
     }
 
