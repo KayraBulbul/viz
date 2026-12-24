@@ -798,6 +798,16 @@ pub(crate) fn qualify(scopes: &[String], sep: &str, name: &str) -> String {
     format!("{}{sep}{name}", scopes[start..].join(sep))
 }
 
+/// The dotted path `a.b`, or just the other one when either is empty.
+pub(crate) fn join_dot(a: &str, b: &str) -> String {
+    let dot = if a.is_empty() || b.is_empty() {
+        ""
+    } else {
+        "."
+    };
+    format!("{a}{dot}{b}")
+}
+
 /// `raw` without surrounding whitespace and without one pair of any of the given `quotes`.
 pub(crate) fn strip_quotes<'a>(raw: &'a str, quotes: &[char]) -> &'a str {
     let trimmed = raw.trim();

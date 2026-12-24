@@ -339,7 +339,7 @@ impl<'a> ExtractCtx<'a> {
                 let Some(spec) = extract_lua_require(val, self.source) else {
                     return false;
                 };
-                self.push_import("default", Some("default"), spec, true, false);
+                self.push_import("default", None, spec, true, false);
             }
         }
         true

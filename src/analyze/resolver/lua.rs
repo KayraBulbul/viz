@@ -1,4 +1,5 @@
 use super::*;
+use crate::analyze::join_dot;
 
 /// Lua and Neovim standard library tables, sorted.
 #[rustfmt::skip]
@@ -6,6 +7,9 @@ const LUA_GLOBALS: &[&str] = &[
     "_G", "bit", "bit32", "coroutine", "debug", "ffi", "io", "jit", "math", "os", "package",
     "string", "table", "utf8", "vim",
 ];
+
+/// Bounds how many bindings and `require`s are followed to resolve one name.
+const MAX_LUA_STEPS: usize = 64;
 
 /// Lua base library functions, sorted.
 #[rustfmt::skip]
@@ -48,277 +52,110 @@ impl<'a> ResolverCtx<'a> {
         Vec::new()
     }
 
-    /// Resolves each request in the files that `require(spec)` loads from `from_fidx`.
-    fn lua_resolve_requests(
-        &self,
-        from_fidx: usize,
-        requests: Vec<Request>,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
-    ) -> Vec<usize> {
-        let mut hits = Vec::new();
-        for (spec, member, sub) in requests {
-            for fidx in self.files_matching_lua_import(from_fidx, spec) {
-                hits.extend(self.resolve_lua_module_member(fidx, member, sub, depth + 1, visited));
-            }
-        }
-        hits
-    }
-
-    /// Resolves `member` (under the table path `sub_path`) of the module in `target_fidx`.
-    fn resolve_lua_module_member(
-        &self,
-        target_fidx: usize,
-        member: &str,
-        sub_path: Option<&str>,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
-    ) -> Vec<usize> {
-        let key_name = match sub_path {
-            Some(sub) => format!("{sub}.{member}"),
-            None => member.to_string(),
-        };
-        if !visited.insert((target_fidx, "lua".to_string(), key_name))
-            || depth >= MAX_REEXPORT_DEPTH
-        {
-            return Vec::new();
-        }
-
-        // What the file returns: tables (`return M`) and other modules (`return require("x")`).
-        let target_file = &self.files[target_fidx];
-        let mut returned_tables: Vec<&str> = Vec::new();
-        let mut forwarded: Vec<Request> = Vec::new();
-        let returns = target_file
-            .imports
-            .iter()
-            .filter(|imp| imp.is_reexport && imp.local_name == "default");
-        for imp in returns {
-            if !imp.source_hint.is_empty() {
-                forwarded.push((&imp.source_hint, member, sub_path));
-            } else if let Some(tbl) = &imp.imported_name {
-                returned_tables.push(tbl);
-            }
-        }
-        if declares_type_in(target_file, "", "default") {
-            returned_tables.push("default");
-        }
-
-        let mut hits = Vec::new();
-        for tbl in &returned_tables {
-            let container = match sub_path {
-                Some(sub) => format!("{tbl}.{sub}"),
-                None => tbl.to_string(),
-            };
-            hits.extend(self.methods_in(target_fidx, member, &container));
-            if !hits.is_empty() {
-                continue;
-            }
-            // Also check functions exported by reference (`return { a = a }`, `M.lf = lf`,
-            // `M.fn = require("x").go`, `M.alias = M.f`, `M.f = impl.f`, `M.n = { r = require("x") }`).
-            let alias_key = format!("{container}.{member}");
-            for imp in target_file.imports.iter().filter(|imp| imp.is_reexport) {
-                let requests = if imp.local_name == alias_key && imp.kind == ImportKind::Symbol {
-                    self.lua_alias_requests(target_fidx, imp, &mut hits)
-                } else {
-                    sub_path
-                        .map(|sub| sub_requests(target_file, imp, tbl, member, sub))
-                        .unwrap_or_default()
-                };
-                hits.extend(self.lua_resolve_requests(target_fidx, requests, depth, visited));
-            }
-        }
-        if !hits.is_empty() {
-            return hits;
-        }
-
-        // The module returns a function directly (`local fn = require("a"); fn()`).
-        if sub_path.is_none() && member == "default" {
-            for tbl in &returned_tables {
-                hits.extend(self.package_level_named(target_fidx, tbl));
-            }
-            if !hits.is_empty() {
-                return hits;
-            }
-        }
-
-        // Follow `return require("other")` forwarding.
-        hits.extend(self.lua_resolve_requests(target_fidx, forwarded, depth, visited));
-        if !hits.is_empty() {
-            return hits;
-        }
-
-        // Fallback: exported top-level global functions in the required file.
-        if sub_path.is_none() {
-            let exported = self.package_level_named(target_fidx, member);
-            hits.extend(exported.filter(|&i| self.indexed[i].is_exported));
-        }
-        hits
-    }
-
-    /// For the re-export `imp` of the form `<table>.<member> = <ident>`, adds the functions that
-    /// `ident` names in this file to `hits` and returns the requires that lead to the rest.
-    fn lua_alias_requests<'s>(
+    /// The functions `path` (`f`, `M.sub.f`) names in file `fidx`: defined under that name, or
+    /// bound to it by reference (`M.f = f`, `M.sub = require("sub")`, `local f = require("m").f`).
+    fn resolve_lua_path(
         &self,
         fidx: usize,
-        imp: &'s RawImport,
-        hits: &mut Vec<usize>,
-    ) -> Vec<Request<'s>>
-    where
-        'a: 's,
-    {
-        let Some(ident) = imp.imported_name.as_deref() else {
+        path: &str,
+        visited: &mut HashSet<VisitKey>,
+    ) -> Vec<usize> {
+        if !visited.insert((fidx, "lua".to_string(), path.to_string())) {
             return Vec::new();
+        }
+        let own: Vec<usize> = match path.rsplit_once('.') {
+            Some((table, name)) => self.methods_in(fidx, name, table).collect(),
+            None => self.package_level_named(fidx, path).collect(),
         };
-        if !imp.source_hint.is_empty() {
-            // `M.fn = require("x").go`
-            return vec![(&imp.source_hint, ident, None)];
+        if !own.is_empty() {
+            return own;
         }
-        let file = &self.files[fidx];
-        if let Some((rhs_prefix, rhs_leaf)) = ident.rsplit_once('.') {
-            // 1. Same-file table method alias (`M.alias = M.f`).
-            hits.extend(self.methods_in(fidx, rhs_leaf, rhs_prefix));
-            if !hits.is_empty() {
-                return Vec::new();
+        let mut hits = Vec::new();
+        for imp in &self.files[fidx].imports {
+            if visited.len() >= MAX_LUA_STEPS {
+                break;
             }
-            // 2. Imported module member (`local impl = require("impl"); M.f = impl.f`).
-            let (rhs_root, rhs_sub) = match rhs_prefix.split_once('.') {
-                Some((root, sub)) => (root, Some(sub)),
-                None => (rhs_prefix, None),
+            let Some(target) = lua_target(imp, path) else {
+                continue;
             };
-            return local_imports(file, rhs_root)
-                .filter(|local| local.kind == ImportKind::Module)
-                .map(|local| (local.source_hint.as_str(), rhs_leaf, rhs_sub))
-                .collect();
+            if imp.source_hint.is_empty() {
+                hits.extend(self.resolve_lua_path(fidx, &target, visited));
+                continue;
+            }
+            for module in self.files_matching_lua_import(fidx, &imp.source_hint) {
+                hits.extend(self.resolve_lua_module_path(module, &target, visited));
+            }
         }
-        // 1. Local or global function in this file.
-        hits.extend(self.package_level_named(fidx, ident));
-        if !hits.is_empty() {
-            return Vec::new();
+        hits
+    }
+
+    /// The functions `path` names in what `require` returns for file `fidx` (empty for that value
+    /// itself), falling back to the global functions the file defines.
+    fn resolve_lua_module_path(
+        &self,
+        fidx: usize,
+        path: &str,
+        visited: &mut HashSet<VisitKey>,
+    ) -> Vec<usize> {
+        let mut hits = self.resolve_lua_path(fidx, &join_dot("default", path), visited);
+        if hits.is_empty() {
+            let globals = self.package_level_named(fidx, path);
+            hits.extend(globals.filter(|&i| self.indexed[i].is_exported));
         }
-        // 2. Imported function re-exported by reference (`local fn = require("o").fn; M.fn = fn`).
-        let requests = local_imports(file, ident).map(|local| {
-            let member = match local.kind {
-                ImportKind::Module => "default",
-                _ => local.imported_name.as_deref().unwrap_or(ident),
-            };
-            (local.source_hint.as_str(), member, None)
-        });
-        requests.collect()
+        hits
     }
 
     pub(super) fn resolve_lua_imports(&self, site: &CallSite) -> ImportLookup {
-        let (file_idx, file, call) = (site.file_idx, site.file, site.call);
+        let (file_idx, call) = (site.file_idx, site.call);
+        if call.is_method_call && call.qualifier.is_none() {
+            return ImportLookup::NotImported;
+        }
+        let path = join_dot(call.qualifier.as_deref().unwrap_or(""), &call.callee_name);
+        let key = (file_idx, path);
+        if let Some(lookup) = self.lua_lookups.borrow().get(&key) {
+            return lookup.clone();
+        }
         let mut scan = ImportScan::default();
-
-        for imp in file.imports.iter().filter(|imp| !imp.is_reexport) {
-            let (member, sub_path) = if let Some(qual) = call.qualifier.as_deref() {
-                let (root, sub) = qual
-                    .split_once('.')
-                    .map_or((qual, None), |(r, s)| (r, Some(s)));
-                if root != imp.local_name {
-                    continue;
-                }
-                (call.callee_name.as_str(), sub)
-            } else if !call.is_method_call && imp.local_name == call.callee_name {
-                let member = match imp.kind {
-                    ImportKind::Module => "default",
-                    _ => imp.imported_name.as_deref().unwrap_or(&call.callee_name),
-                };
-                (member, None)
-            } else {
+        let mut visited = HashSet::new();
+        let is_return = |imp: &RawImport| imp.is_reexport && imp.local_name == "default";
+        for imp in site.file.imports.iter().filter(|imp| !is_return(imp)) {
+            let Some(target) = lua_target(imp, &key.1) else {
                 continue;
             };
-
-            let target_files = self.files_matching_lua_import(file_idx, &imp.source_hint);
-            if target_files.is_empty() {
-                scan.external = true;
+            if imp.source_hint.is_empty() {
+                let hits = self.resolve_lua_path(file_idx, &target, &mut visited);
+                scan.exact.extend(hits);
                 continue;
             }
-            scan.project = true;
-            let mut visited = HashSet::new();
-            for target_fidx in target_files {
-                scan.exact.extend(self.resolve_lua_module_member(
-                    target_fidx,
-                    member,
-                    sub_path,
-                    0,
-                    &mut visited,
-                ));
+            let modules = self.files_matching_lua_import(file_idx, &imp.source_hint);
+            scan.external |= modules.is_empty();
+            scan.project |= !modules.is_empty();
+            for fidx in modules {
+                let hits = self.resolve_lua_module_path(fidx, &target, &mut visited);
+                scan.exact.extend(hits);
             }
         }
-
-        scan.finish()
-    }
-
-    /// `M.f = local_fn` style aliases: the functions `qual.callee_name` points at in this file.
-    pub(super) fn lua_local_aliases(
-        &self,
-        file_idx: usize,
-        qual: &str,
-        callee_name: &str,
-    ) -> Vec<usize> {
-        let aliases = self.files[file_idx].imports.iter().filter(|imp| {
-            let alias = imp
-                .local_name
-                .strip_prefix(qual)
-                .and_then(|r| r.strip_prefix('.'));
-            imp.is_reexport && imp.source_hint.is_empty() && alias == Some(callee_name)
-        });
-        let targets = aliases.filter_map(|imp| imp.imported_name.as_deref());
-        targets
-            .flat_map(|target| self.package_level_named(file_idx, target))
-            .collect()
+        let lookup = scan.finish();
+        self.lua_lookups.borrow_mut().insert(key, lookup.clone());
+        lookup
     }
 }
 
-/// A `require(spec)` to follow, and the member (under a table path) to look up in what it loads.
-type Request<'s> = (&'s str, &'s str, Option<&'s str>);
-
-/// Imports in `file` that bind the local name `name` (`local name = require(...)`), skipping
-/// the re-exports recorded for `return` values.
-fn local_imports<'f>(
-    file: &'f ExtractedFile,
-    name: &'f str,
-) -> impl Iterator<Item = &'f RawImport> {
-    let named = file.imports.iter();
-    named.filter(move |imp| !imp.is_reexport && imp.local_name == name)
+/// What the dotted `path` is called in the module or file that `imp` leads to, if `imp` binds
+/// `path` itself or a table on the way to it.
+fn lua_target(imp: &RawImport, path: &str) -> Option<String> {
+    let rest = strip_path(path, &imp.local_name)?;
+    let bound_to = imp.imported_name.as_deref().unwrap_or("");
+    Some(join_dot(bound_to, rest))
 }
 
-/// Requests for `<tbl>.<sub>.<member>` when the re-export `imp` binds a prefix of `<tbl>.<sub>`
-/// to a module: `M.sub = require("sub")` or `M.n = { r = require("x") }`, then `m.n.r.fn()`.
-fn sub_requests<'s>(
-    file: &'s ExtractedFile,
-    imp: &'s RawImport,
-    tbl: &str,
-    member: &'s str,
-    sub: &'s str,
-) -> Vec<Request<'s>> {
-    let Some(head) = imp
-        .local_name
-        .strip_prefix(tbl)
-        .and_then(|r| r.strip_prefix('.'))
-    else {
-        return Vec::new();
-    };
-    // `head` must be a whole-segment prefix of `sub`; the rest of `sub` stays to be resolved.
-    let tail = match sub.strip_prefix(head) {
-        Some("") => None,
-        Some(rest) => match rest.strip_prefix('.') {
-            Some(tail) => Some(tail),
-            None => return Vec::new(),
-        },
-        None => return Vec::new(),
-    };
-    match (&imp.kind, imp.imported_name.as_deref()) {
-        (ImportKind::Module, _) => vec![(&imp.source_hint, member, tail)],
-        (ImportKind::Symbol, Some(ident)) if imp.source_hint.is_empty() => {
-            let modules = local_imports(file, ident).filter(|l| l.kind == ImportKind::Module);
-            modules
-                .map(|l| (l.source_hint.as_str(), member, tail))
-                .collect()
-        }
-        _ => Vec::new(),
+/// What follows `head` in the dotted `path`, when `head` is a whole-segment prefix of it.
+fn strip_path<'p>(path: &'p str, head: &str) -> Option<&'p str> {
+    let rest = path.strip_prefix(head)?;
+    if rest.is_empty() {
+        return Some("");
     }
+    rest.strip_prefix('.')
 }
 
 pub(super) fn is_lua_builtin_global(qual: &str) -> bool {

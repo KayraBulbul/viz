@@ -1744,3 +1744,53 @@ fn cpp_calls_of_macro_prefixed_methods_in_local_class_belong_to_the_outer_functi
         assert!(edges.iter().any(|(id, _)| *id == node.id), "{callee} edge");
     }
 }
+
+/// Scans `files` and returns what each call in the Lua file `caller` resolves to, in source order.
+fn lua_callees(files: &[(&str, &str)], caller: &str) -> Vec<(String, Confidence)> {
+    let dir = TempDir::new().expect("temp dir");
+    for (path, source) in files {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+        fs::write(path, source).expect("write file");
+    }
+    let mut edges = scan_no_cache(&dir).edges;
+    edges.retain(|e| e.file == caller);
+    edges.sort_by_key(|e| (e.line, e.col));
+    (edges.into_iter())
+        .map(|e| (e.callee_id, e.confidence))
+        .collect()
+}
+
+fn exact(id: &str) -> (String, Confidence) {
+    (id.to_string(), Confidence::Exact)
+}
+
+fn external(label: &str) -> (String, Confidence) {
+    (format!("ext::{label}"), Confidence::External)
+}
+
+#[test]
+fn lua_paths_lead_through_requires_and_tables_exported_by_reference() {
+    let files = [
+        (
+            "app/util.lua",
+            "local M, U = {}, {}\nfunction U.go() end\nfunction M.go() end\nM.sub = U\nreturn M\n",
+        ),
+        (
+            "main.lua",
+            r#"require("app.util").go()
+local sub = require("app.util").sub
+sub.go()
+require("else.where").go()
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            exact("app/util.lua::M.go:3"),
+            exact("app/util.lua::U.go:2"),
+            external("require(\"else.where\").go"),
+        ]
+    );
+}

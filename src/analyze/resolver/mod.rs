@@ -79,6 +79,7 @@ impl IndexedNode {
     }
 }
 
+#[derive(Clone)]
 enum ImportLookup {
     Matched(Vec<(usize, Confidence)>),
     ExternalImport,
@@ -655,6 +656,7 @@ pub fn resolve_graph(
         rust_path_attr_names: &rust_path_attr_names,
         rust_memos: &rust_memos,
         external_import_cache: RefCell::new(HashMap::new()),
+        lua_lookups: RefCell::default(),
     };
     let workers: Vec<Mutex<ResolverCtx>> = (0..rayon::current_num_threads().max(1))
         .map(|_| Mutex::new(make_ctx()))
@@ -781,6 +783,8 @@ struct ResolverCtx<'a> {
     rust_memos: &'a RustMemos,
     /// Memoizes `(file_idx, scope, sym) -> bool` for `scope_has_external_named_import` at depth 0.
     external_import_cache: RefCell<HashMap<VisitKey, bool>>,
+    /// Memoizes what a dotted path called in a Lua file resolves to through its imports.
+    lua_lookups: RefCell<HashMap<(usize, String), ImportLookup>>,
 }
 
 impl<'a> ResolverCtx<'a> {
@@ -1509,12 +1513,6 @@ impl<'a> ResolverCtx<'a> {
             .collect();
         if !direct.is_empty() {
             return direct;
-        }
-        if family == LanguageFamily::Lua {
-            let aliased = self.lua_local_aliases(file_idx, qual, callee_name);
-            if !aliased.is_empty() {
-                return aliased;
-            }
         }
         let inheriting = matches!(family, LanguageFamily::Python | LanguageFamily::JsTs);
         if inheriting && self.file_has_class(file_idx, qual) {
