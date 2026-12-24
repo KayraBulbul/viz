@@ -250,11 +250,11 @@ impl ReexportedModTarget {
     }
 }
 
-impl From<SimpleModTarget> for ReexportedModTarget {
-    fn from(t: SimpleModTarget) -> Self {
+impl From<&SimpleModTarget> for ReexportedModTarget {
+    fn from(t: &SimpleModTarget) -> Self {
         Self {
-            mod_path: t.mod_path,
-            exp_root: t.exp_root,
+            mod_path: t.mod_path.clone(),
+            exp_root: t.exp_root.clone(),
             min_attr_seg: t.min_attr_seg,
         }
     }
@@ -918,7 +918,7 @@ impl<'a> ResolverCtx<'a> {
                 self.resolve_rust_simple_mod_targets(fidx, &imp.source_hint, inline_scope);
             // A hybrid inline + `#[path]` module hides its file variants.
             let any_inline = targets.iter().any(|t| t.has_inline_variant);
-            for t in targets {
+            for t in targets.iter() {
                 let keep = if any_inline {
                     t.has_inline_variant
                 } else {
@@ -1034,7 +1034,30 @@ impl<'a> ResolverCtx<'a> {
     /// Resolves a Rust glob import prefix (like `inner`, `crate::inner`, `super`, `mycrate`)
     /// directly to all `SimpleModTarget` candidates without recursion, returning multiple entries
     /// when cfg-gated `#[path]` variants exist.
+    ///
+    /// Memoized at every depth: the result is a pure function of
+    /// `(file_idx, hint, inline_scope)` and the immutable indexes (no `visited` set, no depth),
+    /// unlike the other two caches.
     fn resolve_rust_simple_mod_targets(
+        &self,
+        file_idx: usize,
+        hint: &str,
+        inline_scope: &str,
+    ) -> Arc<[SimpleModTarget]> {
+        let key = (file_idx, hint.to_string(), inline_scope.to_string());
+        if let Some(cached) = self.simple_mod_cache.borrow().get(&key) {
+            return Arc::clone(cached);
+        }
+        let targets: Arc<[SimpleModTarget]> = self
+            .compute_simple_mod_targets(file_idx, hint, inline_scope)
+            .into();
+        self.simple_mod_cache
+            .borrow_mut()
+            .insert(key, Arc::clone(&targets));
+        targets
+    }
+
+    fn compute_simple_mod_targets(
         &self,
         file_idx: usize,
         hint: &str,
@@ -1190,7 +1213,7 @@ impl<'a> ResolverCtx<'a> {
             return tally.finish();
         }
 
-        let glob_targets: Vec<(&RawImport, Vec<SimpleModTarget>)> = scope_imports()
+        let glob_targets: Vec<(&RawImport, Arc<[SimpleModTarget]>)> = scope_imports()
             .filter(|imp| imp.kind == ImportKind::Glob && !is_rust_stdlib_path(&imp.source_hint))
             .map(|imp| {
                 let targets =

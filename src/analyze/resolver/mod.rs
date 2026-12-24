@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 mod ccpp;
 mod go;
@@ -593,6 +593,7 @@ pub fn resolve_graph(
         rust_path_attr_names: &rust_path_attr_names,
         reexported_mod_cache: RefCell::new(HashMap::new()),
         external_import_cache: RefCell::new(HashMap::new()),
+        simple_mod_cache: RefCell::new(HashMap::new()),
     };
     let workers: Vec<Mutex<ResolverCtx>> = (0..rayon::current_num_threads().max(1))
         .map(|_| Mutex::new(make_ctx()))
@@ -713,6 +714,10 @@ struct ResolverCtx<'a> {
     reexported_mod_cache: RefCell<HashMap<VisitKey, Vec<ReexportedModTarget>>>,
     /// Memoizes `(file_idx, scope, sym) -> bool` for `scope_has_external_named_import` at depth 0.
     external_import_cache: RefCell<HashMap<VisitKey, bool>>,
+    /// Memoizes `(file_idx, hint, inline_scope) -> targets` for `resolve_rust_simple_mod_targets`.
+    /// The result is a pure function of the key, so unlike the two caches above it is used at
+    /// every depth.
+    simple_mod_cache: RefCell<HashMap<VisitKey, Arc<[SimpleModTarget]>>>,
 }
 
 impl<'a> ResolverCtx<'a> {
