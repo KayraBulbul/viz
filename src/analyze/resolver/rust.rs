@@ -535,23 +535,17 @@ impl<'a> ResolverCtx<'a> {
         })
     }
 
-    /// Resolves `qual` (any path) as written in `caller_mod_scope` of file `file_idx`.
-    #[allow(clippy::too_many_arguments)]
+    /// Resolves `qual` (any path) as written in `caller_mod_scope` of file `file_idx`, as a
+    /// fresh top-level query.
     pub(super) fn resolve_rust_module_path(
         &self,
         file_idx: usize,
-        _file: &ExtractedFile,
         qual: &str,
         callee_name: &str,
         caller_mod_scope: &str,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
     ) -> Resolved {
-        let mut lk = Lookup {
-            name: callee_name,
-            depth,
-            visited,
-        };
+        let mut visited = HashSet::new();
+        let mut lk = Lookup::new(callee_name, &mut visited);
         self.resolve_rust_path(file_idx, qual, caller_mod_scope, &mut lk)
     }
 
@@ -1308,13 +1302,12 @@ impl<'a> ResolverCtx<'a> {
     pub(super) fn resolve_rust_imports_in_scope(
         &self,
         file_idx: usize,
-        file: &ExtractedFile,
         call: &RawCall,
         caller_mod_scope: &str,
     ) -> ImportLookup {
         let callee = call.callee_name.as_str();
         let scope_imports = || {
-            let imports = &file.imports;
+            let imports = &self.files[file_idx].imports;
             imports
                 .iter()
                 .filter(|imp| imp.module_scope == caller_mod_scope)

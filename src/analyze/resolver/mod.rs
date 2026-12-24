@@ -849,15 +849,11 @@ impl<'a> ResolverCtx<'a> {
             }
             LanguageFamily::Rust if is_rust_stdlib_path(qual) => Some(external_import()),
             LanguageFamily::Rust if is_rust_relative_or_crate_path(qual) => {
-                let mut visited = HashSet::new();
                 let (matches, confidence) = self.resolve_rust_module_path(
                     site.file_idx,
-                    site.file,
                     qual,
                     &call.callee_name,
                     site.mod_scope,
-                    0,
-                    &mut visited,
                 );
                 Some((tag_matches(matches, confidence), false))
             }
@@ -1445,12 +1441,9 @@ impl<'a> ResolverCtx<'a> {
 
     fn resolve_via_imports(&self, site: &CallSite) -> ImportLookup {
         match site.family {
-            LanguageFamily::Rust => self.resolve_rust_imports_in_scope(
-                site.file_idx,
-                site.file,
-                site.call,
-                site.mod_scope,
-            ),
+            LanguageFamily::Rust => {
+                self.resolve_rust_imports_in_scope(site.file_idx, site.call, site.mod_scope)
+            }
             LanguageFamily::JsTs => self.resolve_jsts_imports(site),
             LanguageFamily::Go => self.resolve_go_imports(site),
             LanguageFamily::Lua => self.resolve_lua_imports(site),
