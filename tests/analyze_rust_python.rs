@@ -4906,3 +4906,44 @@ fn python_long_receiver_keeps_its_import_root_for_resolution() {
         "calls on an external import must not resolve to a project method"
     );
 }
+
+#[test]
+fn rust_external_import_is_not_shadowed_by_memoized_deep_query() {
+    // `x` re-exports `clap::Thing` through a glob chain, and crate `b` has its own `Thing`.
+    // The deep query for `crate::x::Thing::go()` must not leak a memoized answer into the
+    // top-level query for `Thing::other()`, which has to stay external (not `b::Thing::other`).
+    let dir = TempDir::new().expect("temp dir");
+    let files = [
+        ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n"),
+        ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+        ("b/Cargo.toml", "[package]\nname = \"b\"\n"),
+        ("b/src/lib.rs", "pub struct Thing;\nimpl Thing { pub fn other() {} }\n"),
+        ("a/src/lib.rs", "pub mod x;\npub mod a1;\npub mod a2;\npub mod a3;\npub mod b1;\npub mod n;\npub mod m;\npub mod imp;\npub mod f;\n"),
+        ("a/src/x.rs", "pub use crate::a1::*;\npub use crate::b1::*;\n"),
+        ("a/src/a1.rs", "pub use crate::a2::*;\n"),
+        ("a/src/a2.rs", "pub use crate::a3::*;\n"),
+        ("a/src/a3.rs", "pub use crate::n::*;\n"),
+        ("a/src/b1.rs", "pub use crate::n::*;\n"),
+        ("a/src/n.rs", "pub use crate::m::*;\n"),
+        ("a/src/m.rs", "pub use clap::Thing;\n"),
+        ("a/src/imp.rs", "use crate::x::*;\nimpl Thing { pub fn go() {} }\n"),
+        ("a/src/f.rs", "use crate::x::*;\npub fn f() { crate::x::Thing::go(); Thing::other(); }\n"),
+    ];
+    for (path, text) in files {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        fs::write(path, text).expect("write file");
+    }
+
+    let graph = scan_no_cache(&dir);
+    let f = find_node(&graph, "a/src/f.rs", "f");
+    let callees: Vec<_> = edges_from(&graph, &f.id)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert!(callees.contains(&"ext::Thing::other"), "{callees:?}");
+    assert!(
+        !callees.iter().any(|id| id.starts_with("b/")),
+        "{callees:?}"
+    );
+}
