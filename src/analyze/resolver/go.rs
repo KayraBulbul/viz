@@ -24,10 +24,11 @@ impl<'a> ResolverCtx<'a> {
         file: &ExtractedFile,
         callee_name: &str,
     ) -> Vec<usize> {
-        self.go_package_files(file)
-            .iter()
-            .filter(|&&other_fidx| other_fidx != file_idx)
-            .flat_map(|&other_fidx| self.package_level_named(other_fidx, callee_name))
+        self.named_in_files(LanguageFamily::Go, self.go_package_files(file), callee_name)
+            .filter(|&i| {
+                let info = &self.indexed[i];
+                info.file_idx != file_idx && info.is_package_level()
+            })
             .collect()
     }
 
@@ -130,12 +131,11 @@ impl<'a> ResolverCtx<'a> {
     /// Methods of `container` declared in other files of the same Go package.
     pub(super) fn go_sibling_methods(&self, site: &CallSite, container: &str) -> Vec<usize> {
         let name = site.call.callee_name.as_str();
-        let others = self
-            .go_package_files(site.file)
-            .iter()
-            .filter(|&&f| f != site.file_idx);
-        others
-            .flat_map(|&f| self.methods_in(f, name, container))
+        self.named_in_files(site.family, self.go_package_files(site.file), name)
+            .filter(|&i| {
+                let info = &self.indexed[i];
+                info.file_idx != site.file_idx && info.is_method_of(container)
+            })
             .collect()
     }
 

@@ -46,6 +46,7 @@ struct RustPathAttrEntry {
 #[derive(Debug, Clone)]
 struct IndexedNode {
     id: String,
+    file_idx: usize,
     file_path: String,
     file_stem: String,
     qualified_name: String,
@@ -280,6 +281,7 @@ impl DefIndexes {
                 });
                 ix.indexed.push(IndexedNode {
                     id,
+                    file_idx,
                     file_path: file.path.clone(),
                     file_stem: stem.clone(),
                     qualified_name: def.qualified_name.clone(),
@@ -357,6 +359,7 @@ impl DefIndexes {
             });
             self.indexed.push(IndexedNode {
                 id,
+                file_idx,
                 file_path: file.path.clone(),
                 file_stem: module_stem(&file.path, family),
                 qualified_name,
@@ -758,6 +761,25 @@ impl<'a> ResolverCtx<'a> {
             .names
             .get(name)
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Definitions called `name` in any of `files` (ascending): walks whichever is shorter, the
+    /// files or the project-wide definitions of that name.
+    fn named_in_files<'s>(
+        &'s self,
+        family: LanguageFamily,
+        files: &'s [usize],
+        name: &'s str,
+    ) -> impl Iterator<Item = usize> + 's {
+        let all = self.named(family, name);
+        let (all, per_file) = if all.len() < files.len() {
+            (all, &[][..])
+        } else {
+            (&[][..], files)
+        };
+        let in_files = |i: &usize| files.binary_search(&self.indexed[*i].file_idx).is_ok();
+        let from_files = per_file.iter().flat_map(|&f| self.named_in(f, name));
+        (all.iter().copied().filter(in_files)).chain(from_files.copied())
     }
 
     /// Methods called `name` of class `class` defined in file `fidx`, in source order.

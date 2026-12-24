@@ -12,15 +12,18 @@ impl<'a> ResolverCtx<'a> {
         with_own: bool,
         name: &'s str,
     ) -> impl Iterator<Item = (usize, &'a IndexedNode)> + 's {
-        let files = with_own.then_some(file_idx).into_iter();
-        files
-            .chain(reachable.iter().copied())
-            .flat_map(move |fidx| {
-                self.named_in(fidx, name)
-                    .iter()
-                    .map(|&i| (i, &self.indexed[i]))
-                    .filter(move |(_, info)| fidx == file_idx || info.is_exported)
-            })
+        let own = if with_own {
+            self.named_in(file_idx, name)
+        } else {
+            &[]
+        };
+        let exported = self
+            .named_in_files(LanguageFamily::CCpp, reachable, name)
+            .filter(|&i| self.indexed[i].is_exported);
+        own.iter()
+            .copied()
+            .chain(exported)
+            .map(|i| (i, &self.indexed[i]))
     }
 
     pub(super) fn same_file_ccpp_constructor(
@@ -41,9 +44,9 @@ impl<'a> ResolverCtx<'a> {
         if !own.is_empty() {
             return own;
         }
-        self.ccpp_included_files(file_idx)
-            .iter()
-            .flat_map(|&fidx| self.methods_in(fidx, callee_name, container))
+        let reachable = self.ccpp_included_files(file_idx);
+        self.named_in_files(LanguageFamily::CCpp, reachable, callee_name)
+            .filter(|&i| self.indexed[i].is_method_of(container))
             .collect()
     }
 
@@ -142,11 +145,12 @@ impl<'a> ResolverCtx<'a> {
                 .qualifier
                 .as_deref()
                 .map(|q| q.strip_prefix("::").unwrap_or(q));
-            for fidx in once(file_idx).chain(reachable.iter().copied()) {
-                for i in self.methods_in(fidx, name, name) {
-                    if qualifier.is_none_or(|qual| in_qualifier(&self.indexed[i], qual)) {
-                        exact.push(i);
-                    }
+            let own = self.named_in(file_idx, name).iter().copied();
+            for i in own.chain(self.named_in_files(site.family, reachable, name)) {
+                let info = &self.indexed[i];
+                if info.is_method_of(name) && qualifier.is_none_or(|qual| in_qualifier(info, qual))
+                {
+                    exact.push(i);
                 }
             }
         } else if plain_call {
@@ -167,12 +171,13 @@ impl<'a> ResolverCtx<'a> {
             }
             // Value-style C++ construction without `new` (`Foo(1)`).
             if exact.is_empty() {
-                for &fidx in reachable {
-                    for i in self.methods_in(fidx, name, name) {
-                        let ns = self.indexed[i].module_scope.as_str();
-                        if scopes.contains(&ns) || usings.namespaces.contains(&ns) {
-                            exact.push(i);
-                        }
+                for i in self.named_in_files(site.family, reachable, name) {
+                    let info = &self.indexed[i];
+                    let ns = info.module_scope.as_str();
+                    if info.is_method_of(name)
+                        && (scopes.contains(&ns) || usings.namespaces.contains(&ns))
+                    {
+                        exact.push(i);
                     }
                 }
             }
@@ -356,6 +361,7 @@ impl<'a> IncludeIndex<'a> {
                 reachable.push(fidx);
                 false
             });
+            reachable.sort_unstable();
             reachable.into()
         })
     }
