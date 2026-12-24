@@ -100,6 +100,9 @@ struct ExtractCtx<'a> {
     class_bases: HashMap<String, Vec<String>>,
     defined_types: HashMap<String, HashSet<String>>,
     scopes: Vec<String>,
+    /// Local names of non-reexport imports, and definitions by enclosing function and qualified name.
+    imported: HashSet<String>,
+    defined: HashSet<(Option<(usize, usize)>, String)>,
     /// Tracks the current lexical `this` container (`Some(class_or_obj)` or `None` inside
     /// non-arrow functions, unowned object methods, and unnamed classes).
     class_stack: Vec<Option<String>>,
@@ -162,7 +165,9 @@ impl<'a> ExtractCtx<'a> {
             "public_field_definition" | "field_definition" if self.handle_class_field_fn(node) => {}
             "variable_declarator" if self.handle_variable_declarator(node) => {}
             "pair" if self.handle_object_pair(node) => {}
-            "assignment_expression" if self.handle_commonjs_export_assignment(node) => {}
+            "assignment_expression"
+                if self.handle_commonjs_export_assignment(node)
+                    || self.handle_fn_assignment(node) => {}
             "call_expression"
             | "new_expression"
             | "jsx_opening_element"
@@ -489,6 +494,32 @@ impl<'a> ExtractCtx<'a> {
             }
             _ => return false,
         }
+        true
+    }
+
+    /// `f = function () {}` / `f = () => {}` defines function `f`.
+    fn handle_fn_assignment(&mut self, node: Node<'a>) -> bool {
+        let (Some(left), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ) else {
+            return false;
+        };
+        let val = unwrap_expr(right);
+        // Only at module level: further in, the variable is usually declared outside the
+        // function that assigns it, where its callers could not find this definition.
+        if left.kind() != "identifier" || !self.fn_ranges.is_empty() || !is_fn_value(val) {
+            return false;
+        }
+        // A name that is already imported or defined stays that one, and `exports = ...` is
+        // not a function.
+        let name = trimmed(left, self.source);
+        if self.imported.contains(name) || self.is_defined(&self.qualify(name)) || name == "exports"
+        {
+            return false;
+        }
+        self.push_def(node, val, name, SymbolKind::Function, None, false, false);
+        self.enter_fn(name, val, binds_this(val, None));
         true
     }
 
@@ -819,6 +850,9 @@ impl<'a> ExtractCtx<'a> {
         hint: &str,
         is_reexport: bool,
     ) {
+        if !is_reexport {
+            self.imported.insert(local.to_string());
+        }
         let is_aliased = match kind {
             ImportKind::Module => true,
             ImportKind::Glob => false,
@@ -911,6 +945,26 @@ impl<'a> ExtractCtx<'a> {
         self.push_children(node);
     }
 
+    /// Whether `qualified_name` is defined at module level or in an enclosing function.
+    fn is_defined(&self, qualified_name: &str) -> bool {
+        let mut key = (None, qualified_name.to_string());
+        let scopes = std::iter::once(None).chain(self.fn_ranges.iter().copied().map(Some));
+        scopes.into_iter().any(|scope| {
+            key.0 = scope;
+            self.defined.contains(&key)
+        })
+    }
+
+    /// `name` under the current scopes. The scope chain is capped to prevent quadratic JSON
+    /// growth on pathologically nested code.
+    fn qualify(&self, name: &str) -> String {
+        if self.scopes.is_empty() {
+            return name.to_string();
+        }
+        let start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
+        format!("{}.{}", self.scopes[start..].join("."), name)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_def(
         &mut self,
@@ -922,13 +976,9 @@ impl<'a> ExtractCtx<'a> {
         is_exported: bool,
         is_export_only: bool,
     ) {
-        // Cap scope chain depth to prevent quadratic JSON growth on pathologically nested code.
-        let qualified_name = if self.scopes.is_empty() {
-            name.to_string()
-        } else {
-            let start = self.scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
-            format!("{}.{}", self.scopes[start..].join("."), name)
-        };
+        let qualified_name = self.qualify(name);
+        let scope = self.fn_ranges.last().copied();
+        self.defined.insert((scope, qualified_name.clone()));
         let is_main = kind == SymbolKind::Function && name == "main" && self.scopes.is_empty();
 
         let sig_source = match fn_node.child_by_field_name("body") {

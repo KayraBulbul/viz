@@ -1599,3 +1599,91 @@ class Btn extends React.Component {
         vec![(stop.id.as_str(), Confidence::Exact)]
     );
 }
+
+#[test]
+fn plain_function_assignments_define_functions() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.js"),
+        r#"
+let helper, arrow;
+helper = function () { inner(); };
+arrow = () => { inner(); };
+function inner() {}
+helper();
+arrow();
+"#,
+    )
+    .expect("write a.js");
+
+    let graph = scan_no_cache(&dir);
+
+    let helper = find_node(&graph, "a.js", "helper");
+    let arrow = find_node(&graph, "a.js", "arrow");
+    let inner = find_node(&graph, "a.js", "inner");
+    let module = find_node(&graph, "a.js", "a.js::<module>");
+    for caller in [helper, arrow] {
+        assert_eq!(
+            edges_from(&graph, &caller.id),
+            vec![(inner.id.as_str(), Confidence::Exact)]
+        );
+    }
+    assert_eq!(
+        edges_from(&graph, &module.id),
+        vec![
+            (helper.id.as_str(), Confidence::Exact),
+            (arrow.id.as_str(), Confidence::Exact),
+        ]
+    );
+}
+
+#[test]
+fn bare_function_assignments_keep_imports_and_outer_variables() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("a.js"),
+        r#"
+let log = require('./log');
+if (process.env.QUIET) log = () => {};
+function work() { log(); }
+let late;
+function setup() { late = () => { x(); }; }
+exports = function () {};
+var h = function () {};
+h = function () {};
+function callsH() { h(); }
+"#,
+    )
+    .expect("write a.js");
+    fs::write(
+        dir.path().join("log.js"),
+        "module.exports = function log() {};\n",
+    )
+    .expect("write log.js");
+
+    let graph = scan_no_cache(&dir);
+
+    // An assigned name that is imported stays the import's, so `work` still reaches log.js.
+    let work = find_node(&graph, "a.js", "work");
+    let log = find_node(&graph, "log.js", "log");
+    assert_eq!(
+        edges_from(&graph, &work.id),
+        vec![(log.id.as_str(), Confidence::Exact)]
+    );
+    // Reassigning a defined function does not define it a second time.
+    let h = find_node(&graph, "a.js", "h");
+    let calls_h = find_node(&graph, "a.js", "callsH");
+    assert_eq!(
+        edges_from(&graph, &calls_h.id),
+        vec![(h.id.as_str(), Confidence::Exact)]
+    );
+    // Assignments inside a function (the variable lives elsewhere) and `exports = ...` define nothing.
+    let names: Vec<_> = graph
+        .nodes
+        .iter()
+        .map(|n| n.qualified_name.as_str())
+        .collect();
+    for name in ["late", "setup.late", "exports", "setup.exports"] {
+        assert!(!names.contains(&name), "unexpected node {name}: {names:?}");
+    }
+}
