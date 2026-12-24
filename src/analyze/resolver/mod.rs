@@ -92,6 +92,37 @@ type VisitKey = (usize, String, String);
 type FileResult = (Vec<Edge>, Vec<Node>, Vec<usize>);
 type EnclosingTable = [(usize, Option<usize>)];
 
+/// Lookups over the definitions of one file.
+struct FileIndex<'a> {
+    /// Definition name -> node indices, in source order.
+    names: HashMap<&'a str, Vec<usize>>,
+    /// The (rare) definitions that carry an `inner_self_name`.
+    self_named: Vec<usize>,
+    /// The containers (classes, types) that own at least one definition.
+    containers: HashSet<&'a str>,
+}
+
+impl<'a> FileIndex<'a> {
+    fn build(file: &'a ExtractedFile, nodes: &[usize], indexed: &'a [IndexedNode]) -> Self {
+        let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (def, &i) in file.defs.iter().zip(nodes) {
+            names.entry(def.name.as_str()).or_default().push(i);
+        }
+        let self_named = (nodes.iter().copied())
+            .filter(|&i| indexed[i].inner_self_name.is_some())
+            .collect();
+        let containers = nodes
+            .iter()
+            .filter_map(|&i| indexed[i].container.as_deref())
+            .collect();
+        FileIndex {
+            names,
+            self_named,
+            containers,
+        }
+    }
+}
+
 /// Lookup tables that depend only on file paths and file-level facts, not on definitions.
 #[derive(Default)]
 struct PathIndexes {
@@ -730,36 +761,14 @@ pub fn resolve_graph(
     let (rust_path_attr_map, rust_path_attr_names) = build_rust_path_attrs(files, &paths);
     let mut defs = DefIndexes::build(files, &paths);
 
-    let file_names: Vec<HashMap<&str, Vec<usize>>> = files
-        .par_iter()
-        .zip(&defs.file_nodes)
-        .map(|(file, nodes)| {
-            let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
-            for (def, &i) in file.defs.iter().zip(nodes) {
-                names.entry(def.name.as_str()).or_default().push(i);
-            }
-            names
-        })
-        .collect();
-    let self_named: Vec<Vec<usize>> = (defs.file_nodes.iter())
-        .map(|nodes| {
-            let has_self_name = |&&i: &&usize| defs.indexed[i].inner_self_name.is_some();
-            nodes.iter().filter(has_self_name).copied().collect()
-        })
-        .collect();
     let enclosing: Vec<Vec<(usize, Option<usize>)>> = defs
         .file_nodes
         .par_iter()
         .map(|nodes| enclosing_table(nodes, &defs.indexed))
         .collect();
     let module_ids = defs.add_module_nodes(files, &enclosing);
-    let file_containers: Vec<HashSet<&str>> = (defs.file_nodes.iter())
-        .map(|nodes| {
-            let containers = nodes
-                .iter()
-                .filter_map(|&i| defs.indexed[i].container.as_deref());
-            containers.collect()
-        })
+    let file_indexes: Vec<FileIndex> = (files.par_iter().zip(&defs.file_nodes))
+        .map(|(file, nodes)| FileIndex::build(file, nodes, &defs.indexed))
         .collect();
 
     // One context per pool thread, so each thread's memo caches live across all its files.
@@ -767,9 +776,7 @@ pub fn resolve_graph(
         files,
         indexed: &defs.indexed,
         file_nodes: &defs.file_nodes,
-        file_names: &file_names,
-        self_named: &self_named,
-        file_containers: &file_containers,
+        file_indexes: &file_indexes,
         by_name: &defs.by_name,
         by_qualified: &defs.by_qualified,
         by_container_and_name: &defs.by_container_and_name,
@@ -884,12 +891,7 @@ struct ResolverCtx<'a> {
     files: &'a [ExtractedFile],
     indexed: &'a [IndexedNode],
     file_nodes: &'a [Vec<usize>],
-    /// Per file: definition name -> node indices, in `file_nodes` order.
-    file_names: &'a [HashMap<&'a str, Vec<usize>>],
-    /// Per file: the (rare) definitions that carry an `inner_self_name`.
-    self_named: &'a [Vec<usize>],
-    /// Per file: the containers (classes, types) that own at least one definition.
-    file_containers: &'a [HashSet<&'a str>],
+    file_indexes: &'a [FileIndex<'a>],
     by_name: &'a NameIndex,
     by_qualified: &'a NameIndex,
     by_container_and_name: &'a ByFamily<HashMap<String, HashMap<String, Vec<usize>>>>,
@@ -950,7 +952,10 @@ impl<'a> ResolverCtx<'a> {
 
     /// Definitions called `name` in file `fidx`, in source order.
     fn named_in(&self, fidx: usize, name: &str) -> &'a [usize] {
-        self.file_names[fidx].get(name).map_or(&[], Vec::as_slice)
+        self.file_indexes[fidx]
+            .names
+            .get(name)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Methods called `name` of class `class` defined in file `fidx`, in source order.
@@ -1616,7 +1621,7 @@ impl<'a> ResolverCtx<'a> {
 
     fn file_has_class(&self, file_idx: usize, class_name: &str) -> bool {
         self.file_declares_type(file_idx, class_name)
-            || self.file_containers[file_idx].contains(class_name)
+            || self.file_indexes[file_idx].containers.contains(class_name)
     }
 
     /// Whether the file declares a class, object or namespace of that name, as opposed to
@@ -1655,15 +1660,16 @@ impl<'a> ResolverCtx<'a> {
         };
 
         // A named function expression calling itself by its inner name wins over everything.
-        let self_expr_matches: Vec<(usize, usize)> = (self.self_named[file_idx].iter())
-            .map(|&i| (i, &self.indexed[i]))
-            .filter(|(_, info)| {
-                info.module_scope == target_mod_scope
-                    && info.inner_self_name.as_deref() == Some(call.callee_name.as_str())
-                    && covers((info.start_byte, info.end_byte))
-            })
-            .map(|(i, info)| (info.end_byte - info.start_byte, i))
-            .collect();
+        let self_expr_matches: Vec<(usize, usize)> =
+            (self.file_indexes[file_idx].self_named.iter())
+                .map(|&i| (i, &self.indexed[i]))
+                .filter(|(_, info)| {
+                    info.module_scope == target_mod_scope
+                        && info.inner_self_name.as_deref() == Some(call.callee_name.as_str())
+                        && covers((info.start_byte, info.end_byte))
+                })
+                .map(|(i, info)| (info.end_byte - info.start_byte, i))
+                .collect();
         if !self_expr_matches.is_empty() {
             return innermost(self_expr_matches);
         }
