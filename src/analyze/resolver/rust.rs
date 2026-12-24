@@ -15,6 +15,39 @@ struct Tally {
     heur: Vec<usize>,
 }
 
+/// The name a resolution is looking for, how many re-export hops deep it is, and the
+/// `(file, scope, key)` searches already started. A hop that revisits a key finds nothing,
+/// which makes a deeper result depend on `visited`, so memo caches may only be read at depth 0.
+struct Lookup<'a> {
+    name: &'a str,
+    depth: usize,
+    visited: &'a mut HashSet<VisitKey>,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(name: &'a str, visited: &'a mut HashSet<VisitKey>) -> Self {
+        Self {
+            name,
+            depth: 0,
+            visited,
+        }
+    }
+
+    /// The same lookup one hop deeper.
+    fn deeper(&mut self) -> Lookup<'_> {
+        self.with(self.name, self.depth + 1)
+    }
+
+    /// A lookup for `name` at `depth`, sharing this one's `visited`.
+    fn with<'b>(&'b mut self, name: &'b str, depth: usize) -> Lookup<'b> {
+        Lookup {
+            name,
+            depth,
+            visited: self.visited,
+        }
+    }
+}
+
 /// What following one named `use` revealed about a call.
 enum Followed {
     External,
@@ -253,18 +286,14 @@ impl<'a> ResolverCtx<'a> {
         &self,
         dir: &str,
         rest: &str,
-        callee_name: &str,
         explicit_root_file: Option<&str>,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
+        lk: &mut Lookup,
     ) -> Resolved {
         self.resolve_rust_absolute_path_from(
             &join_path(dir, rest),
-            callee_name,
             explicit_root_file,
             seg_count(dir),
-            depth,
-            visited,
+            lk,
         )
     }
 
@@ -274,17 +303,12 @@ impl<'a> ResolverCtx<'a> {
         file_idx: usize,
         scope: &str,
         rest: &str,
-        callee_name: &str,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
+        lk: &mut Lookup,
     ) -> Option<Resolved> {
-        if let Some(found) =
-            self.resolve_path_attr_mod(file_idx, scope, rest, callee_name, depth, visited)
-        {
+        if let Some(found) = self.resolve_path_attr_mod(file_idx, scope, rest, lk) {
             return Some(found);
         }
-        let found =
-            self.find_in_same_file_rust_scope(file_idx, scope, rest, callee_name, depth, visited);
+        let found = self.find_in_same_file_rust_scope(file_idx, scope, rest, lk);
         (!found.0.is_empty()).then_some(found)
     }
 
@@ -296,32 +320,24 @@ impl<'a> ResolverCtx<'a> {
         file_idx: usize,
         scope: &str,
         rest: &str,
-        callee_name: &str,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
+        lk: &mut Lookup,
     ) -> Option<Resolved> {
         let (first, tail) = split_first(rest);
         let entry = self.rust_path_attr_entry(file_idx, scope, first)?;
         let is_multi = entry.file_variants.len() + usize::from(entry.has_inline_variant) > 1;
         let mut tally = Tally::default();
         if entry.has_inline_variant {
-            let found = self.find_in_same_file_rust_scope(
-                file_idx,
-                scope,
-                rest,
-                callee_name,
-                depth,
-                visited,
-            );
+            let found = self.find_in_same_file_rust_scope(file_idx, scope, rest, lk);
             tally.add(found, is_multi);
         }
         for variant in &entry.file_variants {
-            let found = self.resolve_below(variant, tail, callee_name, None, depth, visited);
+            let found = self.resolve_below(variant, tail, None, lk);
             tally.add(found, is_multi);
         }
         Some(tally.finish())
     }
 
+    /// Entry point for `qual` without a `self`/`super`/`crate` prefix.
     pub(super) fn resolve_rust_unprefixed_path(
         &self,
         file_idx: usize,
@@ -331,22 +347,29 @@ impl<'a> ResolverCtx<'a> {
         depth: usize,
         visited: &mut HashSet<VisitKey>,
     ) -> Resolved {
+        let mut lk = Lookup {
+            name: callee_name,
+            depth,
+            visited,
+        };
+        self.resolve_unprefixed(file_idx, qual, caller_mod_scope, &mut lk)
+    }
+
+    fn resolve_unprefixed(
+        &self,
+        file_idx: usize,
+        qual: &str,
+        caller_mod_scope: &str,
+        lk: &mut Lookup,
+    ) -> Resolved {
         let clean_qual = qual.strip_prefix("::").unwrap_or(qual);
         if clean_qual == qual {
-            let found = self.resolve_in_file_scope(
-                file_idx,
-                caller_mod_scope,
-                clean_qual,
-                callee_name,
-                depth,
-                visited,
-            );
-            if let Some(found) = found {
+            if let Some(found) = self.resolve_in_file_scope(file_idx, caller_mod_scope, qual, lk) {
                 return found;
             }
 
             // Chained `use` in the same scope: `use crate::eng; use eng::Client; Client::new()`.
-            if depth < MAX_REEXPORT_DEPTH {
+            if lk.depth < MAX_REEXPORT_DEPTH {
                 let (first_seg, rest_segs) = split_first(clean_qual);
                 let chained = self.files[file_idx].imports.iter().filter(|imp| {
                     imp.module_scope == caller_mod_scope
@@ -366,10 +389,8 @@ impl<'a> ResolverCtx<'a> {
                     let hits = self.resolve_rust_path(
                         file_idx,
                         &expanded,
-                        callee_name,
                         caller_mod_scope,
-                        depth + 1,
-                        visited,
+                        &mut lk.deeper(),
                     );
                     if !hits.0.is_empty() {
                         return hits;
@@ -379,14 +400,8 @@ impl<'a> ResolverCtx<'a> {
 
             if let Some(rctx) = self.rust_contexts[file_idx].as_ref() {
                 let scope_dir = join_path(&rctx.child_mod_dir, caller_mod_scope);
-                let local_hits = self.resolve_below(
-                    &scope_dir,
-                    clean_qual,
-                    callee_name,
-                    rctx.explicit_root_file.as_deref(),
-                    depth,
-                    visited,
-                );
+                let root = rctx.explicit_root_file.as_deref();
+                let local_hits = self.resolve_below(&scope_dir, clean_qual, root, lk);
                 if !local_hits.0.is_empty() {
                     return local_hits;
                 }
@@ -396,14 +411,7 @@ impl<'a> ResolverCtx<'a> {
         let (first, rest) = split_first(clean_qual);
         if let Some(mapped_src) = self.rust_crates.get(first) {
             let explicit_lib = self.crate_lib_root(mapped_src);
-            return self.resolve_below(
-                mapped_src,
-                rest,
-                callee_name,
-                explicit_lib.as_deref(),
-                depth,
-                visited,
-            );
+            return self.resolve_below(mapped_src, rest, explicit_lib.as_deref(), lk);
         }
         nothing()
     }
@@ -497,16 +505,32 @@ impl<'a> ResolverCtx<'a> {
         })
     }
 
+    /// Resolves `qual` (any path) as written in `caller_mod_scope` of file `file_idx`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_rust_module_path(
         &self,
         file_idx: usize,
-        file: &ExtractedFile,
+        _file: &ExtractedFile,
         qual: &str,
         callee_name: &str,
         caller_mod_scope: &str,
         depth: usize,
         visited: &mut HashSet<VisitKey>,
+    ) -> Resolved {
+        let mut lk = Lookup {
+            name: callee_name,
+            depth,
+            visited,
+        };
+        self.resolve_rust_path(file_idx, qual, caller_mod_scope, &mut lk)
+    }
+
+    fn resolve_rust_path(
+        &self,
+        file_idx: usize,
+        qual: &str,
+        caller_mod_scope: &str,
+        lk: &mut Lookup,
     ) -> Resolved {
         let Some(rctx) = self.rust_contexts[file_idx].as_ref() else {
             return nothing();
@@ -523,33 +547,19 @@ impl<'a> ResolverCtx<'a> {
                 .filter(|s| !s.is_empty())
                 .collect();
             if super_count > inline_parts.len() {
-                let base_dir = module_dir_above(&file.path, super_count - inline_parts.len());
-                return self.resolve_below(
-                    &base_dir,
-                    super_rest,
-                    callee_name,
-                    explicit_root,
-                    depth,
-                    visited,
-                );
+                let base_dir =
+                    module_dir_above(&self.files[file_idx].path, super_count - inline_parts.len());
+                return self.resolve_below(&base_dir, super_rest, explicit_root, lk);
             }
             let parent_parts = &inline_parts[..inline_parts.len() - super_count];
             (Cow::Owned(parent_parts.join("::")), super_rest, true)
         } else if let Some(after_crate) = strip_keyword(qual, "crate") {
-            return self.resolve_from_crate_root(rctx, after_crate, callee_name, depth, visited);
+            return self.resolve_from_crate_root(rctx, after_crate, lk);
         } else {
-            return self.resolve_rust_unprefixed_path(
-                file_idx,
-                qual,
-                callee_name,
-                caller_mod_scope,
-                depth,
-                visited,
-            );
+            return self.resolve_unprefixed(file_idx, qual, caller_mod_scope, lk);
         };
 
-        let found = self.resolve_in_file_scope(file_idx, &scope, rest, callee_name, depth, visited);
-        if let Some(found) = found {
+        if let Some(found) = self.resolve_in_file_scope(file_idx, &scope, rest, lk) {
             return found;
         }
         // A bare `super` out of the top level of a file still names that file's module.
@@ -562,14 +572,7 @@ impl<'a> ResolverCtx<'a> {
         } else {
             explicit_root
         };
-        self.resolve_below(
-            &join_path(&rctx.child_mod_dir, &scope),
-            rest,
-            callee_name,
-            exp_root,
-            depth,
-            visited,
-        )
+        self.resolve_below(&join_path(&rctx.child_mod_dir, &scope), rest, exp_root, lk)
     }
 
     /// Resolves `crate::after_crate`, looking in the crate's explicit root file first.
@@ -577,9 +580,7 @@ impl<'a> ResolverCtx<'a> {
         &self,
         rctx: &RustCrateContext,
         after_crate: &str,
-        callee_name: &str,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
+        lk: &mut Lookup,
     ) -> Resolved {
         let explicit_root = rctx.explicit_root_file.as_deref();
         if let Some(root_path) = explicit_root {
@@ -588,14 +589,7 @@ impl<'a> ResolverCtx<'a> {
                     .rust_path_attr_entry(root_fidx, "", split_first(after_crate).0)
                     .is_some();
                 if !has_path_attr {
-                    let in_root = self.find_in_same_file_rust_scope(
-                        root_fidx,
-                        "",
-                        after_crate,
-                        callee_name,
-                        depth,
-                        visited,
-                    );
+                    let in_root = self.find_in_same_file_rust_scope(root_fidx, "", after_crate, lk);
                     if !in_root.0.is_empty() {
                         return in_root;
                     }
@@ -605,46 +599,15 @@ impl<'a> ResolverCtx<'a> {
                 return nothing();
             }
         }
-        self.resolve_below(
-            &rctx.crate_dir,
-            after_crate,
-            callee_name,
-            explicit_root,
-            depth,
-            visited,
-        )
-    }
-
-    /// Same as [`Self::resolve_rust_module_path`] for the file `file_idx` itself.
-    fn resolve_rust_path(
-        &self,
-        file_idx: usize,
-        qual: &str,
-        callee_name: &str,
-        caller_mod_scope: &str,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
-    ) -> Resolved {
-        let file = &self.files[file_idx];
-        self.resolve_rust_module_path(
-            file_idx,
-            file,
-            qual,
-            callee_name,
-            caller_mod_scope,
-            depth,
-            visited,
-        )
+        self.resolve_below(&rctx.crate_dir, after_crate, explicit_root, lk)
     }
 
     fn resolve_rust_absolute_path_from(
         &self,
         full_mod_path: &str,
-        callee_name: &str,
         explicit_root_file: Option<&str>,
         min_attr_seg: usize,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
+        lk: &mut Lookup,
     ) -> Resolved {
         let segs: Vec<&str> = full_mod_path.split('/').filter(|s| !s.is_empty()).collect();
 
@@ -655,7 +618,7 @@ impl<'a> ResolverCtx<'a> {
         // sibling `#[path = "sys_linux.rs"] mod sys;`.
         if !self.rust_path_attr_names.is_empty()
             && min_attr_seg < segs.len()
-            && depth < MAX_REEXPORT_DEPTH
+            && lk.depth < MAX_REEXPORT_DEPTH
         {
             for sym_idx in min_attr_seg..segs.len() {
                 let next_sym = segs[sym_idx];
@@ -684,19 +647,17 @@ impl<'a> ResolverCtx<'a> {
                         let vkey = (
                             split.first_fidx,
                             inline_scope.clone(),
-                            format!("path-attr:{full_expanded}::{callee_name}"),
+                            format!("path-attr:{full_expanded}::{}", lk.name),
                         );
-                        if !visited.insert(vkey) {
+                        if !lk.visited.insert(vkey) {
                             continue;
                         }
                         any_dispatched = true;
                         let found = self.resolve_rust_absolute_path_from(
                             &full_expanded,
-                            callee_name,
                             None,
                             seg_count(variant),
-                            depth,
-                            visited,
+                            lk,
                         );
                         tally.add(found, is_multi);
                     }
@@ -706,9 +667,9 @@ impl<'a> ResolverCtx<'a> {
                         let vkey = (
                             infidx,
                             inline_scope.clone(),
-                            format!("path-attr-inline:{rest_colons}::{callee_name}"),
+                            format!("path-attr-inline:{rest_colons}::{}", lk.name),
                         );
-                        if !visited.insert(vkey) {
+                        if !lk.visited.insert(vkey) {
                             continue;
                         }
                         any_dispatched = true;
@@ -716,9 +677,7 @@ impl<'a> ResolverCtx<'a> {
                             infidx,
                             &inline_scope,
                             &rest_colons,
-                            callee_name,
-                            depth + 1,
-                            visited,
+                            &mut lk.deeper(),
                         );
                         tally.add(found, is_multi);
                     }
@@ -731,14 +690,7 @@ impl<'a> ResolverCtx<'a> {
         }
 
         // 1. Free function or `use`/`pub use` binding at every `(file_mod, inline_scope)` split.
-        let hits = self.find_in_mod_path(
-            &segs,
-            Target::Function,
-            callee_name,
-            explicit_root_file,
-            depth,
-            visited,
-        );
+        let hits = self.find_in_mod_path(&segs, Target::Function, explicit_root_file, lk);
         if !hits.0.is_empty() {
             return hits;
         }
@@ -747,14 +699,8 @@ impl<'a> ResolverCtx<'a> {
         let Some((&type_name, mod_segs)) = segs.split_last() else {
             return nothing();
         };
-        let hits = self.find_in_mod_path(
-            mod_segs,
-            Target::Method(type_name),
-            callee_name,
-            explicit_root_file,
-            depth,
-            visited,
-        );
+        let hits =
+            self.find_in_mod_path(mod_segs, Target::Method(type_name), explicit_root_file, lk);
         if !hits.0.is_empty() {
             return hits;
         }
@@ -763,7 +709,7 @@ impl<'a> ResolverCtx<'a> {
         // e.g. `pub use inner::api; crate::api::Client::new()`, `use crate::support::*; mod tests { use super::*; helpers::go(); }`,
         // or chained preludes `prelude -> base -> net; net::connect()`.
         // Uses memoized `resolve_rust_reexported_module` so module prefix lookups are O(1) after first compute.
-        if depth < MAX_REEXPORT_DEPTH {
+        if lk.depth < MAX_REEXPORT_DEPTH {
             for sym_idx in (0..segs.len()).rev() {
                 let next_sym = segs[sym_idx];
                 let tail = segs[sym_idx + 1..].join("/");
@@ -778,18 +724,16 @@ impl<'a> ResolverCtx<'a> {
                             let vkey = (
                                 fidx,
                                 inline_scope.clone(),
-                                format!("2b-mod:{full_expanded}::{callee_name}"),
+                                format!("2b-mod:{full_expanded}::{}", lk.name),
                             );
-                            if !visited.insert(vkey) {
+                            if !lk.visited.insert(vkey) {
                                 continue;
                             }
                             let found = self.resolve_rust_absolute_path_from(
                                 &full_expanded,
-                                callee_name,
                                 target.exp_root.as_deref(),
                                 target.min_attr_seg,
-                                depth + 1,
-                                visited,
+                                &mut lk.deeper(),
                             );
                             tally.add(found, is_multi);
                         }
@@ -806,7 +750,7 @@ impl<'a> ResolverCtx<'a> {
         // non-`src` paths like `tests/common` stay scoped to `tests` and never match `src/lib.rs`).
         // Check the container index FIRST in O(1); only check `mod_imports_type_externally`
         // when a same-crate split-impl candidate actually exists.
-        let candidates = self.methods_named(LanguageFamily::Rust, type_name, callee_name);
+        let candidates = self.methods_named(LanguageFamily::Rust, type_name, lk.name);
         if candidates.is_empty() {
             return nothing();
         }
@@ -833,13 +777,9 @@ impl<'a> ResolverCtx<'a> {
             && self
                 .rust_files_in(&mod_path, explicit_root_file)
                 .any(|fidx| {
-                    self.scope_has_external_named_import(
-                        fidx,
-                        "",
-                        type_name,
-                        0,
-                        &mut HashSet::new(),
-                    )
+                    let mut visited = HashSet::new();
+                    let mut ext = Lookup::new(type_name, &mut visited);
+                    self.scope_has_external_named_import(fidx, "", &mut ext)
                 });
         if split_matches.is_empty() || mod_imports_type_externally {
             return nothing();
@@ -1167,22 +1107,13 @@ impl<'a> ResolverCtx<'a> {
         &self,
         segs: &[&str],
         target: Target,
-        callee_name: &str,
         explicit_root_file: Option<&str>,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
+        lk: &mut Lookup,
     ) -> Resolved {
         for (file_mod, inline_scope) in mod_splits(segs) {
             let mut tally = Tally::default();
             for fidx in self.rust_files_in(&file_mod, explicit_root_file) {
-                let found = self.find_in_single_rust_file(
-                    fidx,
-                    &inline_scope,
-                    target,
-                    callee_name,
-                    depth,
-                    visited,
-                );
+                let found = self.find_in_single_rust_file(fidx, &inline_scope, target, lk);
                 tally.add(found, false);
             }
             let found = tally.finish();
@@ -1200,16 +1131,15 @@ impl<'a> ResolverCtx<'a> {
         fidx: usize,
         inline_scope: &str,
         target: Target,
-        callee_name: &str,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
+        lk: &mut Lookup,
     ) -> Resolved {
+        let callee_name = lk.name;
         let key = (
             fidx,
             inline_scope.to_string(),
             target.visit_key(callee_name),
         );
-        if !visited.insert(key) {
+        if !lk.visited.insert(key) {
             return nothing();
         }
 
@@ -1219,7 +1149,7 @@ impl<'a> ResolverCtx<'a> {
             .copied()
             .filter(|&i| target.is_defined_in(&self.indexed[i], inline_scope))
             .collect();
-        if !local.is_empty() || depth >= MAX_REEXPORT_DEPTH {
+        if !local.is_empty() || lk.depth >= MAX_REEXPORT_DEPTH {
             return (local, Confidence::Exact);
         }
 
@@ -1233,8 +1163,12 @@ impl<'a> ResolverCtx<'a> {
         let mut tally = Tally::default();
         for imp in scope_imports().filter(|imp| imp.kind != ImportKind::Glob) {
             if let Some((path, name)) = target.import_path(imp, callee_name) {
-                let found =
-                    self.resolve_rust_path(fidx, path, name, inline_scope, depth + 1, visited);
+                let found = self.resolve_rust_path(
+                    fidx,
+                    path,
+                    inline_scope,
+                    &mut lk.with(name, lk.depth + 1),
+                );
                 tally.add(found, false);
             }
         }
@@ -1309,8 +1243,7 @@ impl<'a> ResolverCtx<'a> {
         // Fallback: multi-hop glob chains or aliased re-exports inside globbed modules.
         for (imp, _) in glob_targets {
             let path = target.glob_path(&imp.source_hint);
-            let found =
-                self.resolve_rust_path(fidx, &path, callee_name, inline_scope, depth + 1, visited);
+            let found = self.resolve_rust_path(fidx, &path, inline_scope, &mut lk.deeper());
             tally.add(found, false);
         }
         tally.finish()
@@ -1321,17 +1254,13 @@ impl<'a> ResolverCtx<'a> {
         file_idx: usize,
         base_scope: &str,
         rest: &str,
-        callee_name: &str,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
+        lk: &mut Lookup,
     ) -> Resolved {
         let found = self.find_in_single_rust_file(
             file_idx,
             &join_colons(base_scope, rest),
             Target::Function,
-            callee_name,
-            depth,
-            visited,
+            lk,
         );
         if !found.0.is_empty() || rest.is_empty() {
             return found;
@@ -1341,9 +1270,7 @@ impl<'a> ResolverCtx<'a> {
             file_idx,
             &join_colons(base_scope, mod_sub),
             Target::Method(type_name),
-            callee_name,
-            depth,
-            visited,
+            lk,
         )
     }
 
@@ -1388,14 +1315,11 @@ impl<'a> ResolverCtx<'a> {
                     Followed::Ignored
                 };
             }
-            let found = self.resolve_rust_module_path(
+            let found = self.resolve_rust_path(
                 file_idx,
-                file,
                 path,
-                name,
                 caller_mod_scope,
-                0,
-                &mut HashSet::new(),
+                &mut Lookup::new(name, &mut HashSet::new()),
             );
             if !found.0.is_empty() {
                 return Followed::Project(found);
@@ -1405,18 +1329,14 @@ impl<'a> ResolverCtx<'a> {
                 file_idx,
                 path,
                 caller_mod_scope,
-                name,
-                0,
-                &mut ext_visited,
+                &mut Lookup::new(name, &mut ext_visited),
             ) || retry_parent
                 && path.rsplit_once("::").is_some_and(|(parent, sym)| {
                     self.glob_target_has_external_import(
                         file_idx,
                         parent,
                         caller_mod_scope,
-                        sym,
-                        0,
-                        &mut ext_visited,
+                        &mut Lookup::new(sym, &mut ext_visited),
                     )
                 });
             if is_ext_reexport {
@@ -1485,8 +1405,10 @@ impl<'a> ResolverCtx<'a> {
         let sym = qualifier.map_or(callee, |q| split_first(q).0);
         let mut tally = Tally::default();
         let mut glob_saw_external = false;
-        let mut glob_visited: HashSet<VisitKey> = HashSet::new();
+        let mut glob_visited = HashSet::new();
         let mut ext_visited = HashSet::new();
+        let mut resolving = Lookup::new(callee, &mut glob_visited);
+        let mut ext_lookup = Lookup::new(sym, &mut ext_visited);
         for imp in scope_imports() {
             if imp.kind != ImportKind::Glob || is_rust_stdlib_path(&imp.source_hint) {
                 continue;
@@ -1495,24 +1417,15 @@ impl<'a> ResolverCtx<'a> {
                 None => imp.source_hint.clone(),
                 Some(q) => format!("{}::{q}", imp.source_hint),
             };
-            let found = self.resolve_rust_module_path(
-                file_idx,
-                file,
-                &glob_qual,
-                callee,
-                caller_mod_scope,
-                0,
-                &mut glob_visited,
-            );
+            let found =
+                self.resolve_rust_path(file_idx, &glob_qual, caller_mod_scope, &mut resolving);
             if !found.0.is_empty() {
                 tally.add(found, false);
             } else if self.glob_target_has_external_import(
                 file_idx,
                 &imp.source_hint,
                 caller_mod_scope,
-                sym,
-                0,
-                &mut ext_visited,
+                &mut ext_lookup,
             ) {
                 glob_saw_external = true;
             }
@@ -1531,11 +1444,9 @@ impl<'a> ResolverCtx<'a> {
         file_idx: usize,
         glob_source: &str,
         caller_mod_scope: &str,
-        sym: &str,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
+        lk: &mut Lookup,
     ) -> bool {
-        if depth >= MAX_REEXPORT_DEPTH {
+        if lk.depth >= MAX_REEXPORT_DEPTH {
             return false;
         }
         // Case 1: `use super::*;` inside an inline `mod` -> inspect parent scope in the same file.
@@ -1547,13 +1458,7 @@ impl<'a> ResolverCtx<'a> {
         if super_count > 0 && super_count <= inline_parts.len() {
             let parent_scope = inline_parts[..inline_parts.len() - super_count].join("::");
             let target_scope = join_colons(&parent_scope, rest);
-            return self.scope_has_external_named_import(
-                file_idx,
-                &target_scope,
-                sym,
-                depth + 1,
-                visited,
-            );
+            return self.scope_has_external_named_import(file_idx, &target_scope, &mut lk.deeper());
         }
         // Case 2: inline sibling/child module in the same file (`use prelude::*;` or `use self::prelude::*;`).
         let inline_rel = glob_source.strip_prefix("self::").unwrap_or(glob_source);
@@ -1563,13 +1468,7 @@ impl<'a> ResolverCtx<'a> {
                 .imports
                 .iter()
                 .any(|i| i.module_scope == inline_target)
-                && self.scope_has_external_named_import(
-                    file_idx,
-                    &inline_target,
-                    sym,
-                    depth + 1,
-                    visited,
-                )
+                && self.scope_has_external_named_import(file_idx, &inline_target, &mut lk.deeper())
             {
                 return true;
             }
@@ -1586,13 +1485,7 @@ impl<'a> ResolverCtx<'a> {
             let found = mod_splits(&segs).any(|(file_mod, inline_scope)| {
                 self.rust_files_in(&file_mod, target.exp_root.as_deref())
                     .any(|tfidx| {
-                        self.scope_has_external_named_import(
-                            tfidx,
-                            &inline_scope,
-                            sym,
-                            depth + 1,
-                            visited,
-                        )
+                        self.scope_has_external_named_import(tfidx, &inline_scope, &mut lk.deeper())
                     })
             });
             found
@@ -1642,24 +1535,19 @@ impl<'a> ResolverCtx<'a> {
         saw_external
     }
 
-    /// Whether `scope` of `fidx` imports `sym` from an external crate, directly or through
+    /// Whether `scope` of `fidx` imports `lk.name` from an external crate, directly or through
     /// in-project re-exports and glob imports. Only top-level queries (`depth == 0`, fresh
     /// `visited`) are memoized: a deeper result depends on what `visited` already pruned.
-    fn scope_has_external_named_import(
-        &self,
-        fidx: usize,
-        scope: &str,
-        sym: &str,
-        depth: usize,
-        visited: &mut HashSet<VisitKey>,
-    ) -> bool {
+    fn scope_has_external_named_import(&self, fidx: usize, scope: &str, lk: &mut Lookup) -> bool {
+        let sym = lk.name;
+        let depth = lk.depth;
         let key = (fidx, scope.to_string(), sym.to_string());
         if depth == 0 {
             if let Some(&cached) = self.external_import_cache.borrow().get(&key) {
                 return cached;
             }
         }
-        if !visited.insert(key.clone()) {
+        if !lk.visited.insert(key.clone()) {
             return false;
         }
         let result = self.scope_has_direct_external_named_import(fidx, scope, sym)
@@ -1679,9 +1567,7 @@ impl<'a> ResolverCtx<'a> {
                                     fidx,
                                     parent,
                                     scope,
-                                    orig,
-                                    depth + 1,
-                                    visited,
+                                    &mut lk.with(orig, depth + 1),
                                 )
                         })
                     })
@@ -1695,9 +1581,7 @@ impl<'a> ResolverCtx<'a> {
                                 fidx,
                                 &imp.source_hint,
                                 scope,
-                                sym,
-                                depth,
-                                visited,
+                                lk,
                             )
                         })
             };
