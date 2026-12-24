@@ -1773,6 +1773,41 @@ run_test("ui asks the language server once per expanded row when replies arrive 
   cleanup_dir(tmp)
 end)
 
+run_test("lsp merge reads a caller's file only when an LSP range ends on the caller's line", function()
+  local tmp = make_temp_dir("lsp_reads")
+  vim.fn.writefile({ "def t():", "    pass" }, tmp .. "/a.py")
+  for _, name in ipairs({ "b", "c" }) do
+    vim.fn.writefile({ "def " .. name .. "():", "    o.t()" }, tmp .. "/" .. name .. ".py")
+  end
+  local function node(file, name)
+    return { id = file .. "::" .. name .. ":1", name = name, qualified_name = name, kind = "function", file = file, line = 1, end_line = 2, col = 1, external = false }
+  end
+  local function guess(file, name)
+    return { caller_id = file .. "::" .. name .. ":1", callee_id = "a.py::t:1", file = file, line = 2, col = 7, confidence = "heuristic" }
+  end
+  local idx = cli.index_graph({
+    version = 1, root = tmp, files = {}, entry_points = {},
+    nodes = { node("a.py", "t"), node("b.py", "b"), node("c.py", "c") },
+    edges = { guess("b.py", "b"), guess("c.py", "c") },
+  })
+  local opened, fs_open = {}, vim.uv.fs_open
+  vim.uv.fs_open = function(path, ...)
+    opened[vim.fs.basename(path)] = true
+    return fs_open(path, ...)
+  end
+  local def = { start = { line = 0, character = 4 }, ["end"] = { line = 0, character = 5 } }
+  local site = { start = { line = 1, character = 6 }, ["end"] = { line = 1, character = 7 } }
+  local ok, merged = pcall(lsp.merge_edges, idx, idx.nodes_by_id["a.py::t:1"], "incoming", {
+    { from = { name = "b", kind = 12, uri = vim.uri_from_fname(tmp .. "/b.py"), range = def, selectionRange = def }, fromRanges = { site } },
+  })
+  vim.uv.fs_open = fs_open
+  assert(ok, merged)
+  local got = vim.tbl_map(function(e) return e.caller_id .. " " .. e.confidence end, merged)
+  assert_eq(got, { "b.py::b:1 exact", "c.py::c:1 heuristic" }, "the LSP caller replaces its guess, the other guess stays")
+  assert_eq(opened["c.py"], nil, "c.py has no LSP range, so it is not read")
+  cleanup_dir(tmp)
+end)
+
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")

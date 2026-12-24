@@ -583,6 +583,7 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
       for _, site in ipairs(sites) do
         add_edge(site[1], site[2])
         if site[3] then
+          covered_calls[call_file .. ":" .. site[3]] = true
           covered_calls[call_file .. ":" .. site[3] .. ":" .. site[4]] = true
         end
       end
@@ -601,15 +602,17 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
     local target_id = mode == "incoming" and ts_edge.caller_id or ts_edge.callee_id
     local target_node = index.nodes_by_id[target_id]
     -- Covered when an LSP range ends where the callee text (path segments, generics) at the edge ends.
-    local replaced = false
-    if ts_edge.confidence == "heuristic" or (target_node and target_node.external) then
+    -- The line is read only when some LSP range ends on it: an incoming merge has one file per caller.
+    local replaced = lsp_targets[target_id]
+    local guess = ts_edge.confidence == "heuristic" or (target_node and target_node.external)
+    if not replaced and guess and covered_calls[ts_edge.file .. ":" .. ts_edge.line] then
       local text, e = line_text(index.root .. "/" .. ts_edge.file, ts_edge.line), ts_edge.col
       repeat
         e = text:match("^[%w_$~#\128-\255]+()", e) or text:match("^::()", e) or text:match("^%b<>()", e)
         replaced = replaced or (e and covered_calls[ts_edge.file .. ":" .. ts_edge.line .. ":" .. e])
       until not e
     end
-    if not (lsp_targets[target_id] or replaced) then
+    if not replaced then
       lsp_edges[#lsp_edges + 1] = ts_edge
     end
   end
