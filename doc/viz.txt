@@ -1,0 +1,165 @@
+*viz.txt*    Interactive call trees for Neovim
+
+Author:  Kayra Bulbul
+License: MIT
+Home:    https://github.com/KayraBulbul/viz
+
+==============================================================================
+CONTENTS                                                        *viz-contents*
+
+  1. Introduction ......................................... |viz-introduction|
+  2. Requirements ......................................... |viz-requirements|
+  3. Commands ................................................. |viz-commands|
+  4. Keymaps ................................................... |viz-keymaps|
+  5. Reading the tree ............................................. |viz-tree|
+  6. Configuration ....................................... |viz-configuration|
+  7. Highlights ............................................. |viz-highlights|
+  8. Lua API ....................................................... |viz-api|
+
+==============================================================================
+1. INTRODUCTION                                       *viz* *viz-introduction*
+
+viz shows who calls what in a project. The `viz` binary scans the project
+with Tree-sitter and prints a call graph as JSON; this plugin renders that
+graph as a floating call tree with a source preview beside it.
+
+==============================================================================
+2. REQUIREMENTS                                             *viz-requirements*
+
+- Neovim 0.10 or newer.
+- The `viz` binary. It is looked up in this order:
+    1. the `bin` option (see |viz-configuration|); when it is set, nothing
+       else is tried,
+    2. `viz` on `$PATH`,
+    3. `target/release/viz`, then `target/debug/viz`, in the plugin directory.
+  Build it with `cargo build --release` in the plugin directory.
+
+==============================================================================
+3. COMMANDS                                                     *viz-commands*
+
+:Viz [path]                                                             *:Viz*
+    Open the call tree rooted at the project's entry points. Without [path]
+    the project root is the Git repository that holds the current buffer,
+    or else the nearest directory that has another `root_markers` entry.
+
+:VizCursor                                                        *:VizCursor*
+    Open the call tree rooted at the function under the cursor. On the
+    top-level code of a script file that makes calls there, the tree is
+    rooted at that code, shown as `<file>::<module>`. Anywhere else outside
+    a function, it falls back to the project's entry points.
+
+:VizRefresh                                                      *:VizRefresh*
+    Scan again without the cache. Refreshes the open tree in place, or
+    opens one when none is open.
+
+==============================================================================
+4. KEYMAPS                                                       *viz-keymaps*
+
+These apply inside the tree window; the close keys also work in the preview.
+Every key can be changed with the `keymaps` option.
+
+    `l`, `<Tab>`, `zo`    Expand or collapse the node
+    `h`, `zc`           Collapse the node, or go to its parent
+    `<CR>`              Jump to the definition, or to the call site for an
+                      external symbol, and close the tree
+    `o`                 Show outgoing calls (what this calls)
+    `i`                 Show incoming calls (what calls this)
+    `e`                 Show or hide external and unresolved symbols
+    `/`                 Find functions by name or file path (substring,
+                      case-insensitive)
+    `<C-l>`             Clear the filter
+    `r`                 Scan again without the cache
+    `q`, `<Esc>`        Close the tree
+
+==============================================================================
+5. READING THE TREE                                                 *viz-tree*
+
+    `▸` `▾`     A node that can be expanded, and one that is expanded
+    `•`       A node with no visible calls below it; press `e` to include
+              external ones
+    `×3`      Three call sites
+    `~`       A best guess: the target could not be determined for certain
+    `[LSP]`   The call was reported by the language server
+    `[ext]`   An external or unresolved symbol
+    `↺`       A cycle, also tagged `[cycle]`: this function is already an
+              ancestor in this branch
+
+==============================================================================
+6. CONFIGURATION                                           *viz-configuration*
+
+                                                                 *viz.setup()*
+Calling `setup()` is optional. These are the defaults: >lua
+
+    require("viz").setup({
+      bin = nil,              -- path to the viz binary
+      cache = true,           -- reuse the on-disk graph cache
+      show_external = false,  -- show external and unresolved calls
+      lsp = true,             -- add LSP call hierarchy results on expand
+      lsp_timeout_ms = 800,
+      scan_timeout_ms = 30000,
+      root_markers = {
+        ".git",
+        "Cargo.toml",
+        "go.mod",
+        "package.json",
+        "pyproject.toml",
+        "compile_commands.json",
+        ".stylua.toml",
+      },
+      window = {
+        width = 0.85,       -- fraction of the editor, or columns when > 1
+        height = 0.80,      -- fraction of the editor, or lines when > 1
+        tree_ratio = 0.42,  -- share of the width given to the tree
+        border = "rounded",
+      },
+      keymaps = {
+        toggle = { "l", "<Tab>", "zo" },
+        collapse = { "h", "zc" },
+        jump = "<CR>",
+        outgoing = "o",
+        incoming = "i",
+        toggle_external = "e",
+        filter = "/",
+        clear_filter = "<C-l>",
+        refresh = "r",
+        close = { "q", "<Esc>" },
+      },
+    })
+<
+==============================================================================
+7. HIGHLIGHTS                                                 *viz-highlights*
+
+Each group links to a standard group by default. Override one with
+|nvim_set_hl()|.
+
+    Group              Default link       Used for ~
+    `VizGlyph`           |hl-Directory|       expand and collapse markers
+    `VizNodeName`        `Function`           function names
+    `VizExternal`        `Comment`            external symbols
+    `VizLocation`        `Comment`            file and line
+    `VizCount`           `Number`             call counts
+    `VizHeuristic`       `DiagnosticHint`     heuristic marker
+    `VizLspTag`          `DiagnosticInfo`     LSP tag
+    `VizCycle`           `DiagnosticWarn`     cycle marker
+    `VizPreviewLine`     |hl-Visual|          highlighted preview line
+    `VizTitle`           |hl-Title|           window titles
+    `VizBorder`          |hl-FloatBorder|     window borders
+
+==============================================================================
+8. LUA API                                                           *viz-api*
+
+require("viz").open({opts})                                       *viz.open()*
+    Scan and open the call tree. {opts} is optional:
+      - `root` (string): project directory to scan
+      - `mode` (string): `"outgoing"` or `"incoming"`
+      - `show_external` (boolean): start with external symbols shown
+      - `filter` (string): start with this filter applied
+      - `no_cache` (boolean): skip the cache for this scan
+
+require("viz").open_cursor({opts})                         *viz.open_cursor()*
+    Like |viz.open()|, rooted at the function under the cursor.
+
+require("viz").refresh()                                       *viz.refresh()*
+    What |:VizRefresh| runs.
+
+ vim:tw=78:ts=8:ft=help:norl:
