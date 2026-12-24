@@ -1275,6 +1275,37 @@ run_test("lsp merge drops a Tree-sitter guess only when the LSP range ends where
   cleanup_dir(tmp)
 end)
 
+run_test("lsp position picks the declaration, not a later qualified call, on one-line definitions", function()
+  local tmp = make_temp_dir("lsp_decl")
+  local f = tmp .. "/a.src"
+  vim.fn.writefile({
+    "impl W { fn len(&self) -> usize { helper(); self.v.len() } }",
+    "function close(cb) { return srv.close(cb); }",
+    "void A::run() { B::run(); run(); }",
+    "function M.run() return M.run() end",
+    "template <typename T> Stack<T>::Stack(int n) { helper(); }",
+    "func Len[T any](c C) int { return c.Len(1) }",
+    "def get[T](x): return x.get()",
+    "  foo?(x) { return this.b.foo(x) }",
+    "func (e *Error[T]) Error() string { return fmt.Sprint(e) }",
+    "func (s Set[T]) Set(x T) { s.m.Set(x) }",
+  }, f)
+  local function at(name, line, col)
+    return lsp.compute_lsp_position(f, -1, { name = name, line = line, end_line = line, col = col }, "utf-16")
+  end
+  assert_eq(at("len", 1, 10), { line = 0, character = 12 }, "Rust method before self.v.len()")
+  assert_eq(at("close", 2, 1), { line = 1, character = 9 }, "JS function before srv.close()")
+  assert_eq(at("run", 3, 1), { line = 2, character = 8 }, "qualified C++ definition")
+  assert_eq(at("run", 4, 1), { line = 3, character = 11 }, "qualified Lua definition")
+  assert_eq(at("Stack", 5, 1), { line = 4, character = 32 }, "out-of-class template constructor")
+  assert_eq(at("Len", 6, 1), { line = 5, character = 5 }, "generic Go function")
+  assert_eq(at("get", 7, 1), { line = 6, character = 4 }, "generic Python function")
+  assert_eq(at("foo", 8, 1), { line = 7, character = 2 }, "optional TypeScript method")
+  assert_eq(at("Error", 9, 1), { line = 8, character = 19 }, "method named like its generic receiver type")
+  assert_eq(at("Set", 10, 1), { line = 9, character = 16 }, "method named like its generic receiver type, value receiver")
+  cleanup_dir(tmp)
+end)
+
 print(string.format("\nSUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")

@@ -144,7 +144,7 @@ local IDENT_BYTE = "[%w_$\128-\255]"
 
 --- Find `name` as a whole word in `line`, scanning from byte index `start_idx` and then
 --- (if nothing matched) from the start. Returns the 0-based byte column of the best-scoring
---- match and its score, or nil.
+--- match (the first one on ties, so the declaration wins over later calls) and its score, or nil.
 local function find_best_name_in_line(line, name, start_idx)
   local function scan(from)
     local best_col, best_score = nil, -math.huge
@@ -158,17 +158,12 @@ local function find_best_name_in_line(line, name, start_idx)
         local score = 0
         local after = line:find("[^ \t]", e + 1)
         if after then
-          if line:sub(after, after + 1) == "::" then
-            -- Qualifier segment (`Widget::Widget`, `ns::fn`), not the declared name.
+          if line:sub(after, after + 1) == "::" or line:find("^%b<>%s*::", after) then
+            -- Qualifier segment (`Widget::Widget`, `ns::fn`, `Stack<T>::Stack`), not the declared name.
             score = -100
-          elseif line:sub(after, after):find("[(<=:]") then
+          elseif line:find("^[(<=:?]", after) or line:find("^%b[]%s*%(", after) then
             score = 100
           end
-        end
-        if line:sub(s - 2, s - 1) == "::" then
-          score = score + 25
-        elseif line:sub(s - 1, s - 1) == "." then
-          score = score + 20
         end
         if score > best_score then
           best_col, best_score = s - 1, score
