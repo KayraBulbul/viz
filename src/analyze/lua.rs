@@ -1,6 +1,7 @@
 use crate::analyze::{
-    define_type, named_child_of_kind, named_children, node_text, qualify, strip_quotes, text,
-    ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport, MAX_QUALIFIED_SCOPES,
+    define_type, join_dot, named_child_of_kind, named_children, node_text, qualify, strip_quotes,
+    text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -24,6 +25,8 @@ impl LanguageExtractor for LuaExtractor {
             fn_ranges: Vec::new(),
             table_owners: HashMap::new(),
             seen_synth_reqs: HashSet::new(),
+            bound: HashMap::new(),
+            factory: None,
         };
         while let Some(event) = ctx.stack.pop() {
             match event {
@@ -72,6 +75,10 @@ struct ExtractCtx<'a> {
     table_owners: HashMap<usize, String>,
     /// Deduplicates synthetic `__req__:<spec>` imports for inline `require("x").fn()` calls.
     seen_synth_reqs: HashSet<String>,
+    /// Index in `out.imports` of the module (or part of one) each name was last bound to.
+    bound: HashMap<&'a str, usize>,
+    /// Start of the function the file returns, whose own `return` is what `require("x")()` gives.
+    factory: Option<usize>,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -307,19 +314,49 @@ impl<'a> ExtractCtx<'a> {
         if var.kind() != "identifier" || name.is_empty() {
             return false;
         }
-        if let Some(spec) = extract_lua_require(val, self.source) {
-            self.push_import(name, None, spec, false, true);
+        let factory = call_target(val).and_then(|f| extract_lua_require(f, self.source));
+        let (imported, spec) = if let Some(spec) = extract_lua_require(val, self.source) {
+            (None, spec)
         } else if let Some((spec, orig)) = extract_lua_require_member(val, self.source) {
-            self.push_import(name, Some(orig), spec, false, name != orig);
+            (Some(orig), spec)
+        } else if let Some(spec) = factory {
+            (Some("()"), spec)
+        } else {
+            self.bound.remove(name);
+            return self.record_alias(name, val);
+        };
+        self.bound.insert(name, self.out.imports.len());
+        self.push_import(name, imported, spec, false, imported != Some(name));
+        factory.is_none() // The arguments of `require("x")(...)` are still to be visited.
+    }
+
+    /// `local eq = t.eq`: binds `name` to what it names in the module that `t` is bound to, or in
+    /// this file's own table `t`.
+    fn record_alias(&mut self, name: &'a str, val: Node<'a>) -> bool {
+        let Some(path) = extract_lua_path(val, self.source) else {
+            return false;
+        };
+        let (root, field) = path.split_once('.').unwrap_or((&path, ""));
+        let tables = self.out.defined_types.get("");
+        let (member, spec) = if let Some(&i) = self.bound.get(root) {
+            let module = &self.out.imports[i];
+            let within = module.imported_name.as_deref().unwrap_or("");
+            (join_dot(within, field), module.source_hint.clone())
+        } else if tables.is_some_and(|tables| tables.contains(root)) {
+            (path, String::new())
         } else {
             return false;
-        }
+        };
+        self.bound.insert(name, self.out.imports.len());
+        self.push_import(name, Some(&member), &spec, false, true);
         true
     }
 
     fn handle_return_statement(&mut self, node: Node<'a>) -> bool {
-        // Only record top-level module return (`return M` or `return { ... }`).
-        if !self.fn_ranges.is_empty() {
+        // Only record what the module returns (`return M` or `return { ... }`), or what the
+        // function it returns does (`return function() ... return M end`).
+        let of_factory = matches!(self.fn_ranges[..], [(start, _)] if self.factory == Some(start));
+        if !self.fn_ranges.is_empty() && !of_factory {
             return false;
         }
         let list = named_child_of_kind(node, "expression_list");
@@ -331,8 +368,14 @@ impl<'a> ExtractCtx<'a> {
             "identifier" => {
                 let ident = text(val, self.source);
                 if !ident.is_empty() {
-                    self.push_import("default", Some(ident), "", true, true);
+                    let returned = if of_factory { "default.()" } else { "default" };
+                    self.push_import(returned, Some(ident), "", true, true);
                 }
+            }
+            _ if of_factory => return false,
+            "function_definition" => {
+                self.factory = Some(val.start_byte());
+                return false;
             }
             "table_constructor" => self.enter_table(val, "default".into(), "default".into()),
             _ => {
@@ -505,6 +548,12 @@ fn extract_lua_path(root: Node<'_>, source: &str) -> Option<String> {
     }
     segs.reverse();
     Some(segs.join("."))
+}
+
+/// What the call `node` calls.
+fn call_target(node: Node<'_>) -> Option<Node<'_>> {
+    let name = node.child_by_field_name("name")?;
+    (node.kind() == "function_call").then(|| unwrap_lua_expr(name))
 }
 
 /// The arguments of `callee(...)` when `node` is a call of the plain identifier `callee`.

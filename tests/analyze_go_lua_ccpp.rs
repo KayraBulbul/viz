@@ -1816,3 +1816,52 @@ fn lua_require_finds_modules_of_other_plugins() {
         ]
     );
 }
+
+#[test]
+fn lua_locals_alias_fields_of_required_modules_and_own_tables() {
+    let files = [
+        (
+            "t.lua",
+            "local M = { sub = {} }\nfunction M.eq() end\nfunction M.sub.ok() end\nreturn M\n",
+        ),
+        (
+            "n.lua",
+            "local M = {}\nfunction M.clear() end\nreturn function(opts)\n  return M\nend\n",
+        ),
+        // Reachable from nowhere else, so never the target of `eq` below.
+        ("other.lua", "local function eq() end\neq()\n"),
+        (
+            "spec.lua",
+            r#"local t = require("t")
+local n = require("n")()
+local eq, ok = t.eq, t.sub.ok
+local direct = require("t").eq
+local sub = t.sub
+local clear = n.clear
+eq()
+ok()
+direct()
+sub.ok()
+clear()
+local M = {}
+function M.own() end
+local own = M.own
+own()
+local gone = t.gone
+gone()
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "spec.lua"),
+        [
+            exact("t.lua::M.eq:2"),
+            exact("t.lua::M.sub.ok:3"),
+            exact("t.lua::M.eq:2"),
+            exact("t.lua::M.sub.ok:3"),
+            exact("n.lua::M.clear:2"),
+            exact("spec.lua::M.own:13"),
+            external("gone"),
+        ]
+    );
+}
