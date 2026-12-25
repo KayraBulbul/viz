@@ -175,8 +175,8 @@ impl<'a> ResolverCtx<'a> {
         }
         let (file_idx, call) = (site.file_idx, site.call);
         let path = join_dot(call.qualifier.as_deref().unwrap_or(""), &call.callee_name);
-        let bound = self.lua_bindings_of(file_idx, &path, call.binding);
-        if bound.is_empty() {
+        let bindings = &self.file_indexes[file_idx].lua_bindings;
+        if !path_heads(&path).any(|(head, _)| bindings.contains_key(&(call.binding, head))) {
             return Some(found);
         }
         let bound = match self.resolve_lua_imports(site) {

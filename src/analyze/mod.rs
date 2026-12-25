@@ -54,7 +54,7 @@ pub enum ImportKind {
     Glob,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RawImport {
     pub local_name: String,
     pub imported_name: Option<String>,

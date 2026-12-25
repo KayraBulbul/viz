@@ -127,7 +127,10 @@ impl<'a> FileIndex<'a> {
         if file.language.family() == LanguageFamily::Lua {
             for imp in &file.imports {
                 let key = (imp.binding, imp.local_name.as_str());
-                lua_bindings.entry(key).or_default().push(imp);
+                let bound = lua_bindings.entry(key).or_default();
+                if bound.last() != Some(&imp) {
+                    bound.push(imp);
+                }
             }
         }
         FileIndex {

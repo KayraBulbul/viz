@@ -170,10 +170,7 @@ impl<'a> ExtractCtx<'a> {
         let mut first: HashMap<(usize, &str), &RawImport> = HashMap::new();
         for imp in self.out.imports.iter().filter(|imp| imp.binding != 0) {
             let other = first.entry((imp.binding, &imp.local_name)).or_insert(imp);
-            let same = other.imported_name == imp.imported_name
-                && other.source_hint == imp.source_hint
-                && other.target == imp.target;
-            if !same {
+            if *other != imp {
                 let key = (imp.binding, imp.local_name.clone());
                 self.opaque.entry(key).or_default();
             }
