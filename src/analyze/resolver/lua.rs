@@ -89,15 +89,15 @@ impl<'a> ResolverCtx<'a> {
         if !walk.visited.insert((fidx, binding, path.to_string())) {
             return Vec::new();
         }
+        // `path` may be what came with a bound table or what this file sets there, depending on
+        // when it is read: `local open = m.open`, then `m.open = function() open() end`.
+        let bound = self.lua_bindings_of(fidx, path, binding);
         // Leaves room for the original of a function that is replaced many times.
-        let max = MAX_HEURISTIC_TARGETS - 1;
+        let max = MAX_HEURISTIC_TARGETS - usize::from(!bound.is_empty());
         let mut hits: Vec<usize> = match path.rsplit_once('.') {
             Some((table, name)) => self.methods_in(fidx, name, table).take(max).collect(),
             None => self.package_level_named(fidx, path).take(max).collect(),
         };
-        // `path` may be what came with a bound table or what this file sets there, depending on
-        // when it is read: `local open = m.open`, then `m.open = function() open() end`.
-        let bound = self.lua_bindings_of(fidx, path, binding);
         walk.uncertain |= !hits.is_empty() && !bound.is_empty();
         hits.extend(self.follow_lua_bindings(fidx, bound, walk));
         hits

@@ -2070,6 +2070,22 @@ fn lua_calls_of_what_the_file_sets_and_binds_are_guesses() {
 }
 
 #[test]
+fn lua_guesses_list_every_definition_up_to_the_limit() {
+    let module = format!(
+        "local M = {{}}\n{}return M\n",
+        "function M.f() end\n".repeat(8)
+    );
+    let files = [
+        ("t.lua", module.as_str()),
+        ("main.lua", "local f = require('t').f\nf()\n"),
+    ];
+    let expected: Vec<_> = (2..10)
+        .map(|line| heuristic(&format!("t.lua::M.f:{line}")))
+        .collect();
+    assert_eq!(lua_callees(&files, "main.lua"), expected);
+}
+
+#[test]
 fn lua_module_functions_with_several_returns_are_guesses() {
     let module = |early: &str| {
         format!("return function()\n  if X then return {early} end\n  local M = {{}}\n  function M.f() end\n  return M\nend\n")
