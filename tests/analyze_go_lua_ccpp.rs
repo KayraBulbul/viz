@@ -2133,6 +2133,24 @@ fn lua_functions_a_module_wraps_are_guesses() {
 }
 
 #[test]
+fn lua_functions_added_to_a_missing_module_are_exact_in_other_files() {
+    let files = [
+        (
+            "helpers.lua",
+            "local M = require('gone')\nfunction M.edit() end\nfunction M.wrapped() end\nM.wrapped = X(M.wrapped)\nreturn M\n",
+        ),
+        ("main.lua", "local h = require('helpers')\nh.edit()\nh.wrapped()\n"),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            exact("helpers.lua::M.edit:2"),
+            heuristic("helpers.lua::M.wrapped:3"),
+        ]
+    );
+}
+
+#[test]
 fn lua_guesses_list_every_definition_up_to_the_limit() {
     let module = format!(
         "local M = {{}}\n{}return M\n",
