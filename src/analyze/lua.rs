@@ -615,6 +615,11 @@ impl<'a> ExtractCtx<'a> {
         let (name_node, separator) = match func.kind() {
             "identifier" => {
                 let name = text(func, self.source).to_string();
+                // The table may already have, or inherit, what this file defines on it later.
+                let args = call_args(node, self.source, "setmetatable");
+                if let Some(table) = args.and_then(|args| args.named_child(0)) {
+                    self.mark_opaque(table, None, None);
+                }
                 return self.push_call(node, func, None, name, false);
             }
             "dot_index_expression" => (func.child_by_field_name("field"), '.'),

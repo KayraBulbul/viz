@@ -2029,6 +2029,11 @@ fn lua_saved_functions_that_the_file_also_sets_are_guesses() {
             "local t = require('t')\nt.f = X(t.f)\nlocal f = t.f\nf()\n",
             &[external("X"), original()],
         ),
+        // The original is inherited.
+        (
+            "local M = {}\nsetmetatable(M, { __index = X })\nlocal f = M.f\nfunction M.f() f() end\n",
+            &[external("setmetatable"), heuristic("main.lua::M.f:4")],
+        ),
         // Nothing but this file sets `M.f`.
         (
             "local M = {}\nlocal alias = M\nfunction M.f() end\nlocal f = M.f\nf()\nalias.f()\n",
