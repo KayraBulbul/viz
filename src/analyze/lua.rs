@@ -563,7 +563,12 @@ impl<'a> ExtractCtx<'a> {
                     self.push_import(returned, 0, Some(ident), "", true);
                 }
             }
-            _ if of_factory => return false,
+            _ if of_factory => {
+                if val.kind() != "nil" {
+                    self.set_opaque(0, "default.()", true);
+                }
+                return false;
+            }
             "function_definition" => {
                 self.factory = Some(val.start_byte());
                 return false;

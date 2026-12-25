@@ -2070,6 +2070,26 @@ fn lua_calls_of_what_the_file_sets_and_binds_are_guesses() {
 }
 
 #[test]
+fn lua_module_functions_with_several_returns_are_guesses() {
+    let module = |early: &str| {
+        format!("return function()\n  if X then return {early} end\n  local M = {{}}\n  function M.f() end\n  return M\nend\n")
+    };
+    for (early, expected) in [
+        ("nil", exact("n.lua::M.f:4")),
+        ("{ f = X }", heuristic("n.lua::M.f:4")),
+    ] {
+        let files = [
+            ("n.lua", module(early)),
+            ("main.lua", "local n = require('n')()\nn.f()\n".into()),
+        ];
+        let files = files
+            .each_ref()
+            .map(|(path, source)| (*path, source.as_str()));
+        assert_eq!(lua_callees(&files, "main.lua"), [expected], "{early}");
+    }
+}
+
+#[test]
 fn lua_names_match_only_what_the_calling_file_can_reach() {
     let files = [
         (
