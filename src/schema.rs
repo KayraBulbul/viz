@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const ANALYZER_VERSION: &str = "0.1.0-ts-11";
+pub const ANALYZER_VERSION: &str = "0.1.0-ts-12";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LanguageFamily {
