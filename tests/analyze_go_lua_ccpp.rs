@@ -2113,6 +2113,26 @@ fn lua_functions_that_may_be_replaced_later_are_guesses() {
 }
 
 #[test]
+fn lua_functions_a_module_wraps_are_guesses() {
+    let files = [
+        (
+            "t.lua",
+            "local M = {}\nfunction M.f() end\nfunction M.g() end\nreturn M\n",
+        ),
+        ("w.lua", "local M = require('t')\nM.f = X(M.f)\nreturn M\n"),
+        (
+            "main.lua",
+            "local w = require('w')\nw.f()\nlocal f = w.f\nf()\nw.g()\n",
+        ),
+    ];
+    let original = || heuristic("t.lua::M.f:2");
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [original(), original(), exact("t.lua::M.g:3")]
+    );
+}
+
+#[test]
 fn lua_guesses_list_every_definition_up_to_the_limit() {
     let module = format!(
         "local M = {{}}\n{}return M\n",

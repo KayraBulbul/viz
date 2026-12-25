@@ -369,11 +369,12 @@ impl<'a> ExtractCtx<'a> {
     fn mark_opaque(&mut self, var: Node<'a>, val: Option<Node<'a>>, declares: Option<usize>) {
         if let Some(path) = extract_lua_path(var, self.source) {
             let binding = declares.unwrap_or_else(|| self.binding(&path));
-            self.set_opaque(
-                binding,
-                &path,
-                !val.is_some_and(|val| self.is_own_value(val)),
-            );
+            let is_unknown = !val.is_some_and(|val| self.is_own_value(val));
+            self.set_opaque(binding, &path, is_unknown);
+            // Other files see `M.f = wrap(M.f)` as well: `M.f` is bound to what no path names.
+            if is_unknown && val.is_some() && path.contains('.') && self.fn_ranges.is_empty() {
+                self.push_import(&path, binding, Some("()"), "", true);
+            }
         }
     }
 
