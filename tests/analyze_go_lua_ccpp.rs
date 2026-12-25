@@ -2151,6 +2151,18 @@ fn lua_functions_added_to_a_missing_module_are_exact_in_other_files() {
 }
 
 #[test]
+fn lua_functions_added_to_a_table_of_unknown_origin_are_exact_in_other_files() {
+    let files = [
+        (
+            "c.lua",
+            "local M = {}\nM.sub = M.sub or {}\nfunction M.sub.f() end\nreturn M\n",
+        ),
+        ("main.lua", "local c = require('c')\nc.sub.f()\n"),
+    ];
+    assert_eq!(lua_callees(&files, "main.lua"), [exact("c.lua::M.sub.f:3")]);
+}
+
+#[test]
 fn lua_guesses_list_every_definition_up_to_the_limit() {
     let module = format!(
         "local M = {{}}\n{}return M\n",

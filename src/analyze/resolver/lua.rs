@@ -102,7 +102,7 @@ impl<'a> ResolverCtx<'a> {
             None => self.package_level_named(fidx, path).take(max).collect(),
         };
         let may_be_earlier = !is_last && bound.len() + usize::from(!hits.is_empty()) > 1;
-        let is_rebound = (bound.iter()).any(|(imp, rest)| rest.is_empty() || imp.uncertain);
+        let is_rebound = (bound.iter()).any(|(_, rest)| rest.is_empty());
         let was_external = walk.scan.external;
         let followed = self.follow_lua_bindings(fidx, bound, walk);
         if is_last && !is_rebound && !hits.is_empty() && followed.is_empty() {
