@@ -168,7 +168,8 @@ impl<'a> ExtractCtx<'a> {
     /// Marks the imports whose name may also hold something else, so that they only give guesses.
     fn mark_uncertain(&mut self) {
         let mut first: HashMap<(usize, &str), &RawImport> = HashMap::new();
-        for imp in self.out.imports.iter().filter(|imp| imp.binding != 0) {
+        let is_rebindable = |imp: &&RawImport| imp.binding != 0 || imp.local_name == "default.()";
+        for imp in self.out.imports.iter().filter(is_rebindable) {
             let other = first.entry((imp.binding, &imp.local_name)).or_insert(imp);
             if *other != imp {
                 let key = (imp.binding, imp.local_name.clone());

@@ -2070,6 +2070,25 @@ fn lua_calls_of_what_the_file_sets_and_binds_are_guesses() {
 }
 
 #[test]
+fn lua_functions_added_to_a_required_module_are_exact() {
+    let files = [
+        ("t.lua", "local M = {}\nfunction M.f() end\nreturn M\n"),
+        (
+            "more.lua",
+            "local t = require('t')\nlocal function g() end\nt.g = g\nreturn t\n",
+        ),
+        (
+            "main.lua",
+            "local more = require('more')\nmore.g()\nmore.f()\n",
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [exact("more.lua::g:2"), exact("t.lua::M.f:2")]
+    );
+}
+
+#[test]
 fn lua_guesses_list_every_definition_up_to_the_limit() {
     let module = format!(
         "local M = {{}}\n{}return M\n",
@@ -2093,6 +2112,7 @@ fn lua_module_functions_with_several_returns_are_guesses() {
     for (early, expected) in [
         ("nil", exact("n.lua::M.f:4")),
         ("{ f = X }", heuristic("n.lua::M.f:4")),
+        ("X", heuristic("n.lua::M.f:4")),
     ] {
         let files = [
             ("n.lua", module(early)),

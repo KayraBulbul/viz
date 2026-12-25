@@ -127,7 +127,6 @@ impl<'a> ResolverCtx<'a> {
         walk: &mut LuaWalk,
     ) -> Vec<usize> {
         let mut hits = Vec::new();
-        let is_choice = bound.len() > 1;
         for (imp, rest) in bound {
             if walk.visited.len() >= MAX_LUA_STEPS {
                 walk.uncertain = true;
@@ -146,12 +145,11 @@ impl<'a> ResolverCtx<'a> {
                     hits.extend(self.resolve_lua_module_path(module, &target, walk));
                 }
             }
-            // After `t.f = vim.f`, `t.f` may not be the `f` of the module `t`.
-            let is_unresolved = hits.len() == known;
-            walk.uncertain |= if is_unresolved {
-                is_choice
-            } else {
+            walk.uncertain |= if hits.len() > known {
                 imp.uncertain
+            } else {
+                // After `t.f = vim.f`, `t.f` may not be the `f` of the module `t`.
+                known > 0
             };
         }
         hits
