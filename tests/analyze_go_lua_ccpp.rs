@@ -2034,6 +2034,11 @@ fn lua_saved_functions_that_the_file_also_sets_are_guesses() {
             "local M = {}\nsetmetatable(M, { __index = X })\nlocal f = M.f\nfunction M.f() f() end\n",
             &[external("setmetatable"), heuristic("main.lua::M.f:4")],
         ),
+        // Set twice to the same function.
+        (
+            "local t = require('t')\nlocal f = t.f\nf = t.f\nf()\n",
+            &[exact("t.lua::M.f:2")],
+        ),
         // Nothing but this file sets `M.f`.
         (
             "local M = {}\nlocal alias = M\nfunction M.f() end\nlocal f = M.f\nf()\nalias.f()\n",
