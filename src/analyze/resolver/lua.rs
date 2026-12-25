@@ -181,6 +181,10 @@ impl<'a> ResolverCtx<'a> {
             ImportLookup::Matched(bound) => bound,
             _ => Vec::new(),
         };
+        // After `local m = p.m`, a function this file defines on `m` is all there is to call.
+        if bound.is_empty() && !bindings.contains_key(&(call.binding, path.as_str())) {
+            return Some(found);
+        }
         let hits = found.0.into_iter().chain(bound).map(|(i, _)| i).collect();
         some_tagged(hits, Confidence::Heuristic).map(|hits| (hits, false))
     }

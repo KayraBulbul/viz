@@ -2064,6 +2064,10 @@ fn lua_calls_of_what_the_file_sets_and_binds_are_guesses() {
         ),
         (
             "local gone = require('gone')\ngone.f = function() end\ngone.f()\n",
+            &[exact("main.lua::gone.f:2")],
+        ),
+        (
+            "local gone = require('gone')\nfunction gone.f() end\ngone.f = vim.f\ngone.f()\n",
             &[heuristic("main.lua::gone.f:2")],
         ),
     ]);
