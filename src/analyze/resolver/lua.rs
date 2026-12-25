@@ -136,6 +136,9 @@ impl<'a> ResolverCtx<'a> {
             let target = join_dot(bound_to, rest.trim_start_matches('.'));
             let known = hits.len();
             if imp.source_hint.is_empty() {
+                // `local f = t.f` may come before `t.f = g`. Other files see what is set last.
+                walk.uncertain |=
+                    imp.binding != 0 && self.lua_bindings_of(fidx, &target, imp.target).len() > 1;
                 hits.extend(self.resolve_lua_path(fidx, &target, imp.target, walk));
             } else {
                 let modules = self.files_matching_lua_import(fidx, &imp.source_hint);
@@ -201,6 +204,7 @@ impl<'a> ResolverCtx<'a> {
         }
         let mut walk = LuaWalk::default();
         let bound = self.lua_bindings_of(file_idx, &key.2, call.binding);
+        walk.uncertain = bound.len() > 1; // `t.f()` may come before `t.f = g`.
         let hits = self.follow_lua_bindings(file_idx, bound, &mut walk);
         walk.scan.exact.extend(hits);
         let uncertain = call.uncertain || walk.uncertain || walk.scan.external;

@@ -2098,6 +2098,21 @@ fn lua_functions_added_to_a_required_module_are_exact() {
 }
 
 #[test]
+fn lua_functions_that_may_be_replaced_later_are_guesses() {
+    let files = [
+        ("t.lua", "local M = {}\nfor k, v in pairs(X) do M[k] = v end\nreturn M\n"),
+        (
+            "main.lua",
+            "local t = require('t')\nlocal old = t.f\nlocal function new() old() end\nt.f()\nt.f = new\nreturn t\n",
+        ),
+        ("other.lua", "require('main').f()\n"),
+    ];
+    let guess = || heuristic("main.lua::new:3");
+    assert_eq!(lua_callees(&files, "main.lua"), [guess(), guess()]);
+    assert_eq!(lua_callees(&files, "other.lua"), [exact("main.lua::new:3")]);
+}
+
+#[test]
 fn lua_guesses_list_every_definition_up_to_the_limit() {
     let module = format!(
         "local M = {{}}\n{}return M\n",
