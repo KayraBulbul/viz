@@ -21,7 +21,7 @@ It needs no language server and no build of your project. When a language server
 
 ## Features
 
-- **Eleven languages**: TypeScript, JavaScript, TSX, JSX, Python, Rust, Go, Lua, Odin, C and C++.
+- **9 languages**: TypeScript (with TSX), JavaScript (with JSX), Python, Rust, Go, Lua, Odin, C and C++.
 - **Both directions**: outgoing calls (what does this call?) and incoming calls (who calls this?).
 - **Start anywhere**: from the project's entry points with `:Viz`, or from the function under the cursor with `:VizCursor`.
 - **Live preview**: the right pane shows the highlighted source of the selected function.
