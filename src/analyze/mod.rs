@@ -39,6 +39,8 @@ pub struct RawDef {
     pub is_export_only: bool,
     pub inner_self_name: Option<String>,
     pub in_anon_wrapper: bool,
+    /// Lua: declared as `T:f()` or with a first parameter called `self`.
+    pub takes_self: bool,
     pub is_main: bool,
     pub start_byte: usize,
     pub end_byte: usize,
@@ -52,7 +54,7 @@ pub enum ImportKind {
     Glob,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RawImport {
     pub local_name: String,
     pub imported_name: Option<String>,
@@ -62,6 +64,12 @@ pub struct RawImport {
     pub module_scope: String,
     pub is_reexport: bool,
     pub is_aliased: bool,
+    /// Lua: which of the file's bindings `local_name` belongs to, and `imported_name` when that
+    /// is a path in the same file.
+    pub binding: usize,
+    pub target: usize,
+    /// Lua: the name may hold something else as well.
+    pub uncertain: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,6 +82,10 @@ pub struct RawCall {
     pub byte: usize,
     pub is_method_call: bool,
     pub is_constructor_call: bool,
+    /// Lua: the binding that the first name of the callee refers to; `0` if it has none.
+    pub binding: usize,
+    /// Lua: the callee may be something else than what it is bound to.
+    pub uncertain: bool,
 }
 
 impl RawDef {
@@ -114,6 +126,8 @@ impl RawCall {
             byte,
             is_method_call,
             is_constructor_call: false,
+            binding: 0,
+            uncertain: false,
         }
     }
 }
@@ -796,6 +810,23 @@ pub(crate) fn qualify(scopes: &[String], sep: &str, name: &str) -> String {
     }
     let start = scopes.len().saturating_sub(MAX_QUALIFIED_SCOPES);
     format!("{}{sep}{name}", scopes[start..].join(sep))
+}
+
+/// The dotted `path` and each path on the way to it, with what follows it: `a` and `.b`, `a.b`
+/// and nothing.
+pub(crate) fn path_heads(path: &str) -> impl Iterator<Item = (&str, &str)> {
+    let dots = path.match_indices('.').map(|(dot, _)| dot);
+    dots.chain([path.len()]).map(|end| path.split_at(end))
+}
+
+/// The dotted path `a.b`, or just the other one when either is empty.
+pub(crate) fn join_dot(a: &str, b: &str) -> String {
+    let dot = if a.is_empty() || b.is_empty() {
+        ""
+    } else {
+        "."
+    };
+    format!("{a}{dot}{b}")
 }
 
 /// `raw` without surrounding whitespace and without one pair of any of the given `quotes`.

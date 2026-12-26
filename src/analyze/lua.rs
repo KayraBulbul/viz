@@ -1,6 +1,7 @@
+use crate::analyze::odin::FILE_PRIVATE;
 use crate::analyze::{
-    define_type, named_child_of_kind, named_children, node_text, qualify, strip_quotes, text,
-    ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport, MAX_QUALIFIED_SCOPES,
+    define_type, named_child_of_kind, named_children, node_text, path_heads, qualify, strip_quotes,
+    text, ExtractedFile, LanguageExtractor, RawCall, RawDef, RawImport, MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -23,39 +24,62 @@ impl LanguageExtractor for LuaExtractor {
             scopes: Vec::new(),
             fn_ranges: Vec::new(),
             table_owners: HashMap::new(),
-            seen_synth_reqs: HashSet::new(),
+            visible: HashMap::new(),
+            declared: Vec::new(),
+            last_binding: 0,
+            followable: HashSet::new(),
+            opaque: HashMap::new(),
+            factory: None,
         };
         while let Some(event) = ctx.stack.pop() {
             match event {
                 Walk::Enter(node) => ctx.handle_node(node),
-                Walk::Pair { stmt, var, expr } => {
-                    if !ctx.handle_assign_pair(stmt, var, expr) {
+                Walk::Pair {
+                    stmt,
+                    var,
+                    expr,
+                    declares,
+                } => {
+                    if !ctx.handle_assign_pair(stmt, var, expr, declares) {
                         ctx.stack.push(Walk::Enter(expr));
                         ctx.stack.push(Walk::Enter(var));
                     }
                 }
-                Walk::Leave { scopes, fn_ranges } => {
+                Walk::Declare(name, binding) => ctx.declare(name, binding),
+                Walk::Leave {
+                    scopes,
+                    fn_ranges,
+                    declared,
+                } => {
                     ctx.scopes.truncate(scopes);
                     ctx.fn_ranges.truncate(fn_ranges);
+                    for name in ctx.declared.drain(declared..) {
+                        ctx.visible.get_mut(name).and_then(Vec::pop);
+                    }
                 }
             }
         }
+        ctx.mark_uncertain();
         ctx.out
     }
 }
 
 enum Walk<'a> {
     Enter(Node<'a>),
-    /// One `var = expr` pair of a multi-assignment `stmt`.
+    /// One `var = expr` pair of a multi-assignment `stmt`; `declares` is the binding of a `local`.
     Pair {
         stmt: Node<'a>,
         var: Node<'a>,
         expr: Node<'a>,
+        declares: Option<usize>,
     },
+    /// Makes a local visible, once the values of its declaration are visited.
+    Declare(&'a str, usize),
     /// Closes a frame opened by `open_frame`: restores the stack lengths recorded then.
     Leave {
         scopes: usize,
         fn_ranges: usize,
+        declared: usize,
     },
 }
 
@@ -68,10 +92,22 @@ struct ExtractCtx<'a> {
     /// Byte ranges of the enclosing function bodies; empty at module level.
     fn_ranges: Vec<(usize, usize)>,
     /// Maps a table constructor's node `id()` to its owning table name
-    /// (e.g. `"M"`, `"M.sub"`, `"default"`).
-    table_owners: HashMap<usize, String>,
-    /// Deduplicates synthetic `__req__:<spec>` imports for inline `require("x").fn()` calls.
-    seen_synth_reqs: HashSet<String>,
+    /// (e.g. `"M"`, `"M.sub"`, `"default"`) and that name's binding.
+    table_owners: HashMap<usize, (String, usize)>,
+    /// The bindings each name has here, innermost last; a global's is at the bottom. Every
+    /// declared local, parameter and loop variable is a binding of its own, and so is every
+    /// global of the file. `0` stands for what the file returns.
+    visible: HashMap<String, Vec<usize>>,
+    /// The locals visible here, in order of declaration.
+    declared: Vec<&'a str>,
+    last_binding: usize,
+    /// Bindings that hold a module, a part of one, or a table of this file.
+    followable: HashSet<usize>,
+    /// Bindings, and fields of them (`M.f`), that may hold a value that cannot be followed, and
+    /// whether that may be anything rather than a function or table of this file.
+    opaque: HashMap<(usize, String), bool>,
+    /// Start of the function the file returns, whose own `return` is what `require("x")()` gives.
+    factory: Option<usize>,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -86,7 +122,75 @@ impl<'a> ExtractCtx<'a> {
         self.stack.push(Walk::Leave {
             scopes: self.scopes.len(),
             fn_ranges: self.fn_ranges.len(),
+            declared: self.declared.len(),
         });
+    }
+
+    fn new_binding(&mut self) -> usize {
+        self.last_binding += 1;
+        self.last_binding
+    }
+
+    fn declare(&mut self, name: &'a str, binding: usize) {
+        self.declared.push(name);
+        match self.visible.get_mut(name) {
+            Some(bindings) => bindings.push(binding),
+            None => _ = self.visible.insert(name.to_string(), vec![binding]),
+        }
+    }
+
+    fn set_opaque(&mut self, binding: usize, path: &str, is_unknown: bool) {
+        *self.opaque.entry((binding, path.to_string())).or_default() |= is_unknown;
+    }
+
+    /// Declares a parameter or loop variable, or, not `is_unknown`, a function.
+    fn declare_opaque(&mut self, name: &'a str, is_unknown: bool) {
+        let binding = self.new_binding();
+        self.set_opaque(binding, name, is_unknown);
+        self.declare(name, binding);
+    }
+
+    /// The binding that the first name of the dotted `path` refers to here.
+    fn binding(&mut self, path: &str) -> usize {
+        self.binding_of(path.split('.').next().unwrap_or(path))
+    }
+
+    fn binding_of(&mut self, name: &str) -> usize {
+        if let Some(&binding) = self.visible.get(name).and_then(|b| b.last()) {
+            return binding;
+        }
+        let global = self.new_binding();
+        self.set_opaque(global, name, true); // Any file may set it.
+        self.visible.insert(name.to_string(), vec![global]);
+        global
+    }
+
+    /// Marks the imports whose name may also hold something else, so that they only give guesses.
+    fn mark_uncertain(&mut self) {
+        let mut first: HashMap<(usize, &str), &RawImport> = HashMap::new();
+        let is_rebindable = |imp: &&RawImport| imp.binding != 0 || imp.local_name == "default.()";
+        for imp in self.out.imports.iter().filter(is_rebindable) {
+            let other = first.entry((imp.binding, &imp.local_name)).or_insert(imp);
+            if *other != imp {
+                let key = (imp.binding, imp.local_name.clone());
+                self.opaque.entry(key).or_default();
+            }
+        }
+        for imp in &mut self.out.imports {
+            let key = (imp.binding, imp.local_name.clone());
+            imp.uncertain = self.opaque.contains_key(&key);
+            // Other files look up what this one returns once it has run.
+            let is_alias = imp.source_hint.is_empty() && imp.binding != 0;
+            let alias = imp.imported_name.as_deref().filter(|_| is_alias);
+            imp.uncertain |= alias.is_some_and(|path| is_unknown(&self.opaque, imp.target, path));
+        }
+        for call in &mut self.out.calls {
+            let table = call.qualifier.as_ref();
+            if let Some(table) = table.filter(|_| self.followable.contains(&call.binding)) {
+                let path = format!("{table}.{}", call.callee_name);
+                call.uncertain = is_unknown(&self.opaque, call.binding, &path);
+            }
+        }
     }
 
     /// Descends into a function body; `scope` is the name its contents are qualified under.
@@ -94,13 +198,23 @@ impl<'a> ExtractCtx<'a> {
         self.open_frame();
         self.fn_ranges.push((func.start_byte(), func.end_byte()));
         self.scopes.extend(scope);
+        if self.takes_self(func) {
+            self.declare_opaque("self", true);
+        }
+        for param in func
+            .child_by_field_name("parameters")
+            .map_or(vec![], named_children)
+        {
+            self.declare_opaque(text(param, self.source), true);
+        }
         self.push_children(func);
     }
 
     /// Descends into a table constructor whose fields are owned by `owner`.
-    fn enter_table(&mut self, table: Node<'a>, owner: String, scope: String) {
+    fn enter_table(&mut self, table: Node<'a>, owner: String, binding: usize, scope: String) {
         define_type(&mut self.out.defined_types, "", &owner);
-        self.table_owners.insert(table.id(), owner);
+        self.followable.insert(binding);
+        self.table_owners.insert(table.id(), (owner, binding));
         self.open_frame();
         self.scopes.push(scope);
         self.push_children(table);
@@ -109,9 +223,25 @@ impl<'a> ExtractCtx<'a> {
     fn handle_node(&mut self, node: Node<'a>) {
         match node.kind() {
             "function_declaration" if self.handle_function_decl(node) => return,
-            "assignment_statement" if self.handle_assignment(node) => return,
+            "assignment_statement" if self.handle_assignment(node, None) => return,
             "field" if self.handle_table_field(node) => return,
             "return_statement" if self.handle_return_statement(node) => return,
+            "variable_declaration" if is_local(node) => return self.handle_locals(node),
+            "block" | "for_statement" => self.open_frame(),
+            "for_generic_clause" | "for_numeric_clause" => {
+                for var in variables(node) {
+                    let (name, binding) = (text(var, self.source), self.new_binding());
+                    self.set_opaque(binding, name, true);
+                    self.stack.push(Walk::Declare(name, binding));
+                }
+            }
+            // `until` sees the locals of the body.
+            "repeat_statement" => {
+                self.open_frame();
+                let part = |name| node.child_by_field_name(name);
+                self.stack.extend(part("condition").map(Walk::Enter));
+                return part("body").into_iter().for_each(|b| self.push_children(b));
+            }
             // Anonymous callback: its range keeps inner local functions from leaking out.
             "function_definition" => return self.enter_fn(node, None),
             "function_call" => self.record_function_call(node),
@@ -120,10 +250,38 @@ impl<'a> ExtractCtx<'a> {
         self.push_children(node);
     }
 
+    /// `local a, b` or `local a, b = ...`: the names become visible after their values.
+    fn handle_locals(&mut self, declaration: Node<'a>) {
+        let Some(inner) = declaration.named_child(0) else {
+            return;
+        };
+        let first = self.last_binding + 1;
+        for var in variables(inner) {
+            let (name, binding) = (text(var, self.source), self.new_binding());
+            if self.fn_ranges.is_empty() {
+                define_type(&mut self.out.defined_types, FILE_PRIVATE, name);
+            }
+            self.stack.push(Walk::Declare(name, binding));
+        }
+        if inner.kind() == "assignment_statement" && !self.handle_assignment(inner, Some(first)) {
+            self.push_children(inner);
+        }
+    }
+
     fn handle_function_decl(&mut self, node: Node<'a>) -> bool {
-        let is_local = node.child(0).is_some_and(|c| c.kind() == "local");
-        node.child_by_field_name("name")
-            .is_some_and(|target| self.define_fn(node, node, target, is_local))
+        let Some(target) = node.child_by_field_name("name") else {
+            return false;
+        };
+        if target.kind() == "identifier" {
+            let name = text(target, self.source);
+            if is_local(node) {
+                self.declare_opaque(name, false);
+            } else {
+                let binding = self.binding(name);
+                self.set_opaque(binding, name, false);
+            }
+        }
+        self.define_fn(node, node, target, is_local(node))
     }
 
     /// Defines the function `func` bound to `target` (`f`, `M.f` or `M:f`) and descends into it.
@@ -140,10 +298,15 @@ impl<'a> ExtractCtx<'a> {
         if let Some(owner) = &container {
             if self.fn_ranges.is_empty() {
                 define_type(&mut self.out.defined_types, "", owner);
+                let binding = self.binding(owner);
+                self.followable.insert(binding);
             }
             // The def itself is qualified under its owner table.
             self.scopes.push(owner.clone());
         }
+        // `local f` may come before `f = function() end`.
+        let private = || self.out.defined_types.get(FILE_PRIVATE);
+        let is_local = is_local || private().is_some_and(|names| names.contains(name));
         let is_exported = !is_local || container.is_some();
         self.push_def(span, func, name, kind, container.clone(), is_exported);
         let scope = match container {
@@ -157,35 +320,44 @@ impl<'a> ExtractCtx<'a> {
         true
     }
 
-    fn handle_assignment(&mut self, node: Node<'a>) -> bool {
-        let list = |kind| named_child_of_kind(node, kind).map(named_children);
-        let (Some(vars), Some(exprs)) = (list("variable_list"), list("expression_list")) else {
+    /// `declares` is the binding of the first name when `node` declares locals.
+    fn handle_assignment(&mut self, node: Node<'a>, declares: Option<usize>) -> bool {
+        let vars = variables(node);
+        let Some(exprs) = named_child_of_kind(node, "expression_list").map(named_children) else {
             return false;
         };
+        let declares = |i: usize| declares.map(|first| first + i);
 
         // `local ok, m = pcall(require, "x")`
         if let ([_, var], [expr]) = (&vars[..], &exprs[..]) {
             let module = text(*var, self.source);
             let spec = extract_lua_pcall_require(unwrap_lua_expr(*expr), self.source);
             if let Some(spec) = spec.filter(|_| var.kind() == "identifier" && !module.is_empty()) {
-                self.push_import(module, None, spec, false, true);
+                let binding = declares(1).unwrap_or_else(|| self.binding(module));
+                self.followable.insert(binding);
+                self.push_import(module, binding, None, spec, false);
                 return true;
             }
         }
         if let ([var], [expr]) = (&vars[..], &exprs[..]) {
-            return self.handle_assign_pair(node, *var, *expr);
+            return self.handle_assign_pair(node, *var, *expr, declares(0));
         }
         // Multi-variable assignment: defer each pair as its own event so `require(...)` imports,
         // `function() ... end` definitions and arbitrary calls are ALL handled without dropping
         // siblings or corrupting scopes.
-        if vars.len() > 1 && !exprs.is_empty() {
+        if !exprs.is_empty() {
             let pairs = vars.len().min(exprs.len());
+            // The other names get further results of the last call, or nothing.
+            for (i, &var) in vars.iter().enumerate().skip(pairs) {
+                self.mark_opaque(var, None, declares(i));
+            }
             let extra = exprs[pairs..].iter().rev().map(|&e| Walk::Enter(e));
             self.stack.extend(extra);
             let pair = |i: usize| Walk::Pair {
                 stmt: node,
                 var: vars[i],
                 expr: exprs[i],
+                declares: declares(i),
             };
             self.stack.extend((0..pairs).rev().map(pair));
             return true;
@@ -193,12 +365,40 @@ impl<'a> ExtractCtx<'a> {
         false
     }
 
-    fn handle_assign_pair(&mut self, stmt: Node<'a>, var: Node<'a>, raw_val: Node<'a>) -> bool {
+    /// Notes that `var` may hold `val`, which cannot be followed.
+    fn mark_opaque(&mut self, var: Node<'a>, val: Option<Node<'a>>, declares: Option<usize>) {
+        if let Some(path) = extract_lua_path(var, self.source) {
+            let binding = declares.unwrap_or_else(|| self.binding(&path));
+            let is_unknown = !val.is_some_and(|val| self.is_own_value(val));
+            self.set_opaque(binding, &path, is_unknown);
+            // Other files see `M.f = wrap(M.f)` as well: `M.f` is bound to what no path names.
+            if is_unknown && val.is_some() && path.contains('.') && self.fn_ranges.is_empty() {
+                self.push_import(&path, binding, Some("()"), "", true);
+            }
+        }
+    }
+
+    /// Whether `val` is a function or a table whose fields are visited.
+    fn is_own_value(&self, val: Node<'a>) -> bool {
+        val.kind() == "function_definition"
+            || val.kind() == "table_constructor"
+                && (self.fn_ranges.is_empty() || val.named_child_count() == 0)
+    }
+
+    fn handle_assign_pair(
+        &mut self,
+        stmt: Node<'a>,
+        var: Node<'a>,
+        raw_val: Node<'a>,
+        declares: Option<usize>,
+    ) -> bool {
         let val = unwrap_lua_expr(raw_val);
 
-        // `local mod = require("a.b")` or `local fn = require("a.b").fn`
-        if self.record_require_binding(var, val) {
-            return true;
+        // `local mod = require("a.b")`, `local fn = require("a.b").fn` or `local fn = mod.fn`
+        if var.kind() == "identifier" {
+            if let Some(done) = self.record_binding(text(var, self.source), val, declares) {
+                return done;
+            }
         }
 
         // Table property export by reference: `M.lf = lf`, `M.alias = M.f`, `M.f = impl.f`,
@@ -212,24 +412,24 @@ impl<'a> ExtractCtx<'a> {
                 .map(|f| text(f, self.source))
                 .filter(|f| !f.is_empty());
             if let (Some(owner), Some(field)) = (owner, field) {
-                if self.record_export_ref(&owner, field, val) {
+                let binding = self.binding(&owner);
+                if self.record_export_ref(&owner, binding, field, val) {
                     return true;
                 }
             }
         }
+        if val.kind() != "nil" {
+            self.mark_opaque(var, Some(val), declares);
+        }
 
         match val.kind() {
             // `local f = function() ... end` or `M.foo = function() ... end`
-            "function_definition" => {
-                let is_local = stmt
-                    .parent()
-                    .is_some_and(|p| p.kind() == "variable_declaration");
-                return self.define_fn(stmt, val, var, is_local);
-            }
+            "function_definition" => return self.define_fn(stmt, val, var, declares.is_some()),
             // Top-level table literal: `local M = { foo = function() ... end }`
             "table_constructor" if self.fn_ranges.is_empty() => {
                 if let Some(name) = extract_lua_path(var, self.source) {
-                    self.enter_table(val, name.clone(), name);
+                    let binding = declares.unwrap_or_else(|| self.binding(&name));
+                    self.enter_table(val, name.clone(), binding, name);
                     return true;
                 }
             }
@@ -239,7 +439,7 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn handle_table_field(&mut self, node: Node<'a>) -> bool {
-        let Some(owner) = node
+        let Some((owner, binding)) = node
             .parent()
             .filter(|p| p.kind() == "table_constructor")
             .and_then(|p| self.table_owners.get(&p.id()))
@@ -263,63 +463,90 @@ impl<'a> ExtractCtx<'a> {
             self.push_def(node, val, name, SymbolKind::Method, Some(owner), true);
             self.enter_fn(val, Some(name.to_string()));
         } else if val.kind() == "table_constructor" && self.scopes.len() < MAX_QUALIFIED_SCOPES {
-            self.enter_table(val, format!("{owner}.{name}"), name.to_string());
+            let owner = format!("{owner}.{name}");
+            self.enter_table(val, owner, binding, name.to_string());
         } else {
             // Export by reference inside returned/owned table:
             // `return { a = a }`, `M.n = { r = require("x"), f = require("x").go, g = impl.g }`.
-            return self.record_export_ref(&owner, name, val);
+            if !self.record_export_ref(&owner, binding, name, val) {
+                self.set_opaque(binding, &format!("{owner}.{name}"), true);
+                return false;
+            }
         }
         true
     }
 
     /// Records `owner.field = <val>` as a re-export when `val` names something importable.
-    fn record_export_ref(&mut self, owner: &str, field: &str, val: Node<'a>) -> bool {
-        let target = if let Some(spec) = extract_lua_require(val, self.source) {
-            (None, spec.to_string())
-        } else if let Some((spec, orig)) = extract_lua_require_member(val, self.source) {
-            (Some(orig.to_string()), spec.to_string())
-        } else {
-            let path = match val.kind() {
-                "dot_index_expression" => extract_lua_path(val, self.source),
-                "identifier" => Some(text(val, self.source).to_string()).filter(|p| !p.is_empty()),
-                _ => None,
-            };
-            let Some(path) = path else {
-                return false;
-            };
-            (Some(path), String::new())
+    /// `binding` is the owner's.
+    fn record_export_ref(
+        &mut self,
+        owner: &str,
+        binding: usize,
+        field: &str,
+        val: Node<'a>,
+    ) -> bool {
+        let path = match val.kind() {
+            "dot_index_expression" | "identifier" => extract_lua_path(val, self.source),
+            _ => None,
+        };
+        let (imported_name, source_hint) = match self.require_part(val) {
+            Some((part, spec)) => (part.map(str::to_string), spec),
+            None if path.is_some() => (path, ""),
+            None => return false,
         };
         define_type(&mut self.out.defined_types, "", owner);
-        let (imported_name, source_hint) = target;
+        self.followable.insert(binding);
         let local_name = format!("{owner}.{field}");
         self.push_import(
             &local_name,
+            binding,
             imported_name.as_deref(),
-            &source_hint,
-            true,
+            source_hint,
             true,
         );
         true
     }
 
-    fn record_require_binding(&mut self, var: Node<'a>, val: Node<'a>) -> bool {
-        let name = text(var, self.source);
-        if var.kind() != "identifier" || name.is_empty() {
-            return false;
-        }
-        if let Some(spec) = extract_lua_require(val, self.source) {
-            self.push_import(name, None, spec, false, true);
-        } else if let Some((spec, orig)) = extract_lua_require_member(val, self.source) {
-            self.push_import(name, Some(orig), spec, false, name != orig);
+    /// `require("x")` -> `x`, `require("x").f` -> `f` in `x`.
+    fn require_part(&self, val: Node<'a>) -> Option<(Option<&'a str>, &'a str)> {
+        extract_lua_require(val, self.source)
+            .map(|spec| (None, spec))
+            .or_else(|| {
+                let (spec, part) = extract_lua_require_member(val, self.source)?;
+                Some((Some(part), spec))
+            })
+    }
+
+    /// Binds `name` to the module, or the part of a module or of one of this file's tables, that
+    /// `val` names. `None` when it names none; otherwise whether `val` is fully handled.
+    fn record_binding(
+        &mut self,
+        name: &str,
+        val: Node<'a>,
+        declares: Option<usize>,
+    ) -> Option<bool> {
+        let factory = call_target(val).and_then(|f| extract_lua_require(f, self.source));
+        let part = self.require_part(val);
+        let alias = extract_lua_path(val, self.source);
+        let (part, spec) = if let Some((part, spec)) = part.or(factory.map(|f| (Some("()"), f))) {
+            (part, spec)
         } else {
-            return false;
-        }
-        true
+            let target = self.binding(alias.as_deref()?);
+            self.followable.contains(&target).then_some(())?;
+            (alias.as_deref(), "")
+        };
+        let binding = declares.unwrap_or_else(|| self.binding(name));
+        self.followable.insert(binding);
+        self.push_import(name, binding, part, spec, false);
+        // The arguments of `require("x")(...)` are still to be visited.
+        Some(factory.is_none())
     }
 
     fn handle_return_statement(&mut self, node: Node<'a>) -> bool {
-        // Only record top-level module return (`return M` or `return { ... }`).
-        if !self.fn_ranges.is_empty() {
+        // Only record what the module returns (`return M` or `return { ... }`), or what the
+        // function it returns does (`return function() ... return M end`).
+        let of_factory = matches!(self.fn_ranges[..], [(start, _)] if self.factory == Some(start));
+        if !self.fn_ranges.is_empty() && !of_factory {
             return false;
         }
         let list = named_child_of_kind(node, "expression_list");
@@ -331,39 +558,52 @@ impl<'a> ExtractCtx<'a> {
             "identifier" => {
                 let ident = text(val, self.source);
                 if !ident.is_empty() {
-                    self.push_import("default", Some(ident), "", true, true);
+                    let returned = if of_factory { "default.()" } else { "default" };
+                    self.push_import(returned, 0, Some(ident), "", true);
                 }
             }
-            "table_constructor" => self.enter_table(val, "default".into(), "default".into()),
+            _ if of_factory => {
+                if val.kind() != "nil" {
+                    self.set_opaque(0, "default.()", true);
+                }
+                return false;
+            }
+            "function_definition" => {
+                self.factory = Some(val.start_byte());
+                return false;
+            }
+            "table_constructor" => self.enter_table(val, "default".into(), 0, "default".into()),
             _ => {
                 let Some(spec) = extract_lua_require(val, self.source) else {
                     return false;
                 };
-                self.push_import("default", Some("default"), spec, true, false);
+                self.push_import("default", 0, None, spec, true);
             }
         }
         true
     }
 
-    /// The import is a module import unless a symbol (`imported_name`) is picked out of it.
+    /// Records that `local_name`, whose binding is `binding`, names a module or `imported_name` in
+    /// it; without a `source_hint`, `imported_name` is a path in this file.
     fn push_import(
         &mut self,
         local_name: &str,
+        binding: usize,
         imported_name: Option<&str>,
         source_hint: &str,
         is_reexport: bool,
-        is_aliased: bool,
     ) {
+        let target = match imported_name {
+            Some(path) if source_hint.is_empty() => self.binding(path),
+            _ => 0,
+        };
         self.out.imports.push(RawImport {
             local_name: local_name.to_string(),
             imported_name: imported_name.map(str::to_string),
             source_hint: source_hint.to_string(),
-            kind: match imported_name {
-                Some(_) => ImportKind::Symbol,
-                None => ImportKind::Module,
-            },
             is_reexport,
-            is_aliased,
+            binding,
+            target,
             ..Default::default()
         });
     }
@@ -379,6 +619,11 @@ impl<'a> ExtractCtx<'a> {
         let (name_node, separator) = match func.kind() {
             "identifier" => {
                 let name = text(func, self.source).to_string();
+                // The table may already have, or inherit, what this file defines on it later.
+                let args = call_args(node, self.source, "setmetatable");
+                if let Some(table) = args.and_then(|args| args.named_child(0)) {
+                    self.mark_opaque(table, None, None);
+                }
                 return self.push_call(node, func, None, name, false);
             }
             "dot_index_expression" => (func.child_by_field_name("field"), '.'),
@@ -393,8 +638,10 @@ impl<'a> ExtractCtx<'a> {
         let (qualifier, raw_target) =
             if let Some(spec) = table.and_then(|t| extract_lua_require(t, self.source)) {
                 let synth = format!("__req__:{spec}");
-                if self.seen_synth_reqs.insert(synth.clone()) {
-                    self.push_import(&synth, None, spec, false, true);
+                if !self.visible.contains_key(&synth) {
+                    let binding = self.new_binding();
+                    self.visible.insert(synth.clone(), vec![binding]);
+                    self.push_import(&synth, binding, None, spec, false);
                 }
                 (Some(synth), format!("require(\"{spec}\"){separator}{name}"))
             } else {
@@ -418,14 +665,28 @@ impl<'a> ExtractCtx<'a> {
         if callee_name.is_empty() {
             return;
         }
-        self.out.calls.push(RawCall::new(
+        let binding = match qualifier.as_deref() {
+            Some(inline) if inline.starts_with("__req__:") => self.binding_of(inline),
+            Some(path) => self.binding(path),
+            None if is_method_call => 0,
+            None => self.binding(callee_name),
+        };
+        let call = RawCall::new(
             name_node,
             call.start_byte(),
             callee_name.to_string(),
             qualifier,
             raw_target,
             is_method_call,
-        ));
+        );
+        self.out.calls.push(RawCall { binding, ..call });
+    }
+
+    fn takes_self(&self, func: Node<'a>) -> bool {
+        let field = |name| func.child_by_field_name(name);
+        let first_param = field("parameters").and_then(|params| params.named_child(0));
+        field("name").is_some_and(|name| name.kind() == "method_index_expression")
+            || first_param.is_some_and(|param| text(param, self.source) == "self")
     }
 
     /// `span_node` gives the def's position and signature start, `fn_node` its body and byte range.
@@ -447,6 +708,7 @@ impl<'a> ExtractCtx<'a> {
             lexical_parent_range: self.fn_ranges.last().copied(),
             kind,
             is_exported,
+            takes_self: self.takes_self(fn_node),
             is_main: fn_node.kind() == "function_declaration"
                 && kind == SymbolKind::Function
                 && name == "main"
@@ -507,6 +769,29 @@ fn extract_lua_path(root: Node<'_>, source: &str) -> Option<String> {
     Some(segs.join("."))
 }
 
+/// Whether the declaration `node` starts with `local`.
+fn is_local(node: Node<'_>) -> bool {
+    node.child(0).is_some_and(|c| c.kind() == "local")
+}
+
+/// The variables that an assignment, a `local` without values or a `for` clause sets.
+fn variables(node: Node<'_>) -> Vec<Node<'_>> {
+    let list = named_child_of_kind(node, "variable_list");
+    let mut vars = match list {
+        Some(list) => named_children(list),
+        None if node.kind() == "for_numeric_clause" => node.named_child(0).into_iter().collect(),
+        None => named_children(node),
+    };
+    vars.retain(|var| var.kind() != "attribute");
+    vars
+}
+
+/// What the call `node` calls.
+fn call_target(node: Node<'_>) -> Option<Node<'_>> {
+    let name = node.child_by_field_name("name")?;
+    (node.kind() == "function_call").then(|| unwrap_lua_expr(name))
+}
+
 /// The arguments of `callee(...)` when `node` is a call of the plain identifier `callee`.
 fn call_args<'t>(node: Node<'t>, source: &str, callee: &str) -> Option<Node<'t>> {
     if node.kind() != "function_call" {
@@ -562,4 +847,9 @@ fn strip_lua_quotes(raw: &str) -> &str {
         .strip_prefix("[[")
         .and_then(|s| s.strip_suffix("]]"));
     long.unwrap_or_else(|| strip_quotes(raw, &['"', '\'']))
+}
+
+/// Whether `path` or a table on the way to it may hold a value from outside this file.
+fn is_unknown(opaque: &HashMap<(usize, String), bool>, binding: usize, path: &str) -> bool {
+    path_heads(path).any(|(head, _)| opaque.get(&(binding, head.to_string())) == Some(&true))
 }

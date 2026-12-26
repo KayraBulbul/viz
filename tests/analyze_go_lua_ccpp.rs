@@ -1744,3 +1744,574 @@ fn cpp_calls_of_macro_prefixed_methods_in_local_class_belong_to_the_outer_functi
         assert!(edges.iter().any(|(id, _)| *id == node.id), "{callee} edge");
     }
 }
+
+/// Scans `files` and returns what each call in the Lua file `caller` resolves to, in source order.
+fn lua_callees(files: &[(&str, &str)], caller: &str) -> Vec<(String, Confidence)> {
+    let dir = TempDir::new().expect("temp dir");
+    for (path, source) in files {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+        fs::write(path, source).expect("write file");
+    }
+    let mut edges = scan_no_cache(&dir).edges;
+    edges.retain(|e| e.file == caller);
+    edges.sort_by_key(|e| (e.line, e.col));
+    (edges.into_iter())
+        .map(|e| (e.callee_id, e.confidence))
+        .collect()
+}
+
+fn exact(id: &str) -> (String, Confidence) {
+    (id.to_string(), Confidence::Exact)
+}
+
+fn heuristic(id: &str) -> (String, Confidence) {
+    (id.to_string(), Confidence::Heuristic)
+}
+
+fn external(label: &str) -> (String, Confidence) {
+    (format!("ext::{label}"), Confidence::External)
+}
+
+#[test]
+fn lua_paths_lead_through_requires_and_tables_exported_by_reference() {
+    let files = [
+        (
+            "app/util.lua",
+            "local M, U = {}, {}\nfunction U.go() end\nfunction M.go() end\nM.sub = U\nreturn M\n",
+        ),
+        (
+            "main.lua",
+            r#"require("app.util").go()
+local sub = require("app.util").sub
+sub.go()
+require("else.where").go()
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            exact("app/util.lua::M.go:3"),
+            exact("app/util.lua::U.go:2"),
+            external("require(\"else.where\").go"),
+        ]
+    );
+}
+
+#[test]
+fn lua_require_finds_modules_of_other_plugins() {
+    let module = "local M = {}\nfunction M.go() end\nreturn M\n";
+    let files = [
+        ("a/lua/shared.lua", module),
+        ("b/lua/shared.lua", module),
+        ("b/lua/only_b.lua", module),
+        ("b/lua/deep/lua/json.lua", module),
+        (
+            "a/plugin/a.lua",
+            "require('shared').go()\nrequire('only_b').go()\nrequire('json').go()\nrequire('deep.lua.json').go()\n",
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "a/plugin/a.lua"),
+        [
+            exact("a/lua/shared.lua::M.go:2"),
+            exact("b/lua/only_b.lua::M.go:2"),
+            external("require(\"json\").go"),
+            exact("b/lua/deep/lua/json.lua::M.go:2"),
+        ]
+    );
+}
+
+#[test]
+fn lua_locals_alias_fields_of_required_modules_and_own_tables() {
+    let files = [
+        (
+            "t.lua",
+            "local M = { sub = {} }\nfunction M.eq() end\nfunction M.sub.ok() end\nreturn M\n",
+        ),
+        (
+            "n.lua",
+            "local M = {}\nfunction M.clear() end\nreturn function(opts)\n  return M\nend\n",
+        ),
+        // Reachable from nowhere else, so never the target of `eq` below.
+        ("other.lua", "local function eq() end\neq()\n"),
+        (
+            "spec.lua",
+            r#"local t = require("t")
+local n = require("n")()
+local eq, ok = t.eq, t.sub.ok
+local direct = require("t").eq
+local sub = t.sub
+local clear = n.clear
+eq()
+ok()
+direct()
+sub.ok()
+clear()
+local M = {}
+function M.own() end
+local own = M.own
+own()
+local gone = t.gone
+gone()
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "spec.lua"),
+        [
+            exact("t.lua::M.eq:2"),
+            exact("t.lua::M.sub.ok:3"),
+            exact("t.lua::M.eq:2"),
+            exact("t.lua::M.sub.ok:3"),
+            exact("n.lua::M.clear:2"),
+            exact("spec.lua::M.own:13"),
+            external("gone"),
+        ]
+    );
+}
+
+#[test]
+fn lua_names_are_bound_per_block() {
+    let files = [
+        ("t.lua", "local M = {}\nfunction M.eq() end\nreturn M\n"),
+        ("u.lua", "local M = {}\nfunction M.eq() end\nreturn M\n"),
+        (
+            "main.lua",
+            r#"local t = require("t")
+local eq = t.eq
+local function param(eq) eq() end
+for _, eq in ipairs({}) do eq() end
+for eq = 1, 2 do eq() end
+local function other_local() local eq = make() eq() end
+local function rebound()
+  local ok, t = pcall(require, "u")
+  local eq = t.eq
+  eq()
+end
+local function missing() local ok, t = pcall(require, "not.here") t.eq() end
+repeat local eq = require("u").eq until eq()
+do local t = require("u") t.eq() end
+local t = t
+t.eq()
+eq()
+local self = require("t")
+local M = {}
+function M:method() local eq = self.eq eq() end
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            external("eq"),
+            external("ipairs"),
+            external("eq"),
+            external("eq"),
+            external("make"),
+            external("eq"),
+            exact("u.lua::M.eq:2"),
+            external("t.eq"),
+            exact("u.lua::M.eq:2"),
+            exact("u.lua::M.eq:2"),
+            exact("t.lua::M.eq:2"),
+            exact("t.lua::M.eq:2"),
+            external("eq"),
+        ]
+    );
+}
+
+#[test]
+fn lua_names_that_may_hold_something_else_are_guesses() {
+    let files = [
+        ("t.lua", "local M = {}\nfunction M.eq() end\nreturn M\n"),
+        ("u.lua", "local M = {}\nfunction M.eq() end\nreturn M\n"),
+        (
+            "main.lua",
+            r#"local either
+if x then either = require("t") else either = require("u") end
+local eq = either.eq
+eq()
+local A, B = {}, {}
+function A.find() end
+function B.find() end
+local class = (x and A) or B
+class.find()
+class = B
+class.find()
+local maybe = nil
+maybe = require("t")
+maybe.eq()
+local gone = require("not.here")
+if x then gone = require("t") end
+gone.eq()
+require("fallback").clear()
+"#,
+        ),
+        (
+            "fallback.lua",
+            r#"local has, clear = pcall(require, "table.clear")
+if not has then clear = function() end end
+return { clear = clear }
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            heuristic("t.lua::M.eq:2"),
+            heuristic("u.lua::M.eq:2"),
+            heuristic("main.lua::B.find:7"),
+            heuristic("main.lua::B.find:7"),
+            exact("t.lua::M.eq:2"),
+            heuristic("t.lua::M.eq:2"),
+            heuristic("fallback.lua::clear:2"),
+        ]
+    );
+}
+
+/// Checks what each `main.lua` calls, next to a module `t` with a function `f`.
+fn assert_lua_calls(cases: &[(&str, &[(String, Confidence)])]) {
+    let module = "local M = {}\nfunction M.f() end\nreturn M\n";
+    for (source, expected) in cases {
+        let callees = lua_callees(&[("t.lua", module), ("main.lua", source)], "main.lua");
+        assert_eq!(callees, *expected, "{source}");
+    }
+}
+
+#[test]
+fn lua_saved_functions_that_the_file_also_sets_are_guesses() {
+    let original = || heuristic("t.lua::M.f:2");
+    assert_lua_calls(&[
+        // The override calls the original.
+        (
+            "local t = require('t')\nlocal f = t.f\nt.f = function() f() end\n",
+            &[heuristic("main.lua::t.f:3"), original()],
+        ),
+        (
+            "local t = require('t')\nlocal M = {}\nM.keep = t.f\nt.f = function() M.keep() end\n",
+            &[heuristic("main.lua::t.f:4"), original()],
+        ),
+        // Saved by a function that runs before the override further down.
+        (
+            "local t = require('t')\nlocal f\nlocal function init() f = t.f end\nt.f = function() f() end\n",
+            &[heuristic("main.lua::t.f:4"), original()],
+        ),
+        // Read again after the override.
+        (
+            "local t = require('t')\nlocal f = t.f\nt.f = function() end\nf = t.f\nf()\n",
+            &[heuristic("main.lua::t.f:3"), original()],
+        ),
+        // Overridden on a condition, or by a function that may not have run.
+        (
+            "local t = require('t')\nif X then t.f = function() end end\nlocal f = t.f\nf()\n",
+            &[heuristic("main.lua::t.f:2"), original()],
+        ),
+        (
+            "local t = require('t')\nfunction X() t.f = function() end end\nlocal f = t.f\nf()\n",
+            &[heuristic("main.lua::X.t.f:2"), original()],
+        ),
+        // The original is not in the project.
+        (
+            "local f = vim.f\nvim.f = function() f() end\n",
+            &[external("f")],
+        ),
+        (
+            "local M = {}\nM.f = vim.f\nvim.f = function() M.f() end\n",
+            &[heuristic("main.lua::vim.f:3")],
+        ),
+        (
+            "local M = {}\nM.sub = X.sub()\nlocal sub = M.sub\nM.sub = { f = function() sub.f() end }\n",
+            &[external(".sub"), heuristic("main.lua::M.sub.f:4")],
+        ),
+        (
+            "local t = require('t')\nt.f = X(t.f)\nlocal f = t.f\nf()\n",
+            &[external("X"), original()],
+        ),
+        // The original is inherited.
+        (
+            "local M = {}\nsetmetatable(M, { __index = X })\nlocal f = M.f\nfunction M.f() f() end\n",
+            &[external("setmetatable"), heuristic("main.lua::M.f:4")],
+        ),
+        // Set twice to the same function.
+        (
+            "local t = require('t')\nlocal f = t.f\nf = t.f\nf()\n",
+            &[exact("t.lua::M.f:2")],
+        ),
+        // Nothing but this file sets `M.f`.
+        (
+            "local M = {}\nlocal alias = M\nfunction M.f() end\nlocal f = M.f\nf()\nalias.f()\n",
+            &[exact("main.lua::M.f:3"), exact("main.lua::M.f:3")],
+        ),
+    ]);
+}
+
+#[test]
+fn lua_calls_of_what_the_file_sets_and_binds_are_guesses() {
+    let original = || heuristic("t.lua::M.f:2");
+    assert_lua_calls(&[
+        (
+            "local t = require('t')\nif X then t.f = function() end end\nt.f()\n",
+            &[heuristic("main.lua::t.f:2"), original()],
+        ),
+        (
+            "local function f() end\nf = require('t').f\nf()\n",
+            &[heuristic("main.lua::f:1"), original()],
+        ),
+        (
+            "local t = require('t')\nt.f = X(t.f)\nt.f()\n",
+            &[external("X"), original()],
+        ),
+        (
+            "local t = require('t')\nt.f = vim.f\nt.f()\n",
+            &[original()],
+        ),
+        (
+            "local gone = require('gone')\ngone.f = function() end\ngone.f()\n",
+            &[exact("main.lua::gone.f:2")],
+        ),
+        (
+            "local gone = require('gone')\nfunction gone.f() end\ngone.f = vim.f\ngone.f()\n",
+            &[heuristic("main.lua::gone.f:2")],
+        ),
+    ]);
+}
+
+#[test]
+fn lua_functions_added_to_a_required_module_are_exact() {
+    let files = [
+        ("t.lua", "local M = {}\nfunction M.f() end\nreturn M\n"),
+        (
+            "more.lua",
+            "local t = require('t')\nlocal function g() end\nt.g = g\nreturn t\n",
+        ),
+        (
+            "main.lua",
+            "local more = require('more')\nmore.g()\nmore.f()\n",
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [exact("more.lua::g:2"), exact("t.lua::M.f:2")]
+    );
+}
+
+#[test]
+fn lua_functions_that_may_be_replaced_later_are_guesses() {
+    let files = [
+        ("t.lua", "local M = {}\nfor k, v in pairs(X) do M[k] = v end\nreturn M\n"),
+        (
+            "main.lua",
+            "local t = require('t')\nlocal old = t.f\nlocal function new() old() end\nt.f()\nt.f = new\nreturn t\n",
+        ),
+        ("other.lua", "require('main').f()\n"),
+    ];
+    let guess = || heuristic("main.lua::new:3");
+    assert_eq!(lua_callees(&files, "main.lua"), [guess(), guess()]);
+    assert_eq!(lua_callees(&files, "other.lua"), [exact("main.lua::new:3")]);
+}
+
+#[test]
+fn lua_functions_a_module_wraps_are_guesses() {
+    let files = [
+        (
+            "t.lua",
+            "local M = {}\nfunction M.f() end\nfunction M.g() end\nreturn M\n",
+        ),
+        ("w.lua", "local M = require('t')\nM.f = X(M.f)\nreturn M\n"),
+        (
+            "main.lua",
+            "local w = require('w')\nw.f()\nlocal f = w.f\nf()\nw.g()\n",
+        ),
+    ];
+    let original = || heuristic("t.lua::M.f:2");
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [original(), original(), exact("t.lua::M.g:3")]
+    );
+}
+
+#[test]
+fn lua_functions_added_to_a_missing_module_are_exact_in_other_files() {
+    let files = [
+        (
+            "helpers.lua",
+            "local M = require('gone')\nfunction M.edit() end\nfunction M.wrapped() end\nM.wrapped = X(M.wrapped)\nreturn M\n",
+        ),
+        ("main.lua", "local h = require('helpers')\nh.edit()\nh.wrapped()\n"),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            exact("helpers.lua::M.edit:2"),
+            heuristic("helpers.lua::M.wrapped:3"),
+        ]
+    );
+}
+
+#[test]
+fn lua_functions_added_to_a_table_of_unknown_origin_are_exact_in_other_files() {
+    let files = [
+        (
+            "c.lua",
+            "local M = {}\nM.sub = M.sub or {}\nfunction M.sub.f() end\nreturn M\n",
+        ),
+        ("main.lua", "local c = require('c')\nc.sub.f()\n"),
+    ];
+    assert_eq!(lua_callees(&files, "main.lua"), [exact("c.lua::M.sub.f:3")]);
+}
+
+#[test]
+fn lua_guesses_list_every_definition_up_to_the_limit() {
+    let module = format!(
+        "local M = {{}}\n{}return M\n",
+        "function M.f() end\n".repeat(8)
+    );
+    let files = [
+        ("t.lua", module.as_str()),
+        ("main.lua", "local f = require('t').f\nf()\n"),
+    ];
+    let expected: Vec<_> = (2..10)
+        .map(|line| heuristic(&format!("t.lua::M.f:{line}")))
+        .collect();
+    assert_eq!(lua_callees(&files, "main.lua"), expected);
+}
+
+#[test]
+fn lua_module_functions_with_several_returns_are_guesses() {
+    let module = |early: &str| {
+        format!("return function()\n  if X then return {early} end\n  local M = {{}}\n  function M.f() end\n  return M\nend\n")
+    };
+    for (early, expected) in [
+        ("nil", exact("n.lua::M.f:4")),
+        ("{ f = X }", heuristic("n.lua::M.f:4")),
+        ("X", heuristic("n.lua::M.f:4")),
+    ] {
+        let files = [
+            ("n.lua", module(early)),
+            ("main.lua", "local n = require('n')()\nn.f()\n".into()),
+        ];
+        let files = files
+            .each_ref()
+            .map(|(path, source)| (*path, source.as_str()));
+        assert_eq!(lua_callees(&files, "main.lua"), [expected], "{early}");
+    }
+}
+
+#[test]
+fn lua_names_match_only_what_the_calling_file_can_reach() {
+    let files = [
+        (
+            "defs.lua",
+            r#"local function hidden() end
+local assigned = function() end
+local forward
+function forward() end
+function shared() end
+local M = {}
+function M.go() end
+Global = {}
+function Global.run() end
+"#,
+        ),
+        ("more.lua", "Other = {}\nfunction Other.run() end\n"),
+        (
+            "main.lua",
+            r#"hidden()
+assigned()
+forward()
+shared()
+Global.run()
+local M = {}
+M.run()
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            external("hidden"),
+            external("assigned"),
+            external("forward"),
+            heuristic("defs.lua::shared:5"),
+            heuristic("defs.lua::Global.run:9"),
+            // Not `defs.lua`'s `M`, so only the method name is left to go by.
+            heuristic("defs.lua::Global.run:9"),
+            heuristic("more.lua::Other.run:2"),
+        ]
+    );
+}
+
+#[test]
+fn lua_common_method_names_match_a_table_called_like_the_receiver() {
+    let common: String = (0..9)
+        .map(|i| format!("function T{i}.stop() end\n"))
+        .collect();
+    let files = [
+        ("common.lua", common.as_str()),
+        ("win.lua", "local M = { win = {} }\nfunction M.win.stop() end\nreturn M\n"),
+        (
+            "spinner.lua",
+            "return function(spinner)\n  spinner.stop = function() end\nend\n",
+        ),
+        (
+            "main.lua",
+            "local spinner, timer = ...\nspinner:stop()\ntimer:stop()\nlocal M = {}\nM.win:stop()\n",
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            heuristic("spinner.lua::spinner.stop:2"),
+            external(".stop"),
+            // This file's `M` is not the one in `win.lua`.
+            external(".stop"),
+        ]
+    );
+}
+
+#[test]
+fn lua_method_guesses_skip_string_methods_and_prefer_functions_taking_self() {
+    let files = [
+        (
+            "defs.lua",
+            r#"local M = {}
+function M.format(opts) end
+function M:gsub() end
+function M.expect(text) end
+local Screen = {}
+function Screen:expect() end
+function Screen.resize(self) end
+local function patch(screen)
+  function screen.expect(self) end
+end
+function M.find() end
+return M
+"#,
+        ),
+        (
+            "main.lua",
+            r#"local s, screen = ...
+("%s"):format(s)
+s:gsub("a", "b")
+screen:expect()
+screen:resize()
+s.find()
+function screen:own() self:gsub() end
+"#,
+        ),
+    ];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            external(".format"),
+            external(".gsub"),
+            heuristic("defs.lua::Screen.expect:6"),
+            heuristic("defs.lua::Screen.resize:7"),
+            heuristic("defs.lua::M.find:11"),
+            // `self` is an object, so this may be inherited.
+            heuristic("defs.lua::M.gsub:3"),
+        ]
+    );
+}

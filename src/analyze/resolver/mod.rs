@@ -62,6 +62,7 @@ struct IndexedNode {
     is_export_only: bool,
     inner_self_name: Option<String>,
     in_anon_wrapper: bool,
+    takes_self: bool,
     is_main: bool,
     start_byte: usize,
     end_byte: usize,
@@ -79,6 +80,7 @@ impl IndexedNode {
     }
 }
 
+#[derive(Clone)]
 enum ImportLookup {
     Matched(Vec<(usize, Confidence)>),
     ExternalImport,
@@ -104,6 +106,8 @@ struct FileIndex<'a> {
     self_named: Vec<usize>,
     /// The containers (classes, types) that own at least one definition.
     containers: HashSet<&'a str>,
+    /// What a Lua file binds by reference: binding and path -> imports.
+    lua_bindings: HashMap<(usize, &'a str), Vec<&'a RawImport>>,
 }
 
 impl<'a> FileIndex<'a> {
@@ -119,10 +123,21 @@ impl<'a> FileIndex<'a> {
             .iter()
             .filter_map(|&i| indexed[i].container.as_deref())
             .collect();
+        let mut lua_bindings: HashMap<_, Vec<_>> = HashMap::new();
+        if file.language.family() == LanguageFamily::Lua {
+            for imp in &file.imports {
+                let key = (imp.binding, imp.local_name.as_str());
+                let bound = lua_bindings.entry(key).or_default();
+                if bound.last() != Some(&imp) {
+                    bound.push(imp);
+                }
+            }
+        }
         FileIndex {
             names,
             self_named,
             containers,
+            lua_bindings,
         }
     }
 }
@@ -158,6 +173,13 @@ impl PathIndexes {
             let path = file.path.as_str();
             let family = file.language.family();
             let norm_mod = normalize_module_path(path, family);
+            if family == LanguageFamily::Lua {
+                // The first `lua/` is the plugin's; a deeper one is part of the module's name.
+                if let Some((_, spec)) = format!("/{norm_mod}").split_once("/lua/") {
+                    let key = (family, join_slash(OTHER_LUA_DIRS, spec));
+                    ix.by_module_path.entry(key).or_default().push(file_idx);
+                }
+            }
             if family == LanguageFamily::Rust {
                 let leaf = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
                 ix.rust_module_names.insert(leaf(strip_extension(path)));
@@ -335,6 +357,7 @@ impl DefIndexes {
                     is_export_only: def.is_export_only,
                     inner_self_name: def.inner_self_name.clone(),
                     in_anon_wrapper: def.in_anon_wrapper,
+                    takes_self: def.takes_self,
                     is_main: def.is_main,
                     start_byte: def.start_byte,
                     end_byte: def.end_byte,
@@ -413,6 +436,7 @@ impl DefIndexes {
                 is_export_only: false,
                 inner_self_name: None,
                 in_anon_wrapper: false,
+                takes_self: false,
                 // A script's top level is where it starts; elsewhere initializers only run
                 // before the real `main`, which must stay the first entry point.
                 is_main: matches!(
@@ -483,8 +507,8 @@ fn declared_namespaces(file: &ExtractedFile) -> impl Iterator<Item = &str> {
     types_in(file, "__ns__")
 }
 
-/// Whether `file` declares the Odin procedure `name` visible to that file only; the extractor
-/// stores these in `defined_types` under a reserved key.
+/// Whether `file` declares the Odin procedure or Lua local `name` visible to that file only; the
+/// extractors store these in `defined_types` under a reserved key.
 fn declares_file_private(file: &ExtractedFile, name: &str) -> bool {
     declares_type_in(file, FILE_PRIVATE, name)
 }
@@ -655,6 +679,7 @@ pub fn resolve_graph(
         rust_path_attr_names: &rust_path_attr_names,
         rust_memos: &rust_memos,
         external_import_cache: RefCell::new(HashMap::new()),
+        lua_lookups: RefCell::default(),
     };
     let workers: Vec<Mutex<ResolverCtx>> = (0..rayon::current_num_threads().max(1))
         .map(|_| Mutex::new(make_ctx()))
@@ -781,6 +806,8 @@ struct ResolverCtx<'a> {
     rust_memos: &'a RustMemos,
     /// Memoizes `(file_idx, scope, sym) -> bool` for `scope_has_external_named_import` at depth 0.
     external_import_cache: RefCell<HashMap<VisitKey, bool>>,
+    /// Memoizes what a dotted path called in a Lua file resolves to through its imports.
+    lua_lookups: RefCell<HashMap<(usize, usize, String), ImportLookup>>,
 }
 
 impl<'a> ResolverCtx<'a> {
@@ -879,10 +906,16 @@ impl<'a> ResolverCtx<'a> {
         files.map_or(&[], Vec::as_slice)
     }
 
-    /// C/C++ project-wide candidates are visible only through headers or from the same file.
+    /// Project-wide candidates must be reachable from the call: C/C++ ones through headers, Lua
+    /// ones without being a local of another file or of a function.
     fn visible_from(&self, i: usize, site: &CallSite) -> bool {
         let info = &self.indexed[i];
-        site.family != LanguageFamily::CCpp || info.is_exported || info.file_path == site.file.path
+        info.file_idx == site.file_idx
+            || match site.family {
+                LanguageFamily::CCpp => info.is_exported,
+                LanguageFamily::Lua => info.is_exported && info.lexical_parent_range.is_none(),
+                _ => true,
+            }
     }
 
     /// Resolves one call through the language-independent ladder: receiver rules, explicit
@@ -890,7 +923,7 @@ impl<'a> ResolverCtx<'a> {
     fn resolve_call(&self, site: &CallSite) -> Resolution {
         self.resolve_receiver_call(site)
             .or_else(|| self.resolve_explicit_path(site))
-            .or_else(|| self.resolve_in_same_file(site))
+            .or_else(|| self.or_lua_bindings(site, self.resolve_in_same_file(site)?))
             .or_else(|| import_resolution(self.resolve_via_imports(site)))
             .or_else(|| is_builtin_call(site).then(external_import))
             .or_else(|| self.resolve_rust_unimported_path(site))
@@ -1079,6 +1112,9 @@ impl<'a> ResolverCtx<'a> {
         let (call, family) = (site.call, site.family);
         let name = call.callee_name.as_str();
         let plain = !qual.contains("::") && !qual.contains('.');
+        if family == LanguageFamily::Lua && is_own_lua_table(site.file, qual) {
+            return Vec::new();
+        }
         let mut hits: Vec<usize> = Vec::new();
         if plain {
             for sep in ["::", "."] {
@@ -1110,7 +1146,11 @@ impl<'a> ResolverCtx<'a> {
             .named(site.family, &site.call.callee_name)
             .iter()
             .copied();
-        capped_heuristic(named.filter(|&i| self.indexed[i].kind == SymbolKind::Method))
+        let hits = capped_heuristic(named.filter(|&i| self.indexed[i].kind == SymbolKind::Method));
+        if site.family == LanguageFamily::Lua {
+            return self.likely_lua_methods(site, hits);
+        }
+        hits
     }
 
     fn resolve_self_call(&self, site: &CallSite) -> Vec<(usize, Confidence)> {
@@ -1509,12 +1549,6 @@ impl<'a> ResolverCtx<'a> {
             .collect();
         if !direct.is_empty() {
             return direct;
-        }
-        if family == LanguageFamily::Lua {
-            let aliased = self.lua_local_aliases(file_idx, qual, callee_name);
-            if !aliased.is_empty() {
-                return aliased;
-            }
         }
         let inheriting = matches!(family, LanguageFamily::Python | LanguageFamily::JsTs);
         if inheriting && self.file_has_class(file_idx, qual) {
