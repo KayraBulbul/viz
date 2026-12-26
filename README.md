@@ -12,6 +12,8 @@
 
 ![The viz call tree for its own main function, with a source preview beside it](assets/screenshot.png)
 
+[Watch the 50-second trailer](https://www.youtube.com/watch?v=Dysj2LvUifI)
+
 viz has two parts:
 
 - A **Rust CLI** that scans a project with Tree-sitter and prints its call graph as JSON.
