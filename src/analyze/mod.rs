@@ -11,6 +11,7 @@ pub mod rust;
 use crate::schema::{Edge, FileInfo, Language, LanguageFamily, Node, SymbolKind};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -228,14 +229,17 @@ pub fn analyze_files(
     files: &[FileInfo],
     rust_ws: &RustWorkspaceInfo,
 ) -> (Vec<Node>, Vec<Edge>, Vec<String>, bool) {
-    // Parallel collection keeps file order, so warnings print sorted by path.
-    let results: Vec<_> = files
-        .par_iter()
-        .map(|file| parse_single_file(root, file))
+    // Largest files first, so that a huge one does not start late and finish long after the rest.
+    let mut by_size: Vec<_> = files.iter().collect();
+    by_size.sort_unstable_by_key(|file| Reverse(file.size));
+    let results: BTreeMap<_, _> = by_size
+        .into_iter()
+        .par_bridge()
+        .map(|file| (&file.path, parse_single_file(root, file)))
         .collect();
     let mut complete = true;
     let mut extracted = Vec::with_capacity(results.len());
-    for result in results {
+    for result in results.into_values() {
         match result {
             Ok(file) => extracted.push(file),
             Err((transient, msg)) => {
@@ -245,7 +249,6 @@ pub fn analyze_files(
         }
     }
 
-    extracted.sort_by(|a, b| a.path.cmp(&b.path));
     let (nodes, edges, entry_points) = resolver::resolve_graph(&extracted, rust_ws);
     std::mem::forget(extracted);
     (nodes, edges, entry_points, complete)
