@@ -23,6 +23,16 @@ const IMPLICIT_USINGS: [&str; 9] = [
     "System.Linq",
 ];
 
+/// The keywords for types of the framework.
+#[rustfmt::skip]
+const ALIASES: [(&str, &str); 17] = [
+    ("bool", "Boolean"), ("byte", "Byte"), ("char", "Char"), ("decimal", "Decimal"),
+    ("double", "Double"), ("float", "Single"), ("int", "Int32"), ("long", "Int64"),
+    ("nint", "IntPtr"), ("nuint", "UIntPtr"), ("object", "Object"), ("sbyte", "SByte"),
+    ("short", "Int16"), ("string", "String"), ("uint", "UInt32"), ("ulong", "UInt64"),
+    ("ushort", "UInt16"),
+];
+
 /// The C# types of the project. A type is known by its full name (``Ns.Outer.Inner`1``),
 /// whatever number of files its `partial` declarations are in.
 pub(super) struct CsharpTypes<'a> {
@@ -33,6 +43,8 @@ pub(super) struct CsharpTypes<'a> {
     simple_names: HashSet<&'a str>,
     interfaces: HashSet<&'a str>,
     value_types: HashSet<&'a str>,
+    /// The types that define conversions, to or from which other types may fit.
+    convertible: HashSet<&'a str>,
     /// Every `global using` with the directory that it is for.
     global_usings: Vec<(&'a str, &'a RawImport)>,
     bases: HashMap<&'a str, Vec<&'a str>>,
@@ -60,6 +72,29 @@ struct Type<'a> {
     guess: bool,
 }
 
+impl<'a> Type<'a> {
+    /// Its simple name, `string` for `System.String`.
+    fn name(&self) -> &'a str {
+        let name = last_segment(self.head);
+        let mut aliases = ALIASES.iter().filter(|_| self.full.is_none());
+        aliases
+            .find(|(_, full)| *full == name)
+            .map_or(name, |(alias, _)| alias)
+    }
+}
+
+/// How well an argument goes with a parameter, worst first.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Fit {
+    No,
+    Unknown,
+    /// Anything goes with `object`.
+    Object,
+    /// A base type, or a type parameter.
+    Loose,
+    Same,
+}
+
 impl<'a> CsharpTypes<'a> {
     pub(super) fn build(
         files: &'a [ExtractedFile],
@@ -71,6 +106,7 @@ impl<'a> CsharpTypes<'a> {
             simple_names: declared.keys().map(|full| last_segment(full)).collect(),
             interfaces: HashSet::new(),
             value_types: HashSet::new(),
+            convertible: HashSet::new(),
             global_usings: Vec::new(),
             bases: HashMap::new(),
         };
@@ -81,6 +117,12 @@ impl<'a> CsharpTypes<'a> {
             types.global_usings.extend(global);
             types.interfaces.extend(types_in(file, INTERFACES));
             types.value_types.extend(types_in(file, VALUE_TYPES));
+            let conversions = file.defs.iter().filter(|def| {
+                let ty = def.name.strip_prefix("operator ");
+                ty.is_some_and(|ty| ty.starts_with(char::is_alphabetic))
+            });
+            let conversions = conversions.filter_map(|def| def.container.as_deref());
+            types.convertible.extend(conversions);
         }
         let bases_of = |(full, in_files): (&'a String, &'a Vec<usize>)| {
             let mut bases: Vec<&str> = Vec::new();
@@ -302,6 +344,46 @@ impl<'a> CsharpTypes<'a> {
             Some(Type { guess, ..next })
         })
     }
+
+    /// How well an argument of type `arg` goes with a parameter of type `param`.
+    fn fit(&self, arg: Option<Type<'a>>, param: Written<'a>) -> Fit {
+        let Some(arg) = arg else {
+            return Fit::Unknown;
+        };
+        // A type parameter becomes the type of the argument.
+        let Some(param) = self.read(param) else {
+            return Fit::Loose;
+        };
+        let (given, wanted) = (arg.name(), param.name());
+        let element = |ty: Type<'a>| ty.arg.map(|arg| arg.text);
+        let converts = |full: Option<&str>| full.is_some_and(|f| self.convertible.contains(f));
+        let is_value = is_value(given) || arg.full.is_some_and(|f| self.value_types.contains(f));
+        // Even a nullable value converts to these.
+        let boxes = match param.full {
+            Some(full) => self.interfaces.contains(full),
+            None => matches!(wanted, "Enum" | "ValueType"),
+        };
+        let same_null = arg.nullable == param.nullable || !is_value;
+        let fit = match (arg.full, param.full) {
+            _ if wanted == "object" && given != wanted => Fit::Object,
+            _ if given.is_empty() => Fit::Unknown,
+            _ if arg.nullable && !param.nullable && is_value && !boxes => Fit::No,
+            (Some(a), Some(b)) if a == b && same_null => Fit::Same,
+            (Some(a), Some(b)) if self.with_bases(a).contains(&b) => Fit::Loose,
+            _ if converts(arg.full) || converts(param.full) => Fit::Unknown,
+            (_, Some(_)) => Fit::No,
+            (None, None) if given == wanted && element(arg) != element(param) => Fit::Unknown,
+            (None, None) if given == wanted && same_null => Fit::Same,
+            (None, None) if given == wanted => Fit::Loose,
+            _ if is_keyword(wanted) && !(is_number(given) && is_number(wanted)) => Fit::No,
+            _ => Fit::Unknown,
+        };
+        if fit == Fit::No && arg.guess {
+            Fit::Unknown
+        } else {
+            fit
+        }
+    }
 }
 
 /// A call and where it is.
@@ -390,14 +472,20 @@ impl<'a> ResolverCtx<'a> {
         methods: impl Iterator<Item = (&'a str, &'a str)>,
         call: Call<'a>,
     ) -> Vec<(usize, Confidence)> {
+        let mut unfit = Vec::new();
         for (ty, name) in methods {
             let hits = self.methods_named(CSHARP, ty, name).iter().copied();
             let hits: Vec<usize> = hits.filter(|&i| self.takes(i, call)).collect();
-            if !hits.is_empty() {
-                return tag_matches(self.nearest(&hits, call), Confidence::Exact);
+            let best = self.best_overloads(&hits, call);
+            if !best.is_empty() {
+                return tag_matches(best, Confidence::Exact);
+            }
+            if unfit.is_empty() {
+                unfit = hits;
             }
         }
-        Vec::new()
+        // The arguments may convert in some way that is not known here.
+        tag_matches(self.nearest(&unfit, call), Confidence::Heuristic)
     }
 
     /// Drops the copies of a method that other projects have in a type of the same name.
@@ -440,8 +528,64 @@ impl<'a> ResolverCtx<'a> {
         })
     }
 
+    /// Those of `hits` that can take the arguments going by their types, as far as those are
+    /// known, and how well each argument fits.
+    fn fitting(&self, hits: &[usize], call: Call<'a>) -> Vec<(usize, Vec<Fit>)> {
+        if hits.is_empty() {
+            return Vec::new();
+        }
+        let args = call.csharp.args.iter();
+        let args = args.map(|arg| self.csharp.type_of(arg, call.at));
+        let args: Vec<_> = args.collect();
+        let fits = self.nearest(hits, call).into_iter().map(|i| {
+            let fit = |(k, arg): (usize, &Option<Type<'a>>)| {
+                let param = self.csharp_param(i, k);
+                param.map_or(Fit::Unknown, |param| self.csharp.fit(*arg, param))
+            };
+            (i, args.iter().enumerate().map(fit).collect())
+        });
+        fits.filter(|(_, fits): &(_, Vec<Fit>)| !fits.contains(&Fit::No))
+            .collect()
+    }
+
+    /// Drops the overloads that the compiler would not choose: another one is as good for every
+    /// argument, and better for one or free of optional parameters.
+    fn best_overloads(&self, hits: &[usize], call: Call<'a>) -> Vec<usize> {
+        let fitting = self.fitting(hits, call);
+        let param = |i: usize, k: usize| self.csharp_param(i, k).map(|param| param.text);
+        let is_plain = |def: &CsharpDef| def.args.0 == def.args.1 && !call.csharp.has_names;
+        let beats = |(a, fits): &(usize, Vec<Fit>), (b, others): &(usize, Vec<Fit>)| {
+            let (Some(def), Some(other)) = (self.csharp_def(*a), self.csharp_def(*b)) else {
+                return false;
+            };
+            let mut better = is_plain(def) && !is_plain(other);
+            let mut pairs = fits.iter().zip(others).enumerate();
+            let as_good = pairs.all(|(k, (fit, other))| {
+                better |= fit > other;
+                *fit == Fit::Same
+                    || (*fit, *other) == (Fit::Loose, Fit::Object)
+                    || param(*a, k) == param(*b, k)
+            });
+            as_good && better
+        };
+        let best = fitting
+            .iter()
+            .filter(|a| !fitting.iter().any(|b| beats(b, a)));
+        best.map(|&(i, _)| i).collect()
+    }
+
     fn csharp_def(&self, i: usize) -> Option<&'a CsharpDef> {
         self.indexed[i].csharp.as_ref()
+    }
+
+    /// The type of the `k`th parameter of the method `i`.
+    fn csharp_param(&self, i: usize, k: usize) -> Option<Written<'a>> {
+        let info = &self.indexed[i];
+        Some(Written {
+            text: self.csharp_def(i)?.params.get(k)?,
+            file: info.file_idx,
+            scope: info.container.as_deref().unwrap_or(""),
+        })
     }
 
     fn csharp_constructors(&self, path: &'a Path, call: Call<'a>) -> Vec<(usize, Confidence)> {
@@ -540,4 +684,20 @@ fn is_type_parameter(head: &str) -> bool {
     rest.is_some_and(|rest| {
         rest.starts_with(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit())
     })
+}
+
+/// `int`, `string` and the like: C# has no other lowercase types.
+fn is_keyword(head: &str) -> bool {
+    head.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
+fn is_number(head: &str) -> bool {
+    is_keyword(head) && !matches!(head, "string" | "bool" | "object")
+}
+
+/// Common types whose `T?` does not convert to `T`.
+#[rustfmt::skip]
+fn is_value(head: &str) -> bool {
+    is_number(head) || matches!(head,
+        "bool" | "DateOnly" | "DateTime" | "DateTimeOffset" | "Guid" | "TimeOnly" | "TimeSpan")
 }

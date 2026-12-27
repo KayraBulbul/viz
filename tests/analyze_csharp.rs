@@ -1085,6 +1085,78 @@ public class NameRepo : Repo<string>
 }
 
 #[test]
+fn overloads_are_narrowed_by_argument_types() {
+    let (_dir, graph) = scan(&[(
+        "Log.cs",
+        r#"using System;
+namespace App;
+
+public class Animal { }
+public class Dog : Animal { }
+public class Text { public static implicit operator Text(string text) => new Text(); }
+
+public class Log
+{
+    public void Write(object value) { }
+    public void Write(string value) { }
+    public void Write(int value) { }
+    public void Write(int? value) { }
+    public void Write(Animal value) { }
+
+    public void Feed(Animal value) { }
+    public void Feed(Text value) { }
+
+    public void Same(object a, object b) { }
+    public void Same<T>(T a, T b) { }
+
+    public void Literals() { Write("a"); Write(1); Write(true); }
+    public void Declared(int? count, object any) { Write(count); Write(any); }
+    public void Derived(Dog dog) { Write(dog); Write(new Animal()); }
+    public void Converted() { Feed("a"); }
+    public void Mixed(object any) { Same("a", any); Same(any, any); }
+    public void Unknown() { Write(Environment.TickCount); }
+}
+"#,
+    )]);
+    let write = |ty: &str| format!("Log.cs::Log.Write({ty} value)");
+    let [object, string, int, nullable, animal] =
+        ["object", "string", "int", "int?", "Animal"].map(write);
+    assert_calls(
+        &graph,
+        "Log.cs::Log.Literals",
+        &[(&string, Exact), (&int, Exact), (&object, Exact)],
+    );
+    assert_calls(
+        &graph,
+        "Log.cs::Log.Declared",
+        &[(&nullable, Exact), (&object, Exact)],
+    );
+    assert_calls(
+        &graph,
+        "Log.cs::Log.Derived",
+        &[(&animal, Exact), (&animal, Exact), ("ext::*", External)],
+    );
+    assert_calls(
+        &graph,
+        "Log.cs::Log.Converted",
+        &[("Log.cs::Log.Feed(Text value)", Exact)],
+    );
+    let objects = "Log.cs::Log.Same(object a, object b)";
+    assert_calls(
+        &graph,
+        "Log.cs::Log.Mixed",
+        &[
+            (objects, Heuristic),
+            ("Log.cs::Log.Same(T a, T b)", Heuristic),
+            (objects, Exact),
+        ],
+    );
+    let guesses = [object, string, int, nullable, animal];
+    let guesses = guesses.each_ref().map(|name| (name.as_str(), Heuristic));
+    assert_calls(&graph, "Log.cs::Log.Unknown", &guesses);
+}
+
+#[test]
 fn types_that_differ_in_type_parameters_are_different_types() {
     let (_dir, graph) = scan(&[(
         "Result.cs",
@@ -1141,6 +1213,33 @@ fn signatures_start_after_attributes_comments_and_directives() {
 }
 
 #[test]
+fn ref_and_scoped_are_not_part_of_a_type() {
+    let (_dir, graph) = scan(&[(
+        "Refs.cs",
+        r#"public struct Slot { public void Run() { } }
+public class Refs
+{
+    Slot[] slots;
+    ref Slot At(int i) => ref slots[i];
+    void Take(scoped ref Slot slot) { }
+    void Take(object other) { }
+    void Use(scoped Slot s)
+    {
+        ref var a = ref slots[0];
+        a.Run(); At(1).Run(); s.Run(); Take(s);
+        foreach (ref readonly var b in slots) b.Run();
+    }
+}
+"#,
+    )]);
+    let run = ("Refs.cs::Slot.Run", Exact);
+    let take = ("Refs.cs::Refs.Take(scoped ref Slot slot)", Exact);
+    let at = ("Refs.cs::Refs.At", Exact);
+    let calls = [run, run, run, run, take, at];
+    assert_calls(&graph, "Refs.cs::Refs.Use", &calls);
+}
+
+#[test]
 fn a_result_is_a_guess_when_overloads_return_different_types() {
     let (_dir, graph) = scan(&[(
         "Two.cs",
@@ -1178,6 +1277,35 @@ public class Query
     let fits = ("Query.cs::Part.Fits", Exact);
     let ok = ("Query.cs::Item.Ok", Exact);
     assert_calls(&graph, "Query.cs::Query.Run", &[fits, fits, ok]);
+}
+
+#[test]
+fn arguments_of_unknown_type_rule_no_overload_out() {
+    let (_dir, graph) = scan(&[(
+        "Args.cs",
+        r#"using System;
+public class Args : Framework
+{
+    void Set(string s) { }
+    void Set(int n) { }
+    void Set(object o) { }
+    void Name(int x) { Set(nameof(x)); }
+    void Default(int? x) { Set(x ?? 1); }
+    void Alias(String s) { Set(s); }
+    int Property { set { Set(value); } }
+    void Inherited() { Set(Title); }
+}
+"#,
+    )]);
+    let [string, int, object] =
+        ["string s", "int n", "object o"].map(|param| format!("Args.cs::Args.Set({param})"));
+    assert_calls(&graph, "Args.cs::Args.Name", &[(&string, Exact)]);
+    assert_calls(&graph, "Args.cs::Args.Default", &[(&int, Exact)]);
+    assert_calls(&graph, "Args.cs::Args.Alias", &[(&string, Exact)]);
+    let all = [string, int, object];
+    let all = all.each_ref().map(|name| (name.as_str(), Heuristic));
+    assert_calls(&graph, "Args.cs::Args.Property", &all);
+    assert_calls(&graph, "Args.cs::Args.Inherited", &all);
 }
 
 #[test]
@@ -1238,6 +1366,24 @@ fn a_namespace_alias_can_be_followed_by_colons() {
 }
 
 #[test]
+fn a_named_argument_may_belong_to_the_longer_overload() {
+    let (_dir, graph) = scan(&[(
+        "Named.cs",
+        r#"public class Named
+{
+    void Add(string name, int size) { }
+    void Add(string name, int size = 0, int scale = 0) { }
+    void Use() { Add("a", scale: 5); Add("a", 5); }
+}
+"#,
+    )]);
+    let short = "Named.cs::Named.Add(string name, int size)";
+    let long = "Named.cs::Named.Add(string name, int size = 0, int scale = 0)";
+    let calls = [(short, Heuristic), (long, Heuristic), (short, Exact)];
+    assert_calls(&graph, "Named.cs::Named.Use", &calls);
+}
+
+#[test]
 fn types_that_are_their_own_base_are_searched_once() {
     let (_dir, graph) = scan(&[(
         "Cycle.cs",
@@ -1260,6 +1406,48 @@ fn members_come_from_the_nearest_type_of_that_name() {
         ("B/U.cs", "class U { void M(Ctx c) { c.Db.Run(); } }"),
     ]);
     assert_calls(&graph, "B/U.cs::U.M", &[("B/Ctx.cs::Bar.Run", Exact)]);
+}
+
+#[test]
+fn a_nullable_struct_is_not_the_struct() {
+    let (_dir, graph) = scan(&[(
+        "Price.cs",
+        r#"public interface IMoney { }
+public class Item { public Price Price; }
+public record struct Price(decimal Value) : IMoney { public void Check() { } }
+public class A
+{
+    Price? Found { get; set; }
+    void Box(IMoney m) { }
+    void Box(object o) { }
+    void Save(Price p) { }
+    void Save(decimal d) { }
+    void Two(Price p) { }
+    void Two(Price? p) { }
+    void Use(Price? p) { p.Value.Check(); Save(p.Value); Two(p); Two(p.Value); }
+    void Default(Price? p) { Two(p ?? throw null); Two(Found ?? Two()); }
+    void Conditional(Price? p, Item i) { p?.Check(); Two(i?.Price); }
+    void Boxed(Price? p) { Box(p); }
+}
+"#,
+    )]);
+    let two = ("Price.cs::A.Two(Price p)", Exact);
+    let calls = [
+        ("Price.cs::Price.Check", Exact),
+        ("Price.cs::A.Save(Price p)", Exact),
+        ("Price.cs::A.Two(Price? p)", Exact),
+        two,
+    ];
+    assert_calls(&graph, "Price.cs::A.Use", &calls);
+    let external = ("ext::Two", External);
+    assert_calls(&graph, "Price.cs::A.Default", &[two, two, external]);
+    let conditional = [
+        ("Price.cs::Price.Check", Exact),
+        ("Price.cs::A.Two(Price? p)", Exact),
+    ];
+    assert_calls(&graph, "Price.cs::A.Conditional", &conditional);
+    let boxed = ("Price.cs::A.Box(IMoney m)", Exact);
+    assert_calls(&graph, "Price.cs::A.Boxed", &[boxed]);
 }
 
 #[test]
