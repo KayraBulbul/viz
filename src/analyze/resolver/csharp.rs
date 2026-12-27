@@ -47,6 +47,8 @@ pub(super) struct CsharpTypes<'a> {
     convertible: HashSet<&'a str>,
     /// Every `global using` with the directory that it is for.
     global_usings: Vec<(&'a str, &'a RawImport)>,
+    /// What each extension method returns; `None` when those of one name differ.
+    extensions: HashMap<&'a str, Option<Written<'a>>>,
     bases: HashMap<&'a str, Vec<&'a str>>,
 }
 
@@ -108,10 +110,11 @@ impl<'a> CsharpTypes<'a> {
             value_types: HashSet::new(),
             convertible: HashSet::new(),
             global_usings: Vec::new(),
+            extensions: HashMap::new(),
             bases: HashMap::new(),
         };
-        let is_csharp = |file: &&ExtractedFile| file.language == Language::CSharp;
-        for file in files.iter().filter(is_csharp) {
+        let csharp = files.iter().enumerate();
+        for (i, file) in csharp.filter(|(_, file)| file.language == Language::CSharp) {
             let global = file.imports.iter().filter(|imp| imp.is_reexport);
             let global = global.map(|imp| (parent_dir(&file.path), imp));
             types.global_usings.extend(global);
@@ -123,6 +126,21 @@ impl<'a> CsharpTypes<'a> {
             });
             let conversions = conversions.filter_map(|def| def.container.as_deref());
             types.convertible.extend(conversions);
+            let extends = |def: &&RawDef| def.csharp.as_ref().is_some_and(|c| c.extends);
+            for def in file.defs.iter().filter(extends) {
+                let scope = def.container.as_deref().unwrap_or("");
+                let members = file.member_types.get(scope);
+                let text = members.and_then(|members| members.get(&def.name));
+                let result = text.map(|text| Written {
+                    text,
+                    file: i,
+                    scope,
+                });
+                let known = types.extensions.entry(&def.name).or_insert(result);
+                if known.map(|k| k.text) != result.map(|r| r.text) {
+                    *known = None;
+                }
+            }
         }
         let bases_of = |(full, in_files): (&'a String, &'a Vec<usize>)| {
             let mut bases: Vec<&str> = Vec::new();
@@ -277,14 +295,16 @@ impl<'a> CsharpTypes<'a> {
         let given = given.map(|text| Written { text, ..at });
         let as_guess = |ty| Type { guess: true, ..ty };
         let likely = || self.read(given.or(ty.arg)?).map(as_guess);
+        let extension = self.extensions.get(name).copied().flatten();
         let Some(full) = ty.full else {
             if name == ELEMENT {
                 return self.read(ty.arg?);
             }
+            let found = extension.and_then(|result| self.read(result));
             // Or else something of the framework, whatever it is.
             let (head, arg) = ("", None);
             let other = Type { head, arg, ..ty };
-            return likely().or(Some(other));
+            return found.map(as_guess).or_else(likely).or(Some(other));
         };
         let is_nullable = ty.nullable && self.value_types.contains(full);
         if is_nullable && matches!(name, "Value" | "GetValueOrDefault") {
@@ -304,7 +324,7 @@ impl<'a> CsharpTypes<'a> {
             return Some(ty);
         }
         let element = ty.arg.filter(|_| name == ELEMENT);
-        self.read(element.or(given)?)
+        self.read(element.or(extension).or(given)?)
     }
 
     /// The type of a receiver or an argument, if anything is known about it.
@@ -422,14 +442,19 @@ impl<'a> ResolverCtx<'a> {
             return (self.csharp_methods(bases, call), false);
         }
         let Some(ty) = types.type_of(path, call.at) else {
-            return (Vec::new(), false);
+            return (self.csharp_guess(call), false);
         };
         let own = ty.full.into_iter();
         let mut hits = self.csharp_methods(own.flat_map(|full| types.with_methods(full)), call);
-        if hits.is_empty() {
-            // `Console.WriteLine` rather than `.WriteLine` when the type itself is written.
-            let is_static = path.root == Root::Name && path.members.len() == 1;
-            return (hits, is_static && ty.head.is_empty());
+        let indices: Vec<usize> = hits.iter().map(|hit| hit.0).collect();
+        if self.fitting(&indices, call, None).is_empty() {
+            let extensions = self.csharp_extensions(ty, call);
+            let is_sure = extensions.iter().any(|hit| hit.1 == Confidence::Exact);
+            if hits.is_empty() || is_sure {
+                // `Console.WriteLine` rather than `.WriteLine` when the type itself is written.
+                let is_static = path.root == Root::Name && path.members.len() == 1;
+                return (extensions, is_static && ty.head.is_empty());
+            }
         }
         if ty.guess {
             hits.iter_mut()
@@ -475,8 +500,8 @@ impl<'a> ResolverCtx<'a> {
         let mut unfit = Vec::new();
         for (ty, name) in methods {
             let hits = self.methods_named(CSHARP, ty, name).iter().copied();
-            let hits: Vec<usize> = hits.filter(|&i| self.takes(i, call)).collect();
-            let best = self.best_overloads(&hits, call);
+            let hits: Vec<usize> = hits.filter(|&i| self.takes(i, call, false)).collect();
+            let best = self.best_overloads(&hits, call, None);
             if !best.is_empty() {
                 return tag_matches(best, Confidence::Exact);
             }
@@ -516,10 +541,11 @@ impl<'a> ResolverCtx<'a> {
         nearest.into_values().flat_map(|(_, hits)| hits).collect()
     }
 
-    /// Whether `call` can mean the method `i`, going by the number of arguments.
-    fn takes(&self, i: usize, call: Call) -> bool {
+    /// Whether `call` can mean the method `i`, going by the number of arguments. An extension
+    /// method called `on_value` takes the receiver as its first one.
+    fn takes(&self, i: usize, call: Call, on_value: bool) -> bool {
         self.csharp_def(i).is_some_and(|def| {
-            let args = call.csharp.args.len();
+            let args = call.csharp.args.len() + usize::from(on_value && def.extends);
             let given = call.csharp.type_args;
             (def.args.0..=def.args.1).contains(&args)
                 // Without arguments, there is nothing to infer type arguments from.
@@ -529,14 +555,20 @@ impl<'a> ResolverCtx<'a> {
     }
 
     /// Those of `hits` that can take the arguments going by their types, as far as those are
-    /// known, and how well each argument fits.
-    fn fitting(&self, hits: &[usize], call: Call<'a>) -> Vec<(usize, Vec<Fit>)> {
+    /// known, and how well each argument fits. The first argument of an extension method called on
+    /// a value is the `receiver`.
+    fn fitting(
+        &self,
+        hits: &[usize],
+        call: Call<'a>,
+        receiver: Option<Option<Type<'a>>>,
+    ) -> Vec<(usize, Vec<Fit>)> {
         if hits.is_empty() {
             return Vec::new();
         }
         let args = call.csharp.args.iter();
         let args = args.map(|arg| self.csharp.type_of(arg, call.at));
-        let args: Vec<_> = args.collect();
+        let args: Vec<_> = receiver.into_iter().chain(args).collect();
         let fits = self.nearest(hits, call).into_iter().map(|i| {
             let fit = |(k, arg): (usize, &Option<Type<'a>>)| {
                 let param = self.csharp_param(i, k);
@@ -550,8 +582,13 @@ impl<'a> ResolverCtx<'a> {
 
     /// Drops the overloads that the compiler would not choose: another one is as good for every
     /// argument, and better for one or free of optional parameters.
-    fn best_overloads(&self, hits: &[usize], call: Call<'a>) -> Vec<usize> {
-        let fitting = self.fitting(hits, call);
+    fn best_overloads(
+        &self,
+        hits: &[usize],
+        call: Call<'a>,
+        receiver: Option<Option<Type<'a>>>,
+    ) -> Vec<usize> {
+        let fitting = self.fitting(hits, call, receiver);
         let param = |i: usize, k: usize| self.csharp_param(i, k).map(|param| param.text);
         let is_plain = |def: &CsharpDef| def.args.0 == def.args.1 && !call.csharp.has_names;
         let beats = |(a, fits): &(usize, Vec<Fit>), (b, others): &(usize, Vec<Fit>)| {
@@ -562,8 +599,11 @@ impl<'a> ResolverCtx<'a> {
             let mut pairs = fits.iter().zip(others).enumerate();
             let as_good = pairs.all(|(k, (fit, other))| {
                 better |= fit > other;
+                // A receiver of unknown type does not tell overloads apart.
+                let is_unknown = k == 0 && matches!(receiver, Some(None));
                 *fit == Fit::Same
                     || (*fit, *other) == (Fit::Loose, Fit::Object)
+                    || is_unknown
                     || param(*a, k) == param(*b, k)
             });
             as_good && better
@@ -599,6 +639,66 @@ impl<'a> ResolverCtx<'a> {
         };
         let constructors = class.into_iter().map(|full| (full, simple_name(full)));
         self.csharp_overloads(constructors, call)
+    }
+
+    /// Extension methods in scope that take a `ty` as their `this`.
+    fn csharp_extensions(&self, ty: Type<'a>, call: Call<'a>) -> Vec<(usize, Confidence)> {
+        let (mut exact, mut likely) = (Vec::new(), Vec::new());
+        for &i in self.named(CSHARP, call.name) {
+            let extends = self.csharp_def(i).is_some_and(|def| def.extends);
+            let class = self.indexed[i].container.as_deref().unwrap_or("");
+            if extends && self.takes(i, call, true) && self.csharp_in_scope(class, call.at) {
+                let this = self.csharp_param(i, 0);
+                match this.map(|this| self.csharp.fit(Some(ty), this)) {
+                    Some(Fit::Loose | Fit::Same) => exact.push(i),
+                    Some(Fit::Unknown | Fit::Object) => likely.push(i),
+                    _ => {}
+                }
+            }
+        }
+        let best = |hits: &[usize]| self.best_overloads(hits, call, Some(Some(ty)));
+        let hits = best(&exact);
+        if hits.is_empty() || ty.guess {
+            exact.extend(likely);
+            let mut hits = best(&exact);
+            if hits.len() > MAX_HEURISTIC_TARGETS {
+                hits = self.best_overloads(&exact, call, Some(None));
+            }
+            return capped_heuristic(hits.into_iter());
+        }
+        tag_matches(hits, Confidence::Exact)
+    }
+
+    /// Whether the extension methods of `class` can be called at `at` without its name.
+    fn csharp_in_scope(&self, class: &str, at: Written<'a>) -> bool {
+        let namespace = class.rsplit_once('.').map_or("", |(outer, _)| outer);
+        let mut usings = self.csharp.usings(at.file);
+        IMPLICIT_USINGS.contains(&namespace)
+            || enclosing(at.scope).any(|scope| scope == namespace)
+            || usings.any(|u| match u.kind {
+                ImportKind::Module => u.source_hint == namespace,
+                ImportKind::Glob => u.source_hint == class,
+                ImportKind::Symbol => false,
+            })
+    }
+
+    /// Any method of the call's name, for a receiver of unknown type.
+    fn csharp_guess(&self, call: Call<'a>) -> Vec<(usize, Confidence)> {
+        if matches!(call.name, "ToString" | "Equals" | "GetHashCode" | "GetType") {
+            return Vec::new();
+        }
+        let named = self.named(CSHARP, call.name).iter().copied();
+        let is_method = |&i: &usize| self.indexed[i].kind == SymbolKind::Method;
+        let is_constructor = |&i: &usize| {
+            let class = self.indexed[i].container.as_deref();
+            class.is_some_and(|class| simple_name(class) == call.name)
+        };
+        let (extensions, own): (Vec<usize>, Vec<usize>) = named
+            .filter(|i| is_method(i) && !is_constructor(i) && self.takes(*i, call, true))
+            .partition(|&i| self.csharp_def(i).is_some_and(|def| def.extends));
+        let own = self.fitting(&own, call, None).into_iter();
+        let hits = own.chain(self.fitting(&extensions, call, Some(None)));
+        capped_heuristic(hits.map(|(i, _)| i))
     }
 }
 

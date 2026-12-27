@@ -976,6 +976,85 @@ public partial class Repo : Base
 }
 
 #[test]
+fn extension_methods_need_their_namespace_in_scope_and_yield_to_members() {
+    let (_dir, graph) = scan(&[
+        (
+            "Text.cs",
+            r#"using System.Collections.Generic;
+namespace App.Text;
+
+public class Animal { }
+public class Dog : Animal { public void Sit() { } }
+
+public static class Extensions
+{
+    public static string Slug(this string text) => text;
+    public static string Slug(this string text, int max) => text;
+    public static int Total(this IEnumerable<int> xs) => 0;
+    public static void Greet(this Animal animal) { }
+    public static void Sit(this Dog dog) { }
+}
+"#,
+        ),
+        (
+            "Fast.cs",
+            r#"using System.Collections.Generic;
+namespace App.Fast;
+
+public static class Extensions
+{
+    public static string Slug(this string text) => text;
+    public static void Reverse(this List<int> xs) { }
+}
+"#,
+        ),
+        (
+            "Client.cs",
+            r#"using System.Collections.Generic;
+using App.Text;
+namespace Client;
+
+public class Post
+{
+    public void Same(string title) { title.Slug(); }
+    public void Counted(string title) { title.Slug(5); }
+    public void Base(Dog dog) { dog.Greet(); }
+    public void Member(Dog dog) { dog.Sit(); }
+    public void Converted(List<int> xs) { xs.Total(); }
+    public void OutOfScope(List<int> xs) { xs.Reverse(); }
+    public void Static(string title) { Extensions.Slug(title, 5); }
+}
+"#,
+        ),
+        (
+            "Quick.cs",
+            "using App.Fast;\nnamespace Client;\npublic class Quick { public void Run(string title) { title.Slug(); } }\n",
+        ),
+    ]);
+    let counted = "Text.cs::Extensions.Slug(this string text, int max)";
+    for (caller, callee, confidence) in [
+        (
+            "Client.cs::Post.Same",
+            "Text.cs::Extensions.Slug(this string text)",
+            Exact,
+        ),
+        ("Client.cs::Post.Counted", counted, Exact),
+        ("Client.cs::Post.Base", "Text.cs::Extensions.Greet", Exact),
+        ("Client.cs::Post.Member", "Text.cs::Dog.Sit", Exact),
+        (
+            "Client.cs::Post.Converted",
+            "Text.cs::Extensions.Total",
+            Heuristic,
+        ),
+        ("Client.cs::Post.OutOfScope", "ext::.Reverse", External),
+        ("Client.cs::Post.Static", counted, Exact),
+        ("Quick.cs::Quick.Run", "Fast.cs::Extensions.Slug", Exact),
+    ] {
+        assert_calls(&graph, caller, &[(callee, confidence)]);
+    }
+}
+
+#[test]
 fn framework_receivers_are_external_even_when_the_project_has_the_method() {
     let (_dir, graph) = scan(&[
         (
@@ -1017,6 +1096,58 @@ public class Basket
         &graph,
         "Basket.cs::Basket.Own",
         &[("Basket.cs::Basket.Add(int item)", Exact)],
+    );
+}
+
+#[test]
+fn unknown_receivers_are_guessed_by_name_except_object_methods() {
+    let (_dir, graph) = scan(&[
+        ("Animals.cs", ANIMALS),
+        (
+            "Guess.cs",
+            r#"using System;
+using System.Collections.Generic;
+namespace Zoo;
+
+public class Robot
+{
+    public override string ToString() => "robot";
+    public override int GetHashCode() => 1;
+}
+
+public class Guess
+{
+    public void Dynamic(dynamic x) { x.Speak(); }
+    public void Untyped() { Run(x => x.Speak()); }
+    public void Typed(List<Dog> dogs) { dogs.ForEach((Dog x) => x.Speak()); }
+    public void ObjectMethods(dynamic x) { x.ToString(); x.GetHashCode(); }
+    public void TypeParameter<T>(T x) { x.ToString(); }
+}
+"#,
+        ),
+    ]);
+    let dog = "Animals.cs::Dog.Speak";
+    let guesses = [(dog, Heuristic), ("Animals.cs::Cat.Speak", Heuristic)];
+    let for_each = ("ext::.ForEach", External);
+    assert_calls(&graph, "Guess.cs::Guess.Dynamic", &guesses);
+    assert_calls(
+        &graph,
+        "Guess.cs::Guess.Untyped",
+        &[("ext::Run", External), guesses[0], guesses[1]],
+    );
+    assert_calls(&graph, "Guess.cs::Guess.Typed", &[for_each, (dog, Exact)]);
+    assert_calls(
+        &graph,
+        "Guess.cs::Guess.ObjectMethods",
+        &[
+            ("ext::.ToString", External),
+            ("ext::.GetHashCode", External),
+        ],
+    );
+    assert_calls(
+        &graph,
+        "Guess.cs::Guess.TypeParameter",
+        &[("ext::.ToString", External)],
     );
 }
 
@@ -1194,6 +1325,22 @@ public class Use
 }
 
 #[test]
+fn global_usings_apply_to_their_own_directory() {
+    let extension = "namespace Tools;\npublic static class Text { public static void Shout(this string text) { } }\n";
+    let caller = "public class Caller { public void Call(string text) { text.Shout(); } }\n";
+    let (_dir, graph) = scan(&[
+        ("Tools/Text.cs", extension),
+        ("App/Usings.cs", "global using Tools;\n"),
+        ("App/Sub/Caller.cs", caller),
+        ("AppTests/Caller.cs", caller),
+    ]);
+    let shout = ("Tools/Text.cs::Text.Shout", Exact);
+    assert_calls(&graph, "App/Sub/Caller.cs::Caller.Call", &[shout]);
+    let external = ("ext::.Shout", External);
+    assert_calls(&graph, "AppTests/Caller.cs::Caller.Call", &[external]);
+}
+
+#[test]
 fn signatures_start_after_attributes_comments_and_directives() {
     let (_dir, graph) = scan(&[(
         "Sig.cs",
@@ -1277,6 +1424,28 @@ public class Query
     let fits = ("Query.cs::Part.Fits", Exact);
     let ok = ("Query.cs::Item.Ok", Exact);
     assert_calls(&graph, "Query.cs::Query.Run", &[fits, fits, ok]);
+}
+
+#[test]
+fn members_of_an_extension_block_extend_its_receiver() {
+    let (_dir, graph) = scan(&[(
+        "Ext.cs",
+        r#"public class Foo { }
+public static class Ext
+{
+    extension(Foo foo)
+    {
+        public void Zap(int n) { }
+        public static Foo Make() => null;
+    }
+}
+public class Use { void Run(Foo f) { f.Zap(1); Ext.Zap(f, 1); Foo.Make(); f.Zap(); } }
+"#,
+    )]);
+    let zap = ("Ext.cs::Ext.Zap", Exact);
+    let make = ("Ext.cs::Ext.Make", Exact);
+    let unknown = ("ext::.Zap", External);
+    assert_calls(&graph, "Ext.cs::Use.Run", &[zap, zap, make, unknown]);
 }
 
 #[test]
@@ -1366,6 +1535,24 @@ fn a_namespace_alias_can_be_followed_by_colons() {
 }
 
 #[test]
+fn a_method_that_does_not_fit_is_a_guess_and_yields_to_an_extension() {
+    let (_dir, graph) = scan(&[(
+        "Builder.cs",
+        r#"public class Builder
+{
+    public void Add(string name) { }
+    public void Put(string name) { }
+}
+public static class Extensions { public static void Add(this Builder builder, int count) { } }
+public class Use { void Run(Builder b) { b.Add(5); b.Put(5); } }
+"#,
+    )]);
+    let add = ("Builder.cs::Extensions.Add", Exact);
+    let put = ("Builder.cs::Builder.Put", Heuristic);
+    assert_calls(&graph, "Builder.cs::Use.Run", &[add, put]);
+}
+
+#[test]
 fn a_named_argument_may_belong_to_the_longer_overload() {
     let (_dir, graph) = scan(&[(
         "Named.cs",
@@ -1393,6 +1580,34 @@ public class B : A { void Use() { Go(); Missing(); } }
     )]);
     let calls = [("Cycle.cs::A.Go", Exact), ("ext::Missing", External)];
     assert_calls(&graph, "Cycle.cs::B.Use", &calls);
+}
+
+#[test]
+fn extension_overloads_are_compared_by_receiver_and_arguments() {
+    let (_dir, graph) = scan(&[(
+        "Ext.cs",
+        r#"public class Base { }
+public class S : Base { }
+public static class E
+{
+    public static void Add(this Base b, int n) { }
+    public static void Add(this S s, int n, int c = 0) { }
+    public static void F(this S s, int a) { }
+    public static void F(this S s, string b, int c = 0) { }
+}
+public class U { void M(S s) { s.F(Lib.Name); s.F("a"); s.Add(1); } }
+"#,
+    )]);
+    let int = "Ext.cs::E.F(this S s, int a)";
+    let string = "Ext.cs::E.F(this S s, string b, int c = 0)";
+    let add = "Ext.cs::E.Add(this S s, int n, int c = 0)";
+    let calls = [
+        (int, Heuristic),
+        (string, Heuristic),
+        (string, Exact),
+        (add, Exact),
+    ];
+    assert_calls(&graph, "Ext.cs::U.M", &calls);
 }
 
 #[test]
@@ -1470,4 +1685,33 @@ public class A
         found.count()
     };
     assert_eq!([line(5), line(4), line(1)], [1, 1, 1]);
+}
+
+#[test]
+fn a_receiver_of_unknown_type_is_ignored_when_it_leaves_too_many_guesses() {
+    let many = |i| format!("public static void Many(this B{i} b, bool big = true) {{ }}");
+    let many: Vec<String> = (0..9).map(many).collect();
+    let extensions = format!(
+        "public static class E {{
+            public static void Many(this IEntity e) {{ }}
+            {}
+            public static void Few(this A a) {{ }}
+            public static void Few(this B b, int c = 0) {{ }}
+        }}",
+        many.join("\n")
+    );
+    let (_dir, graph) = scan(&[
+        ("E.cs", &extensions),
+        (
+            "U.cs",
+            "class U { void M() { var p = Framework.Find(); p.Many(); p.Few(); } }",
+        ),
+    ]);
+    let calls = [
+        ("E.cs::E.Many(this IEntity e)", Heuristic),
+        ("E.cs::E.Few(this A a)", Heuristic),
+        ("E.cs::E.Few(this B b, int c = 0)", Heuristic),
+        ("ext::*", External),
+    ];
+    assert_calls(&graph, "U.cs::U.M", &calls);
 }
