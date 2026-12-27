@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem::forget;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -48,34 +49,30 @@ struct RustPathAttrEntry {
     has_inline_variant: bool,
 }
 
-#[derive(Debug, Clone)]
-struct IndexedNode {
-    id: String,
+/// A definition as the resolution rules see it: the extracted one, with its place in the project
+/// and what is known better there.
+struct IndexedNode<'a> {
+    def: &'a RawDef,
     file_idx: usize,
-    file_path: String,
-    file_stem: String,
-    qualified_name: String,
-    container: Option<String>,
-    module_scope: String,
-    lexical_parent_range: Option<(usize, usize)>,
+    file_path: &'a str,
+    file_stem: &'a str,
+    container: Option<&'a str>,
+    module_scope: &'a str,
     kind: SymbolKind,
-    line: usize,
-    col: usize,
-    is_exported: bool,
-    is_export_only: bool,
-    inner_self_name: Option<String>,
-    in_anon_wrapper: bool,
-    takes_self: bool,
-    is_main: bool,
-    start_byte: usize,
-    end_byte: usize,
-    csharp: Option<CsharpDef>,
 }
 
-impl IndexedNode {
+impl Deref for IndexedNode<'_> {
+    type Target = RawDef;
+
+    fn deref(&self) -> &RawDef {
+        self.def
+    }
+}
+
+impl IndexedNode<'_> {
     /// A method of the class or type `class`.
     fn is_method_of(&self, class: &str) -> bool {
-        self.kind == SymbolKind::Method && self.container.as_deref() == Some(class)
+        self.kind == SymbolKind::Method && self.container == Some(class)
     }
 
     /// Neither a method nor nested inside another definition.
@@ -115,7 +112,7 @@ struct FileIndex<'a> {
 }
 
 impl<'a> FileIndex<'a> {
-    fn build(file: &'a ExtractedFile, nodes: &[usize], indexed: &'a [IndexedNode]) -> Self {
+    fn build(file: &'a ExtractedFile, nodes: &[usize], indexed: &[IndexedNode<'a>]) -> Self {
         let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
         for (def, &i) in file.defs.iter().zip(nodes) {
             names.entry(def.name.as_str()).or_default().push(i);
@@ -123,10 +120,7 @@ impl<'a> FileIndex<'a> {
         let self_named = (nodes.iter().copied())
             .filter(|&i| indexed[i].inner_self_name.is_some())
             .collect();
-        let containers = nodes
-            .iter()
-            .filter_map(|&i| indexed[i].container.as_deref())
-            .collect();
+        let containers = nodes.iter().filter_map(|&i| indexed[i].container).collect();
         let mut lua_bindings: HashMap<_, Vec<_>> = HashMap::new();
         if file.language.family() == LanguageFamily::Lua {
             for imp in &file.imports {
@@ -296,109 +290,98 @@ impl<T> ByFamily<T> {
 }
 
 /// Node or file indices in index order, by name.
-type NameIndex = ByFamily<HashMap<String, Vec<usize>>>;
+type NameIndex<'a> = ByFamily<HashMap<&'a str, Vec<usize>>>;
 
-/// Nodes plus the definition-level indexes built while creating them.
-#[derive(Default)]
-struct DefIndexes {
-    nodes: Vec<Node>,
-    indexed: Vec<IndexedNode>,
-    file_nodes: Vec<Vec<usize>>,
-    by_name: NameIndex,
-    by_qualified: NameIndex,
-    /// Methods by container, then name.
-    by_container_and_name: ByFamily<HashMap<String, HashMap<String, Vec<usize>>>>,
-    /// Files by the classes and types they declare or add members to.
-    by_class_name: NameIndex,
+fn name_index<'a>(names: impl Iterator<Item = (LanguageFamily, &'a str, usize)>) -> NameIndex<'a> {
+    let mut index = NameIndex::default();
+    for (family, name, i) in names {
+        index.of_mut(family).entry(name).or_default().push(i);
+    }
+    index
 }
 
-impl DefIndexes {
-    fn build(files: &[ExtractedFile], paths: &PathIndexes) -> Self {
-        let mut ix = DefIndexes {
-            file_nodes: vec![Vec::new(); files.len()],
-            ..Default::default()
-        };
-        let mut used_ids: HashSet<String> = HashSet::new();
+/// Nodes plus the definition-level indexes over them.
+struct DefIndexes<'a> {
+    nodes: Vec<Node>,
+    indexed: Vec<IndexedNode<'a>>,
+    file_nodes: Vec<Vec<usize>>,
+    by_name: NameIndex<'a>,
+    by_qualified: NameIndex<'a>,
+    /// Methods by container, then name.
+    by_container_and_name: MethodIndex<'a>,
+    /// Files by the classes and types they declare or add members to.
+    by_class_name: NameIndex<'a>,
+}
+
+type MethodIndex<'a> = ByFamily<HashMap<&'a str, HashMap<&'a str, Vec<usize>>>>;
+
+impl<'a> DefIndexes<'a> {
+    fn build(files: &'a [ExtractedFile], paths: &PathIndexes) -> Self {
         let includes = IncludeIndex::new(files, paths);
-        for (file_idx, file) in files.iter().enumerate() {
-            let family = file.language.family();
-            let stem = module_stem(&file.path, family);
-            let mut classes: HashSet<&str> = file.class_bases.keys().map(String::as_str).collect();
-            for def in &file.defs {
-                let (kind, container, module_scope) = if family == LanguageFamily::CCpp {
-                    reclassify_ccpp_def(def, file_idx, &paths.ccpp_known_namespaces, &includes)
-                } else {
-                    (def.kind, def.container.as_deref(), def.module_scope.clone())
-                };
-                let id = make_unique_id(&file.path, def, &mut used_ids);
-                let idx = ix.indexed.len();
-                ix.nodes.push(Node {
-                    id: id.clone(),
-                    name: def.name.clone(),
-                    qualified_name: def.qualified_name.clone(),
-                    kind,
-                    file: Some(file.path.clone()),
-                    line: def.line,
-                    end_line: def.end_line,
-                    col: def.col,
-                    signature: def.signature.clone(),
-                    is_entry_point: false,
-                    external: false,
-                });
-                ix.indexed.push(IndexedNode {
-                    id,
-                    file_idx,
-                    file_path: file.path.clone(),
-                    file_stem: stem.clone(),
-                    qualified_name: def.qualified_name.clone(),
-                    container: container.map(str::to_string),
-                    module_scope,
-                    lexical_parent_range: def.lexical_parent_range,
-                    kind,
-                    line: def.line,
-                    col: def.col,
-                    is_exported: def.is_exported,
-                    is_export_only: def.is_export_only,
-                    inner_self_name: def.inner_self_name.clone(),
-                    in_anon_wrapper: def.in_anon_wrapper,
-                    takes_self: def.takes_self,
-                    is_main: def.is_main,
-                    start_byte: def.start_byte,
-                    end_byte: def.end_byte,
-                    csharp: def.csharp.clone(),
-                });
-                ix.file_nodes[file_idx].push(idx);
-                let by_name = ix.by_name.of_mut(family);
-                by_name.entry(def.name.clone()).or_default().push(idx);
-                if def.lexical_parent_range.is_none() {
-                    let by_qualified = ix.by_qualified.of_mut(family);
-                    let key = def.qualified_name.clone();
-                    by_qualified.entry(key).or_default().push(idx);
-                }
-                if let (Some(container), SymbolKind::Method) = (container, kind) {
-                    classes.insert(container);
-                    let methods = ix.by_container_and_name.of_mut(family);
-                    let methods = methods.entry(container.to_string()).or_default();
-                    methods.entry(def.name.clone()).or_default().push(idx);
-                }
-            }
-            classes.extend(types_in(file, "").filter(|&ty| ty != "default"));
-            let by_class = ix.by_class_name.of_mut(family);
-            for class in classes {
-                by_class
-                    .entry(class.to_string())
-                    .or_default()
-                    .push(file_idx);
+        let per_file: Vec<Vec<_>> = (files.par_iter().enumerate())
+            .map(|(file_idx, file)| index_file(file_idx, file, paths, &includes))
+            .collect();
+        let count = per_file.iter().map(Vec::len).sum();
+        let (mut nodes, mut indexed) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        let mut file_nodes: Vec<Vec<usize>> = Vec::with_capacity(files.len());
+        for defs in per_file {
+            file_nodes.push((nodes.len()..nodes.len() + defs.len()).collect());
+            for (node, info) in defs {
+                nodes.push(node);
+                indexed.push(info);
             }
         }
-        ix
+
+        let family = |file_idx: usize| files[file_idx].language.family();
+        let defs =
+            || (indexed.iter().enumerate()).map(|(i, info)| (family(info.file_idx), info, i));
+        let by_name = || name_index(defs().map(|(family, info, i)| (family, &*info.def.name, i)));
+        let by_qualified = || {
+            let top_level = defs().filter(|(_, info, _)| info.lexical_parent_range.is_none());
+            name_index(top_level.map(|(family, info, i)| (family, &*info.def.qualified_name, i)))
+        };
+        let by_container_and_name = || {
+            let mut methods = MethodIndex::default();
+            for (family, info, i) in defs().filter(|(_, info, _)| info.kind == SymbolKind::Method) {
+                if let Some(container) = info.container {
+                    let methods = methods.of_mut(family).entry(container).or_default();
+                    methods.entry(&*info.def.name).or_default().push(i);
+                }
+            }
+            methods
+        };
+        let by_class_name = || {
+            name_index(files.iter().enumerate().flat_map(|(file_idx, file)| {
+                let methods = file_nodes[file_idx].iter().map(|&i| &indexed[i]);
+                let methods = methods.filter(|info| info.kind == SymbolKind::Method);
+                let mut classes: HashSet<&str> =
+                    methods.filter_map(|info| info.container).collect();
+                classes.extend(file.class_bases.keys().map(String::as_str));
+                classes.extend(types_in(file, "").filter(|&ty| ty != "default"));
+                (classes.into_iter()).map(move |class| (family(file_idx), class, file_idx))
+            }))
+        };
+        let ((by_name, by_qualified), (by_container_and_name, by_class_name)) = rayon::join(
+            || rayon::join(by_name, by_qualified),
+            || rayon::join(by_container_and_name, by_class_name),
+        );
+        DefIndexes {
+            nodes,
+            indexed,
+            file_nodes,
+            by_name,
+            by_qualified,
+            by_container_and_name,
+            by_class_name,
+        }
     }
 
     /// Adds a synthetic `<module>` node to each file whose top-level calls need a caller.
     /// Returns the index of that node per file.
     fn add_module_nodes(
         &mut self,
-        files: &[ExtractedFile],
+        files: &'a [ExtractedFile],
+        module_defs: &'a [RawDef; 2],
         enclosing: &[Vec<(usize, Option<usize>)>],
     ) -> Vec<Option<usize>> {
         let mut module_nodes = vec![None; files.len()];
@@ -409,13 +392,12 @@ impl DefIndexes {
             if !file.allow_module_entry || file.calls.iter().all(enclosed) {
                 continue;
             }
-            let id = format!("{}::<module>:1", file.path);
             let qualified_name = format!("{}::<module>", file.path);
             module_nodes[file_idx] = Some(self.indexed.len());
             self.nodes.push(Node {
-                id: id.clone(),
+                id: format!("{qualified_name}:1"),
                 name: "<module>".to_string(),
-                qualified_name: qualified_name.clone(),
+                qualified_name,
                 kind: SymbolKind::Function,
                 file: Some(file.path.clone()),
                 line: 1,
@@ -426,32 +408,61 @@ impl DefIndexes {
                 external: false,
             });
             self.indexed.push(IndexedNode {
-                id,
+                def: &module_defs[usize::from(file.is_script)],
                 file_idx,
-                file_path: file.path.clone(),
+                file_path: &file.path,
                 file_stem: module_stem(&file.path, family),
-                qualified_name,
                 container: None,
-                module_scope: String::new(),
-                lexical_parent_range: None,
+                module_scope: "",
                 kind: SymbolKind::Function,
-                line: 1,
-                col: 1,
-                is_exported: true,
-                is_export_only: false,
-                inner_self_name: None,
-                in_anon_wrapper: false,
-                takes_self: false,
-                // A script's top level is where it starts; elsewhere initializers only run
-                // before the real `main`, which must stay the first entry point.
-                is_main: file.is_script,
-                start_byte: 0,
-                end_byte: usize::MAX,
-                csharp: None,
             });
         }
         module_nodes
     }
+}
+
+/// The nodes of the definitions of one file. Their ids start with its path, so they only have to
+/// be told apart from each other.
+fn index_file<'a>(
+    file_idx: usize,
+    file: &'a ExtractedFile,
+    paths: &PathIndexes,
+    includes: &IncludeIndex,
+) -> Vec<(Node, IndexedNode<'a>)> {
+    let family = file.language.family();
+    let file_stem = module_stem(&file.path, family);
+    let mut used_ids = HashSet::new();
+    let index = |def: &'a RawDef| {
+        let (kind, container, module_scope) = if family == LanguageFamily::CCpp {
+            reclassify_ccpp_def(def, file_idx, &paths.ccpp_known_namespaces, includes)
+        } else {
+            (def.kind, def.container.as_deref(), &*def.module_scope)
+        };
+        let node = Node {
+            id: make_unique_id(&file.path, def, &mut used_ids),
+            name: def.name.clone(),
+            qualified_name: def.qualified_name.clone(),
+            kind,
+            file: Some(file.path.clone()),
+            line: def.line,
+            end_line: def.end_line,
+            col: def.col,
+            signature: def.signature.clone(),
+            is_entry_point: false,
+            external: false,
+        };
+        let info = IndexedNode {
+            def,
+            file_idx,
+            file_path: &file.path,
+            file_stem,
+            container,
+            module_scope,
+            kind,
+        };
+        (node, info)
+    };
+    file.defs.iter().map(index).collect()
 }
 
 /// Reclassifies a C++ out-of-line namespace function (`void app::outer() {}`) as a free function
@@ -462,8 +473,8 @@ fn reclassify_ccpp_def<'a>(
     file_idx: usize,
     known: &HashSet<String>,
     includes: &IncludeIndex,
-) -> (SymbolKind, Option<&'a str>, String) {
-    let unchanged = (def.kind, def.container.as_deref(), def.module_scope.clone());
+) -> (SymbolKind, Option<&'a str>, &'a str) {
+    let unchanged = (def.kind, def.container.as_deref(), &*def.module_scope);
     let (SymbolKind::Method, Some(class)) = (def.kind, def.container.as_deref()) else {
         return unchanged;
     };
@@ -472,7 +483,7 @@ fn reclassify_ccpp_def<'a>(
     if !qual_prefix.is_empty() && known.contains(qual_prefix) && !is_ctor_or_dtor {
         let class_scope = qual_prefix.rsplit_once("::").map_or("", |(ns, _)| ns);
         if !includes.declares_class(file_idx, class_scope, class) {
-            return (SymbolKind::Function, None, qual_prefix.to_string());
+            return (SymbolKind::Function, None, qual_prefix);
         }
     }
     // Out-of-line method `void app::Widget::draw()` inherits its enclosing namespace (`app`)
@@ -484,7 +495,7 @@ fn reclassify_ccpp_def<'a>(
     while let Some(ns) = cur.filter(|ns| !ns.is_empty()) {
         if known.contains(ns) {
             if ns.len() > scope.len() {
-                scope = ns.to_string();
+                scope = ns;
             }
             break;
         }
@@ -566,8 +577,8 @@ fn resolve_file_calls(
             file,
             family,
             call,
-            container: caller.container.as_deref(),
-            mod_scope: &caller.module_scope,
+            container: caller.container,
+            mod_scope: caller.module_scope,
         };
         let (resolved, known_external_import) = ctx.resolve_call(&site);
         let mut push = |callee_key: usize, callee_id: &str, confidence| {
@@ -576,7 +587,7 @@ fn resolve_file_calls(
                     called.push(callee_key);
                 }
                 edges.push(Edge {
-                    caller_id: caller.id.clone(),
+                    caller_id: ctx.nodes[caller_key].id.clone(),
                     callee_id: callee_id.to_string(),
                     file: file.path.clone(),
                     line: call.line,
@@ -597,7 +608,7 @@ fn resolve_file_calls(
             push(ext_key, &ext_id, Confidence::External);
         } else {
             for (target_idx, confidence) in resolved {
-                push(target_idx, &indexed[target_idx].id, confidence);
+                push(target_idx, &ctx.nodes[target_idx].id, confidence);
             }
         }
     }
@@ -622,7 +633,7 @@ fn entry_point_indices(indexed: &[IndexedNode], has_incoming: &[bool]) -> Vec<us
         ib.is_main
             .cmp(&ia.is_main)
             .then_with(|| ib.is_exported.cmp(&ia.is_exported))
-            .then_with(|| ia.file_path.cmp(&ib.file_path))
+            .then_with(|| ia.file_path.cmp(ib.file_path))
             .then_with(|| ia.line.cmp(&ib.line))
             .then_with(|| ia.col.cmp(&ib.col))
     });
@@ -641,6 +652,16 @@ pub fn resolve_graph(
         &paths.by_module_path,
     );
     let (rust_path_attr_map, rust_path_attr_names) = build_rust_path_attrs(files, &paths);
+    // What the code outside any function belongs to. A script's top level is where it starts;
+    // elsewhere initializers only run before the real `main`, which must stay the first entry point.
+    let module_defs = [false, true].map(|is_main| RawDef {
+        line: 1,
+        col: 1,
+        is_exported: true,
+        is_main,
+        end_byte: usize::MAX,
+        ..Default::default()
+    });
     let mut defs = DefIndexes::build(files, &paths);
 
     let enclosing: Vec<Vec<(usize, Option<usize>)>> = defs
@@ -648,7 +669,7 @@ pub fn resolve_graph(
         .par_iter()
         .map(|nodes| enclosing_table(nodes, &defs.indexed))
         .collect();
-    let module_nodes = defs.add_module_nodes(files, &enclosing);
+    let module_nodes = defs.add_module_nodes(files, &module_defs, &enclosing);
     let file_indexes: Vec<FileIndex> = (files.par_iter().zip(&defs.file_nodes))
         .map(|(file, nodes)| FileIndex::build(file, nodes, &defs.indexed))
         .collect();
@@ -658,6 +679,7 @@ pub fn resolve_graph(
     // One context per pool thread, so each thread's depth-0 memo cache lives across all its files.
     let make_ctx = || ResolverCtx {
         files,
+        nodes: &defs.nodes,
         indexed: &defs.indexed,
         file_nodes: &defs.file_nodes,
         file_indexes: &file_indexes,
@@ -719,6 +741,9 @@ pub fn resolve_graph(
     }
     edges.par_sort_unstable_by(|a, b| sort_key(a).cmp(&sort_key(b)));
 
+    // Freeing millions of small strings takes longer than exiting with them still allocated.
+    forget(workers);
+    forget((file_indexes, csharp));
     let mut nodes = std::mem::take(&mut defs.nodes);
     let mut entry_points = Vec::new();
     for idx in entry_point_indices(&defs.indexed, &has_incoming) {
@@ -726,9 +751,6 @@ pub fn resolve_graph(
         entry_points.push(nodes[idx].id.clone());
     }
     nodes.extend(external_nodes.into_values());
-    // Freeing millions of small strings takes longer than exiting with them still allocated.
-    forget(workers);
-    forget((file_indexes, csharp));
     forget((defs, paths, enclosing, rust_memos));
     (nodes, edges, entry_points)
 }
@@ -783,15 +805,16 @@ fn heuristic(hits: Vec<(usize, Confidence)>) -> Option<Resolution> {
 
 struct ResolverCtx<'a> {
     files: &'a [ExtractedFile],
-    indexed: &'a [IndexedNode],
+    nodes: &'a [Node],
+    indexed: &'a [IndexedNode<'a>],
     file_nodes: &'a [Vec<usize>],
     file_indexes: &'a [FileIndex<'a>],
-    by_name: &'a NameIndex,
-    by_qualified: &'a NameIndex,
-    by_container_and_name: &'a ByFamily<HashMap<String, HashMap<String, Vec<usize>>>>,
+    by_name: &'a NameIndex<'a>,
+    by_qualified: &'a NameIndex<'a>,
+    by_container_and_name: &'a MethodIndex<'a>,
     by_module_path: &'a HashMap<(LanguageFamily, String), Vec<usize>>,
     by_file_path: &'a HashMap<String, usize>,
-    by_class_name: &'a NameIndex,
+    by_class_name: &'a NameIndex<'a>,
     python_packages: &'a HashSet<String>,
     go_packages: &'a HashMap<PackageKey, Vec<usize>>,
     go_dir_files: &'a HashMap<String, Vec<usize>>,
@@ -910,7 +933,7 @@ impl<'a> ResolverCtx<'a> {
 
     /// Crate directory of the file defining `info`, if that file is known.
     fn node_crate_dir(&self, info: &IndexedNode) -> Option<&str> {
-        let fidx = self.by_file_path.get(&info.file_path)?;
+        let fidx = self.by_file_path.get(info.file_path)?;
         Some(self.crate_dir(*fidx))
     }
 
@@ -1147,7 +1170,7 @@ impl<'a> ResolverCtx<'a> {
                     && if plain {
                         info.file_stem == qual
                     } else {
-                        path_matches_hint(&info.file_path, qual, family)
+                        path_matches_hint(info.file_path, qual, family)
                     }
                     && self.visible_from(i, site)
             });
@@ -1204,7 +1227,7 @@ impl<'a> ResolverCtx<'a> {
         let same_scope = self.named_in(file_idx, name).iter().copied().filter(|&i| {
             let info = &self.indexed[i];
             (info.kind == SymbolKind::Method || info.is_export_only)
-                && info.container.as_deref() == Some(container)
+                && info.container == Some(container)
                 && info.module_scope == site.mod_scope
         });
         if let Some(hits) = some_tagged(same_scope.collect(), Confidence::Exact) {
@@ -1253,11 +1276,10 @@ impl<'a> ResolverCtx<'a> {
             .filter(|&i| {
                 let info = &self.indexed[i];
                 info.kind == SymbolKind::Method
-                    && info.container.as_deref() == Some(container)
+                    && info.container == Some(container)
                     && info.module_scope != site.mod_scope
-                    && (!declares(&info.module_scope)
-                        || (!caller_declares
-                            && home_scope.as_deref() == Some(info.module_scope.as_str())))
+                    && (!declares(info.module_scope)
+                        || (!caller_declares && home_scope.as_deref() == Some(info.module_scope)))
             });
         if let Some(hits) = some_tagged(other_scope.collect(), Confidence::Heuristic) {
             return Some(hits);
@@ -1729,7 +1751,7 @@ fn strip_extension(path: &str) -> &str {
     }
 }
 
-fn module_stem(file_path: &str, family: LanguageFamily) -> String {
+fn module_stem(file_path: &str, family: LanguageFamily) -> &str {
     let path = Path::new(file_path);
     let stem = path
         .file_stem()
@@ -1748,10 +1770,10 @@ fn module_stem(file_path: &str, family: LanguageFamily) -> String {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
         {
-            return parent_name.to_string();
+            return parent_name;
         }
     }
-    stem.to_string()
+    stem
 }
 
 /// Builds, for one file, a sorted `(byte, innermost definition from that byte on)` table so the

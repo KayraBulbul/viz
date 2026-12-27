@@ -203,7 +203,7 @@ impl Target<'_> {
         info.module_scope == scope
             && match self {
                 Target::Function => info.is_package_level(),
-                Target::Method(type_name) => info.container.as_deref() == Some(type_name),
+                Target::Method(type_name) => info.container == Some(type_name),
             }
     }
 
@@ -819,7 +819,7 @@ impl<'a> ResolverCtx<'a> {
             .iter()
             .copied()
             .filter(|&i| {
-                self.rust_context_of(&self.indexed[i].file_path)
+                self.rust_context_of(self.indexed[i].file_path)
                     .is_some_and(|c| c.crate_dir == target_ctx.crate_dir)
             })
             .collect();
@@ -1279,8 +1279,8 @@ impl<'a> ResolverCtx<'a> {
             if !target.is_top_level(info) {
                 continue;
             }
-            let node_mod = normalize_module_path(&info.file_path, LanguageFamily::Rust);
-            let cand_ctx = self.rust_context_of(&info.file_path);
+            let node_mod = normalize_module_path(info.file_path, LanguageFamily::Rust);
+            let cand_ctx = self.rust_context_of(info.file_path);
             let mut matched = false;
             for (_, targets) in &glob_targets {
                 if targets.iter().any(|t| t.has_inline_variant) {
@@ -1288,7 +1288,7 @@ impl<'a> ResolverCtx<'a> {
                 }
                 if targets.iter().any(|t| {
                     t.mod_path == node_mod
-                        && !skip_other_crate_root(&info.file_path, cand_ctx, t.exp_root.as_deref())
+                        && !skip_other_crate_root(info.file_path, cand_ctx, t.exp_root.as_deref())
                 }) {
                     matched = true;
                     fast_multi |= targets.len() > 1;

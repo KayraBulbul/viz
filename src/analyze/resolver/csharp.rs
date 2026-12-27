@@ -41,7 +41,7 @@ const ALIASES: [(&str, &str); 17] = [
 pub(super) struct CsharpTypes<'a> {
     files: &'a [ExtractedFile],
     /// Full name -> the files that declare the type.
-    declared: &'a HashMap<String, Vec<usize>>,
+    declared: &'a HashMap<&'a str, Vec<usize>>,
     /// The full names by their last segment.
     by_last_segment: HashMap<&'a str, Vec<&'a str>>,
     interfaces: HashSet<&'a str>,
@@ -106,7 +106,7 @@ enum Fit {
 impl<'a> CsharpTypes<'a> {
     pub(super) fn build(
         files: &'a [ExtractedFile],
-        declared: &'a HashMap<String, Vec<usize>>,
+        declared: &'a HashMap<&'a str, Vec<usize>>,
     ) -> Self {
         let mut types = Self {
             files,
@@ -153,16 +153,16 @@ impl<'a> CsharpTypes<'a> {
                 }
             }
         }
-        let bases_of = |(full, in_files): (&'a String, &'a Vec<usize>)| {
+        let bases_of = |(&full, in_files): (&&'a str, &'a Vec<usize>)| {
             let mut bases: Vec<&str> = Vec::new();
             for &file in in_files {
                 for text in files[file].class_bases.get(full).into_iter().flatten() {
-                    let scope = full.as_str();
+                    let scope = full;
                     let base = types.find(Written { text, file, scope });
-                    bases.extend(base.filter(|base| base != full));
+                    bases.extend(base.filter(|&base| base != full));
                 }
             }
-            (full.as_str(), bases)
+            (full, bases)
         };
         let bases: HashMap<_, _> = (declared.par_iter().map(bases_of))
             .filter(|(_, bases)| !bases.is_empty())
@@ -182,7 +182,7 @@ impl<'a> CsharpTypes<'a> {
 
     fn declared(&self, full: &str) -> Option<&'a str> {
         let found = self.declared.get_key_value(full);
-        found.map(|(full, _)| full.as_str())
+        found.map(|(full, _)| *full)
     }
 
     /// The usings that apply to `file`.
@@ -554,16 +554,14 @@ impl<'a> ResolverCtx<'a> {
         }
         let mut nearest = HashMap::new();
         for &i in hits {
-            let IndexedNode {
-                container,
-                csharp,
-                file_idx,
-                ..
-            } = &self.indexed[i];
-            let signature = csharp.as_ref().map(|c| (&c.params, c.args, c.type_params));
-            let near = self.csharp.nearness(*file_idx, call.at.file);
+            let info = &self.indexed[i];
+            let signature = info
+                .csharp
+                .as_ref()
+                .map(|c| (&c.params, c.args, c.type_params));
+            let near = self.csharp.nearness(info.file_idx, call.at.file);
             let known = nearest
-                .entry((container, signature))
+                .entry((info.container, signature))
                 .or_insert((near, Vec::new()));
             if near > known.0 {
                 *known = (near, Vec::new());
@@ -658,7 +656,7 @@ impl<'a> ResolverCtx<'a> {
         Some(Written {
             text: self.csharp_def(i)?.params.get(k)?,
             file: info.file_idx,
-            scope: info.container.as_deref().unwrap_or(""),
+            scope: info.container.unwrap_or(""),
         })
     }
 
@@ -680,7 +678,7 @@ impl<'a> ResolverCtx<'a> {
         let (mut exact, mut likely) = (Vec::new(), Vec::new());
         for &i in self.named(CSHARP, call.name) {
             let extends = self.csharp_def(i).is_some_and(|def| def.extends);
-            let class = self.indexed[i].container.as_deref().unwrap_or("");
+            let class = self.indexed[i].container.unwrap_or("");
             if extends && self.takes(i, call, true) && self.csharp_in_scope(class, call.at) {
                 let this = self.csharp_param(i, 0);
                 match this.map(|this| self.csharp.fit(Some(ty), this)) {
@@ -724,7 +722,7 @@ impl<'a> ResolverCtx<'a> {
         let named = self.named(CSHARP, call.name).iter().copied();
         let is_method = |&i: &usize| self.indexed[i].kind == SymbolKind::Method;
         let is_constructor = |&i: &usize| {
-            let class = self.indexed[i].container.as_deref();
+            let class = self.indexed[i].container;
             class.is_some_and(|class| simple_name(class) == call.name)
         };
         let (extensions, own): (Vec<usize>, Vec<usize>) = named
@@ -754,7 +752,7 @@ impl<'a> ResolverCtx<'a> {
     /// The methods that implement or override `i`, unless there are too many to be of use.
     fn csharp_overrides_of(&self, i: usize) -> Vec<usize> {
         let info = &self.indexed[i];
-        let (Some(class), Some(def)) = (info.container.as_deref(), self.csharp_def(i)) else {
+        let (Some(class), Some(def)) = (info.container, self.csharp_def(i)) else {
             return Vec::new();
         };
         let name = last_segment(&info.qualified_name);

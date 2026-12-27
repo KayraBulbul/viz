@@ -11,7 +11,7 @@ impl<'a> ResolverCtx<'a> {
         reachable: &'s [usize],
         with_own: bool,
         name: &'s str,
-    ) -> impl Iterator<Item = (usize, &'a IndexedNode)> + 's {
+    ) -> impl Iterator<Item = (usize, &'a IndexedNode<'a>)> + 's {
         let own = if with_own {
             self.named_in(file_idx, name)
         } else {
@@ -127,7 +127,7 @@ impl<'a> ResolverCtx<'a> {
         in_namespace: impl Fn(&str) -> bool,
     ) -> Vec<usize> {
         self.ccpp_visible(file_idx, reachable, with_own, name)
-            .filter(|(_, info)| info.is_package_level() && in_namespace(&info.module_scope))
+            .filter(|(_, info)| info.is_package_level() && in_namespace(info.module_scope))
             .map(|(i, _)| i)
             .collect()
     }
@@ -173,7 +173,7 @@ impl<'a> ResolverCtx<'a> {
             if exact.is_empty() {
                 for i in self.named_in_files(site.family, reachable, name) {
                     let info = &self.indexed[i];
-                    let ns = info.module_scope.as_str();
+                    let ns = info.module_scope;
                     if info.is_method_of(name)
                         && (scopes.contains(&ns) || usings.namespaces.contains(&ns))
                     {
@@ -211,7 +211,7 @@ impl<'a> ResolverCtx<'a> {
                 let qual_leaf = qual.rsplit("::").next().unwrap_or(qual);
                 for (i, info) in self.ccpp_visible(file_idx, reachable, true, name) {
                     let is_method = info.kind == SymbolKind::Method;
-                    if (is_method && info.container.as_deref() == Some(qual_leaf))
+                    if (is_method && info.container == Some(qual_leaf))
                         || (!is_method && info.module_scope == qual)
                         || (info.is_method_of(name) && in_qualifier(info, qual))
                     {
