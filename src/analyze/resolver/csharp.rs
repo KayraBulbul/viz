@@ -23,6 +23,9 @@ const IMPLICIT_USINGS: [&str; 9] = [
     "System.Linq",
 ];
 
+/// Up to this many full names, comparing with each is faster than building one to look up.
+const MAX_COMPARED: usize = 16;
+
 /// The keywords for types of the framework.
 #[rustfmt::skip]
 const ALIASES: [(&str, &str); 17] = [
@@ -38,9 +41,9 @@ const ALIASES: [(&str, &str); 17] = [
 pub(super) struct CsharpTypes<'a> {
     files: &'a [ExtractedFile],
     /// Full name -> the files that declare the type.
-    declared: &'a HashMap<String, Vec<usize>>,
-    /// The last segments of the full names, to turn away framework types cheaply.
-    simple_names: HashSet<&'a str>,
+    declared: &'a HashMap<&'a str, Vec<usize>>,
+    /// The full names by their last segment.
+    by_last_segment: HashMap<&'a str, Vec<&'a str>>,
     interfaces: HashSet<&'a str>,
     value_types: HashSet<&'a str>,
     /// The types that define conversions, to or from which other types may fit.
@@ -49,6 +52,7 @@ pub(super) struct CsharpTypes<'a> {
     global_usings: Vec<(&'a str, &'a RawImport)>,
     /// What each extension method returns; `None` when those of one name differ.
     extensions: HashMap<&'a str, Option<Written<'a>>>,
+    /// The bases of a type and theirs, nearest first.
     bases: HashMap<&'a str, Vec<&'a str>>,
     /// The types that name a type as their base.
     derived: HashMap<&'a str, Vec<&'a str>>,
@@ -102,20 +106,24 @@ enum Fit {
 impl<'a> CsharpTypes<'a> {
     pub(super) fn build(
         files: &'a [ExtractedFile],
-        declared: &'a HashMap<String, Vec<usize>>,
+        declared: &'a HashMap<&'a str, Vec<usize>>,
     ) -> Self {
         let mut types = Self {
             files,
             declared,
-            simple_names: declared.keys().map(|full| last_segment(full)).collect(),
-            interfaces: HashSet::new(),
-            value_types: HashSet::new(),
-            convertible: HashSet::new(),
+            by_last_segment: HashMap::default(),
+            interfaces: HashSet::default(),
+            value_types: HashSet::default(),
+            convertible: HashSet::default(),
             global_usings: Vec::new(),
-            extensions: HashMap::new(),
-            bases: HashMap::new(),
-            derived: HashMap::new(),
+            extensions: HashMap::default(),
+            bases: HashMap::default(),
+            derived: HashMap::default(),
         };
+        for full in declared.keys() {
+            let same = types.by_last_segment.entry(last_segment(full));
+            same.or_default().push(full);
+        }
         let csharp = files.iter().enumerate();
         for (i, file) in csharp.filter(|(_, file)| file.language == Language::CSharp) {
             let global = file.imports.iter().filter(|imp| imp.is_reexport);
@@ -145,16 +153,16 @@ impl<'a> CsharpTypes<'a> {
                 }
             }
         }
-        let bases_of = |(full, in_files): (&'a String, &'a Vec<usize>)| {
+        let bases_of = |(&full, in_files): (&&'a str, &'a Vec<usize>)| {
             let mut bases: Vec<&str> = Vec::new();
             for &file in in_files {
                 for text in files[file].class_bases.get(full).into_iter().flatten() {
-                    let scope = full.as_str();
+                    let scope = full;
                     let base = types.find(Written { text, file, scope });
-                    bases.extend(base.filter(|base| base != full));
+                    bases.extend(base.filter(|&base| base != full));
                 }
             }
-            (full.as_str(), bases)
+            (full, bases)
         };
         let bases: HashMap<_, _> = (declared.par_iter().map(bases_of))
             .filter(|(_, bases)| !bases.is_empty())
@@ -167,13 +175,14 @@ impl<'a> CsharpTypes<'a> {
         // The map above has no fixed order.
         let derived = types.derived.values_mut();
         derived.for_each(|derived| derived.sort_unstable());
-        types.bases = bases;
+        let all_bases = |&full: &&'a str| (full, walk(full, &bases).split_off(1));
+        types.bases = bases.par_iter().map(|(full, _)| all_bases(full)).collect();
         types
     }
 
     fn declared(&self, full: &str) -> Option<&'a str> {
         let found = self.declared.get_key_value(full);
-        found.map(|(full, _)| full.as_str())
+        found.map(|(full, _)| *full)
     }
 
     /// The usings that apply to `file`.
@@ -198,15 +207,27 @@ impl<'a> CsharpTypes<'a> {
             let alias = usings.find(|u| u.kind == ImportKind::Symbol && u.local_name == first)?;
             self.declared(&join_dot(&full_name(&alias.source_hint), rest))
         };
-        if !self.simple_names.contains(last_segment(name)) {
+        let Some(same) = self.by_last_segment.get(last_segment(name)) else {
             return alias();
-        }
+        };
+        // `outer.name`, if it is one of them.
+        let within = |outer: &str| {
+            if same.len() > MAX_COMPARED || outer.is_empty() || name.is_empty() {
+                return self.declared(&join_dot(outer, name));
+            }
+            let is_it = |full: &&&str| {
+                let rest = full
+                    .strip_suffix(name)
+                    .and_then(|full| full.strip_suffix('.'));
+                rest == Some(outer)
+            };
+            same.iter().find(is_it).copied()
+        };
         enclosing(ty.scope)
             .find_map(|scope| {
-                let nested = |outer| self.declared(&join_dot(outer, name));
-                nested(scope).or_else(|| {
+                within(scope).or_else(|| {
                     let bases = self.with_bases(self.declared(scope)?);
-                    bases.into_iter().skip(1).find_map(nested)
+                    bases.skip(1).find_map(within)
                 })
             })
             .or_else(alias)
@@ -215,20 +236,21 @@ impl<'a> CsharpTypes<'a> {
                 let usings = usings.filter(|u| u.kind != ImportKind::Symbol);
                 let usings = usings.map(|u| u.source_hint.as_str());
                 let mut usings = usings.chain(IMPLICIT_USINGS);
-                usings.find_map(|namespace| self.declared(&join_dot(namespace, name)))
+                usings.find_map(within)
             })
     }
 
     /// `full`, then its bases, nearest first.
-    fn with_bases(&self, full: &'a str) -> Vec<&'a str> {
-        walk(full, &self.bases)
+    fn with_bases(&self, full: &'a str) -> impl Iterator<Item = &'a str> + '_ {
+        let bases = self.bases.get(full).into_iter().flatten();
+        std::iter::once(full).chain(bases.copied())
     }
 
     /// The types whose methods a `full` has: a class does not get those of its interfaces.
     fn with_methods(&self, full: &'a str) -> impl Iterator<Item = &'a str> + '_ {
         let is_class = !self.interfaces.contains(full);
-        let types = self.with_bases(full).into_iter();
-        types.filter(move |ty| !(is_class && self.interfaces.contains(ty)))
+        self.with_bases(full)
+            .filter(move |ty| !(is_class && self.interfaces.contains(ty)))
     }
 
     /// How many directories two files share: several projects can have a type of one name, and
@@ -242,7 +264,7 @@ impl<'a> CsharpTypes<'a> {
     /// The written type of the field, property or method `name` of `full` or of its bases, as
     /// seen from the file `from`.
     fn member(&self, full: &'a str, name: &str, from: usize) -> Option<Written<'a>> {
-        self.with_bases(full).into_iter().find_map(|scope| {
+        self.with_bases(full).find_map(|scope| {
             let found = self.declared.get(scope)?.iter().filter_map(|&file| {
                 let text = self.files[file].member_types.get(scope)?.get(name)?;
                 Some(Written { text, file, scope })
@@ -400,7 +422,7 @@ impl<'a> CsharpTypes<'a> {
             _ if given.is_empty() => Fit::Unknown,
             _ if arg.nullable && !param.nullable && is_value && !boxes => Fit::No,
             (Some(a), Some(b)) if a == b && same_null => Fit::Same,
-            (Some(a), Some(b)) if self.with_bases(a).contains(&b) => Fit::Loose,
+            (Some(a), Some(b)) if self.with_bases(a).any(|a| a == b) => Fit::Loose,
             _ if converts(arg.full) || converts(param.full) => Fit::Unknown,
             (_, Some(_)) => Fit::No,
             (None, None) if given == wanted && element(arg) != element(param) => Fit::Unknown,
@@ -530,18 +552,16 @@ impl<'a> ResolverCtx<'a> {
         if hits.len() < 2 {
             return hits.to_vec();
         }
-        let mut nearest = HashMap::new();
+        let mut nearest = HashMap::default();
         for &i in hits {
-            let IndexedNode {
-                container,
-                csharp,
-                file_idx,
-                ..
-            } = &self.indexed[i];
-            let signature = csharp.as_ref().map(|c| (&c.params, c.args, c.type_params));
-            let near = self.csharp.nearness(*file_idx, call.at.file);
+            let info = &self.indexed[i];
+            let signature = info
+                .csharp
+                .as_ref()
+                .map(|c| (&c.params, c.args, c.type_params));
+            let near = self.csharp.nearness(info.file_idx, call.at.file);
             let known = nearest
-                .entry((container, signature))
+                .entry((info.container, signature))
                 .or_insert((near, Vec::new()));
             if near > known.0 {
                 *known = (near, Vec::new());
@@ -636,7 +656,7 @@ impl<'a> ResolverCtx<'a> {
         Some(Written {
             text: self.csharp_def(i)?.params.get(k)?,
             file: info.file_idx,
-            scope: info.container.as_deref().unwrap_or(""),
+            scope: info.container.unwrap_or(""),
         })
     }
 
@@ -645,7 +665,7 @@ impl<'a> ResolverCtx<'a> {
         let class = match &path.root {
             Root::This => types.declared(call.at.scope),
             // Only a class has constructors, and it comes first.
-            Root::Base => types.with_bases(call.at.scope).get(1).copied(),
+            Root::Base => types.with_bases(call.at.scope).nth(1),
             Root::Type(text) => types.find(Written { text, ..call.at }),
             _ => None,
         };
@@ -658,7 +678,7 @@ impl<'a> ResolverCtx<'a> {
         let (mut exact, mut likely) = (Vec::new(), Vec::new());
         for &i in self.named(CSHARP, call.name) {
             let extends = self.csharp_def(i).is_some_and(|def| def.extends);
-            let class = self.indexed[i].container.as_deref().unwrap_or("");
+            let class = self.indexed[i].container.unwrap_or("");
             if extends && self.takes(i, call, true) && self.csharp_in_scope(class, call.at) {
                 let this = self.csharp_param(i, 0);
                 match this.map(|this| self.csharp.fit(Some(ty), this)) {
@@ -702,7 +722,7 @@ impl<'a> ResolverCtx<'a> {
         let named = self.named(CSHARP, call.name).iter().copied();
         let is_method = |&i: &usize| self.indexed[i].kind == SymbolKind::Method;
         let is_constructor = |&i: &usize| {
-            let class = self.indexed[i].container.as_deref();
+            let class = self.indexed[i].container;
             class.is_some_and(|class| simple_name(class) == call.name)
         };
         let (extensions, own): (Vec<usize>, Vec<usize>) = named
@@ -732,7 +752,7 @@ impl<'a> ResolverCtx<'a> {
     /// The methods that implement or override `i`, unless there are too many to be of use.
     fn csharp_overrides_of(&self, i: usize) -> Vec<usize> {
         let info = &self.indexed[i];
-        let (Some(class), Some(def)) = (info.container.as_deref(), self.csharp_def(i)) else {
+        let (Some(class), Some(def)) = (info.container, self.csharp_def(i)) else {
             return Vec::new();
         };
         let name = last_segment(&info.qualified_name);
@@ -760,7 +780,7 @@ fn walk<'a>(start: &'a str, next: &HashMap<&'a str, Vec<&'a str>>) -> Vec<&'a st
         return found;
     }
     let mut queue = VecDeque::from([start]);
-    let mut seen = HashSet::from([start]);
+    let mut seen = HashSet::from_iter([start]);
     while let Some(full) = queue.pop_front() {
         for &other in next.get(full).into_iter().flatten() {
             if seen.insert(other) {

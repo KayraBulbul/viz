@@ -3,7 +3,7 @@ use crate::analyze::{
     text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::Language;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct OdinExtractor;
@@ -27,7 +27,7 @@ impl LanguageExtractor for OdinExtractor {
             stack: vec![Walk::Enter(root)],
             scopes: Vec::new(),
             fn_ranges: Vec::new(),
-            receivers: HashMap::new(),
+            receivers: HashMap::default(),
             private_tag: None,
             private_block: (0, 0, false),
         };

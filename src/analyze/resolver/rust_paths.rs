@@ -171,8 +171,8 @@ pub(super) fn build_rust_path_attrs(
     let exists = |module_path: &str| {
         rust_mod_exists_in(&paths.by_module_path, &paths.by_file_path, module_path)
     };
-    let mut map = HashMap::new();
-    let mut names = HashSet::new();
+    let mut map = HashMap::default();
+    let mut names = HashSet::default();
     for (file_idx, file) in files.iter().enumerate() {
         let Some(rctx) = paths.rust_contexts[file_idx].as_ref() else {
             continue;

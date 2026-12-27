@@ -93,7 +93,7 @@ impl<'a> ResolverCtx<'a> {
                     imp.imported_name.as_deref().unwrap_or(&call.callee_name)
                 };
                 let allow_local = imp.source_hint.is_empty();
-                let mut visited = HashSet::new();
+                let mut visited = HashSet::default();
                 let mut saw_external = false;
                 let mut class_without_ctor = false;
                 for &target in targets.iter() {
@@ -120,7 +120,7 @@ impl<'a> ResolverCtx<'a> {
                                         target_name,
                                         allow_local,
                                         0,
-                                        &mut HashSet::new(),
+                                        &mut HashSet::default(),
                                     )
                                     .is_empty();
                         }
@@ -157,7 +157,7 @@ impl<'a> ResolverCtx<'a> {
             // CommonJS default class static method or `export default { get() {} }`:
             // `const Base = require('./base'); Base.make();`
             if exact.is_empty() && !call.is_constructor_call {
-                let mut visited = HashSet::new();
+                let mut visited = HashSet::default();
                 for &file in targets {
                     let classes =
                         self.resolve_jsts_class_in_file(file, "default", false, 0, &mut visited);
@@ -183,7 +183,7 @@ impl<'a> ResolverCtx<'a> {
             // or a nested object container (`api.users.list()`).
             let nested = rest.join(".");
             let allow_local = allow_local && nested.is_empty();
-            let mut visited = HashSet::new();
+            let mut visited = HashSet::default();
             for &file in targets {
                 let classes =
                     self.resolve_jsts_class_in_file(file, imported, allow_local, 0, &mut visited);
@@ -194,7 +194,7 @@ impl<'a> ResolverCtx<'a> {
         // Propagate external re-exports on qualified calls (e.g. `export { z } from 'zod';`
         // followed by `z.string()`), so they stay External instead of falling through to the project-wide guess.
         if exact.is_empty() && !saw_external {
-            let mut visited = HashSet::new();
+            let mut visited = HashSet::default();
             saw_external = targets.iter().any(|&target| {
                 let lookup = self.resolve_jsts_symbol_in_file(
                     target,
@@ -213,7 +213,7 @@ impl<'a> ResolverCtx<'a> {
 
     /// Symbol lookup for the call's callee in each of `files` (shared visited set).
     fn symbols_in(&self, files: &[usize], call: &RawCall, exact: &mut BTreeSet<usize>) -> bool {
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let mut saw_external = false;
         for &file in files {
             match self.resolve_jsts_symbol_in_file(
@@ -259,7 +259,7 @@ impl<'a> ResolverCtx<'a> {
         name: &str,
         allow_local_imports: bool,
     ) -> (Vec<usize>, bool) {
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let mut found = Vec::new();
         let mut saw_external = false;
         for &file in files {
@@ -296,7 +296,7 @@ impl<'a> ResolverCtx<'a> {
                 if !call.is_constructor_call {
                     let container = segments[idx..].join(".");
                     let method = &call.callee_name;
-                    let mut visited = HashSet::new();
+                    let mut visited = HashSet::default();
                     for &file in &files {
                         let classes = self.resolve_jsts_class_in_file(
                             file,
@@ -574,7 +574,7 @@ impl<'a> ResolverCtx<'a> {
     }
 
     pub(super) fn jsts_exported_symbol(&self, file_idx: usize, name: &str) -> Option<Vec<usize>> {
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let found =
             self.resolve_jsts_symbol_in_file(file_idx, name, false, false, false, 0, &mut visited);
         match found {

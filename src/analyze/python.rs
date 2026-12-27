@@ -3,7 +3,7 @@ use crate::analyze::{
     RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use tree_sitter::{Node, Tree, TreeCursor};
 
 /// Receiver/target text is cut to this length in a call, so long method chains stay linear.

@@ -10,9 +10,10 @@ pub mod rust;
 
 use crate::schema::{Edge, FileInfo, Language, LanguageFamily, Node, SymbolKind};
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -178,8 +179,8 @@ impl ExtractedFile {
             defs: Vec::new(),
             imports: Vec::new(),
             calls: Vec::new(),
-            class_bases: HashMap::new(),
-            defined_types: HashMap::new(),
+            class_bases: HashMap::default(),
+            defined_types: HashMap::default(),
             declared_mods: Vec::new(),
             package_name: None,
             allow_module_entry: true,
@@ -187,7 +188,7 @@ impl ExtractedFile {
                 language.family(),
                 LanguageFamily::Python | LanguageFamily::JsTs | LanguageFamily::Lua
             ),
-            member_types: HashMap::new(),
+            member_types: HashMap::default(),
             line_count: source.lines().count().max(1),
         }
     }
@@ -259,8 +260,8 @@ pub fn discover_rust_crates(root: &Path, files: &[FileInfo]) -> (RustWorkspaceIn
     let mut info = RustWorkspaceInfo::default();
     let mut fingerprint: BTreeMap<String, String> = BTreeMap::new();
     // Files in one directory share the same nearest manifest, so walk each directory once.
-    let mut walked: HashSet<(&str, &Path)> = HashSet::new();
-    let mut read: HashSet<(&str, String)> = HashSet::new();
+    let mut walked: HashSet<(&str, &Path)> = HashSet::default();
+    let mut read: HashSet<(&str, String)> = HashSet::default();
 
     for file in files {
         let manifest = match file.language {

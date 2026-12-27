@@ -5,7 +5,7 @@ use crate::analyze::{
     MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct LuaExtractor;
@@ -24,12 +24,12 @@ impl LanguageExtractor for LuaExtractor {
             stack: vec![Walk::Enter(root)],
             scopes: Vec::new(),
             fn_ranges: Vec::new(),
-            field_owners: HashMap::new(),
-            visible: HashMap::new(),
+            field_owners: HashMap::default(),
+            visible: HashMap::default(),
             declared: Vec::new(),
             last_binding: 0,
-            followable: HashSet::new(),
-            opaque: HashMap::new(),
+            followable: HashSet::default(),
+            opaque: HashMap::default(),
             factory: None,
         };
         while let Some(event) = ctx.stack.pop() {
@@ -168,7 +168,7 @@ impl<'a> ExtractCtx<'a> {
 
     /// Marks the imports whose name may also hold something else, so that they only give guesses.
     fn mark_uncertain(&mut self) {
-        let mut first: HashMap<(usize, &str), &RawImport> = HashMap::new();
+        let mut first: HashMap<(usize, &str), &RawImport> = HashMap::default();
         let is_rebindable = |imp: &&RawImport| imp.binding != 0 || imp.local_name == "default.()";
         for imp in self.out.imports.iter().filter(is_rebindable) {
             let other = first.entry((imp.binding, &imp.local_name)).or_insert(imp);

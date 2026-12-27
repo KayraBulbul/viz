@@ -203,7 +203,7 @@ impl Target<'_> {
         info.module_scope == scope
             && match self {
                 Target::Function => info.is_package_level(),
-                Target::Method(type_name) => info.container.as_deref() == Some(type_name),
+                Target::Method(type_name) => info.container == Some(type_name),
             }
     }
 
@@ -326,6 +326,12 @@ impl<'a> ResolverCtx<'a> {
             || self.rust_path_attr_names.contains(name)
     }
 
+    /// Whether `name` is defined or renamed (`use ... as name`) anywhere in the project; for any
+    /// other name every search for a definition comes back empty.
+    fn is_rust_definition_name(&self, name: &str) -> bool {
+        !self.named(LanguageFamily::Rust, name).is_empty() || self.rust_aliased_names.contains(name)
+    }
+
     fn is_known_rust_crate_path(&self, qual: &str) -> bool {
         self.rust_crates.contains_key(crate_name(qual))
     }
@@ -428,6 +434,9 @@ impl<'a> ResolverCtx<'a> {
         depth: usize,
         visited: &mut HashSet<VisitKey>,
     ) -> Resolved {
+        if !self.is_rust_definition_name(callee_name) {
+            return nothing();
+        }
         let mut lk = Lookup {
             name: callee_name,
             depth,
@@ -595,7 +604,7 @@ impl<'a> ResolverCtx<'a> {
         callee_name: &str,
         caller_mod_scope: &str,
     ) -> Resolved {
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let mut lk = Lookup::new(callee_name, &mut visited);
         self.resolve_rust_path(file_idx, qual, caller_mod_scope, &mut lk)
     }
@@ -607,6 +616,9 @@ impl<'a> ResolverCtx<'a> {
         caller_mod_scope: &str,
         lk: &mut Lookup,
     ) -> Resolved {
+        if !self.is_rust_definition_name(lk.name) {
+            return nothing();
+        }
         let Some(rctx) = self.rust_contexts[file_idx].as_ref() else {
             return nothing();
         };
@@ -807,14 +819,14 @@ impl<'a> ResolverCtx<'a> {
             .iter()
             .copied()
             .filter(|&i| {
-                self.rust_context_of(&self.indexed[i].file_path)
+                self.rust_context_of(self.indexed[i].file_path)
                     .is_some_and(|c| c.crate_dir == target_ctx.crate_dir)
             })
             .collect();
         let imports_type_externally = || {
             self.rust_files_in(&mod_path, explicit_root_file)
                 .any(|fidx| {
-                    let mut visited = HashSet::new();
+                    let mut visited = HashSet::default();
                     let mut ext = Lookup::new(type_name, &mut visited);
                     self.scope_has_external_named_import(fidx, "", &mut ext)
                 })
@@ -905,7 +917,7 @@ impl<'a> ResolverCtx<'a> {
         }
         let key = (fidx, inline_scope.to_string(), mod_name.to_string());
         self.rust_memos.reexported_mods.get_or_compute(key, || {
-            let mut visited = HashSet::new();
+            let mut visited = HashSet::default();
             let mut lk = Lookup::new(mod_name, &mut visited);
             self.reexported_module_walk(fidx, inline_scope, &mut lk)
                 .into()
@@ -1267,8 +1279,8 @@ impl<'a> ResolverCtx<'a> {
             if !target.is_top_level(info) {
                 continue;
             }
-            let node_mod = normalize_module_path(&info.file_path, LanguageFamily::Rust);
-            let cand_ctx = self.rust_context_of(&info.file_path);
+            let node_mod = normalize_module_path(info.file_path, LanguageFamily::Rust);
+            let cand_ctx = self.rust_context_of(info.file_path);
             let mut matched = false;
             for (_, targets) in &glob_targets {
                 if targets.iter().any(|t| t.has_inline_variant) {
@@ -1276,7 +1288,7 @@ impl<'a> ResolverCtx<'a> {
                 }
                 if targets.iter().any(|t| {
                     t.mod_path == node_mod
-                        && !skip_other_crate_root(&info.file_path, cand_ctx, t.exp_root.as_deref())
+                        && !skip_other_crate_root(info.file_path, cand_ctx, t.exp_root.as_deref())
                 }) {
                     matched = true;
                     fast_multi |= targets.len() > 1;
@@ -1336,7 +1348,7 @@ impl<'a> ResolverCtx<'a> {
     /// Whether `path` names something in the project rather than an external crate.
     fn is_in_project_path(&self, fidx: usize, path: &str, scope: &str) -> bool {
         is_rust_relative_or_crate_path(path)
-            || self.rust_unprefixed_path_is_local(fidx, path, scope, &mut HashSet::new())
+            || self.rust_unprefixed_path_is_local(fidx, path, scope, &mut HashSet::default())
             || self.is_known_rust_crate_path(path)
     }
 
@@ -1376,12 +1388,12 @@ impl<'a> ResolverCtx<'a> {
                 file_idx,
                 path,
                 caller_mod_scope,
-                &mut Lookup::new(name, &mut HashSet::new()),
+                &mut Lookup::new(name, &mut HashSet::default()),
             );
             if !found.0.is_empty() {
                 return Followed::Project(found);
             }
-            let mut ext_visited = HashSet::new();
+            let mut ext_visited = HashSet::default();
             let is_ext_reexport = self.glob_target_has_external_import(
                 file_idx,
                 path,
@@ -1459,8 +1471,8 @@ impl<'a> ResolverCtx<'a> {
         let sym = qualifier.map_or(callee, |q| split_first(q).0);
         let mut tally = Tally::default();
         let mut glob_saw_external = false;
-        let mut glob_visited = HashSet::new();
-        let mut ext_visited = HashSet::new();
+        let mut glob_visited = HashSet::default();
+        let mut ext_visited = HashSet::default();
         let mut resolving = Lookup::new(callee, &mut glob_visited);
         let mut ext_lookup = Lookup::new(sym, &mut ext_visited);
         for imp in scope_imports() {

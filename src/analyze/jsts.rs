@@ -4,7 +4,7 @@ use crate::analyze::{
     MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct TsExtractor;
