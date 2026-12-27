@@ -1364,6 +1364,22 @@ run_test("lsp maps the caller of C# top-level statements to <module>", function(
   end
 end)
 
+run_test("lsp ignores the fields and auto-properties a C# method reads", function()
+  local function node(name, line)
+    return { id = name, name = name, qualified_name = "Order." .. name, kind = "method", file = "A.cs", line = line, end_line = line, col = 1, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = "/p", files = {}, nodes = { node("Save", 1), node("Total", 2) }, edges = {}, entry_points = {} })
+  local function call(name, kind, line)
+    local range = { start = { line = line - 1, character = 0 }, ["end"] = { line = line - 1, character = 1 } }
+    return { to = { name = "Order." .. name, kind = kind, uri = "file:///p/A.cs", range = range, selectionRange = range }, fromRanges = {} }
+  end
+  -- `Total` has a body, so it is a node; `Id` and `_name` are not.
+  local merged = lsp.merge_edges(idx, idx.nodes_by_id.Save, "outgoing", { call("Total", 7, 2), call("Id", 7, 3), call("_name", 8, 4), call("Order()", 6, 5) })
+  local got = vim.tbl_map(function(e) return e.callee_id end, merged)
+  table.sort(got)
+  assert_eq(got, { "Total", "lsp::A.cs::Order.Order:5" }, "callees")
+end)
+
 run_test("lsp-synthesized nodes never become fallback roots", function()
   local tmp = make_temp_dir("lsp_roots")
   local f = tmp .. "/a.py"

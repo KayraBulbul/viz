@@ -462,6 +462,12 @@ local function match_or_create_node(index, item, mode, to_col)
       end
     end
 
+    -- C# servers also list the fields and auto-properties that a method reads or that call it to initialize
+    -- themselves; only a method (6), constructor (9), function (12) or operator (25) counts here.
+    if vim.endswith(rel_path, ".cs") and not vim.list_contains({ 6, 9, 12, 25 }, item.kind) then
+      return nil
+    end
+
     -- Synthesize a lightweight project node for LSP-discovered definitions missed by Tree-sitter.
     return get_or_add_node(index, {
       id = string.format("lsp::%s::%s:%d", rel_path, display_name, item_line),
