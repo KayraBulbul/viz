@@ -594,7 +594,12 @@ run_test("tree handles cycles, incoming without fallback, dedup, externals, Unic
   rows = tree_mod.render(st)
   assert_eq(#rows, 4, "external shown")
 
-  -- Unicode case-insensitive filter
+  -- Unicode case-insensitive filter, also when an ASCII filter meets a letter that lowercases to ASCII
+  local lonely = idx.nodes_by_id["a.py::lonely:10"]
+  lonely.name = "\196\176stanbul"
+  tree_mod.set_filter(st, "istanbul")
+  assert_eq(tree_mod.get_root_ids(st), { lonely.id }, "an ASCII filter finds a dotted capital I")
+  lonely.name = "lonely"
   tree_mod.set_filter(st, "éCLAIR")
   rows = tree_mod.render(st)
   assert_eq(#rows, 1, "unicode filter matched")

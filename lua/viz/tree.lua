@@ -106,14 +106,22 @@ local function lowercase(s)
   return s:lower()
 end
 
-local function contains(s, needle_lower)
-  return s ~= nil and lowercase(s):find(needle_lower, 1, true) ~= nil
-end
-
-local function node_matches_filter(node, needle_lower)
-  return contains(node.name, needle_lower)
-    or contains(node.qualified_name, needle_lower)
-    or contains(node.file, needle_lower)
+--- Function that tells whether a node matches `filter`, ignoring case.
+local function filter_matcher(filter)
+  local needle = lowercase(filter)
+  local ascii = not needle:find("[\128-\255]")
+  local function contains(s)
+    if s == nil then
+      return false
+    end
+    -- `string.lower` is several times faster, and finds ASCII text unless `s` has one of the two
+    -- other characters with an ASCII lowercase: "İ" and the Kelvin sign.
+    local simple = ascii and not (s:find("\196\176", 1, true) or s:find("\226\132\170", 1, true))
+    return (simple and s:lower() or lowercase(s)):find(needle, 1, true) ~= nil
+  end
+  return function(node)
+    return contains(node.name) or contains(node.qualified_name) or contains(node.file)
+  end
 end
 
 local function raw_edges(state, node_id)
@@ -185,7 +193,7 @@ local function collect_base_roots(state)
 end
 
 --- In cursor mode, search the subgraph reachable from the cursor root(s) via BFS (the visited set bounds it).
-local function collect_reachable_matches(state, needle_lower)
+local function collect_reachable_matches(state, matches)
   local nodes_by_id = state.index.nodes_by_id
   local matched = {}
   local queue = vim.list_slice(state.root_node_ids)
@@ -200,7 +208,7 @@ local function collect_reachable_matches(state, needle_lower)
     head = head + 1
     local node = nodes_by_id[curr_id]
     if state.show_external or not node.external then
-      if node_matches_filter(node, needle_lower) then
+      if matches(node) then
         matched[#matched + 1] = curr_id
       end
       for _, edge in ipairs(raw_edges(state, curr_id)) do
@@ -215,9 +223,9 @@ local function collect_reachable_matches(state, needle_lower)
   return matched
 end
 
-local function collect_filtered_roots(state, needle_lower)
+local function collect_filtered_roots(state, matches)
   if state.root_node_ids then
-    return collect_reachable_matches(state, needle_lower)
+    return collect_reachable_matches(state, matches)
   end
 
   local index = state.index
@@ -231,12 +239,12 @@ local function collect_filtered_roots(state, needle_lower)
   -- Project mode: entry points first, then all remaining project nodes, then externals if enabled.
   for _, id in ipairs(index.entry_points) do
     local node = index.nodes_by_id[id]
-    if (state.show_external or not node.external) and node_matches_filter(node, needle_lower) then
+    if (state.show_external or not node.external) and matches(node) then
       add(node)
     end
   end
   for _, node in ipairs(index.all_project_nodes) do
-    if not seen[node.id] and node_matches_filter(node, needle_lower) then
+    if not seen[node.id] and matches(node) then
       add(node)
     end
   end
@@ -245,7 +253,7 @@ local function collect_filtered_roots(state, needle_lower)
   for id, node in pairs(index.nodes_by_id) do
     local lsp_added = id:find("^lsp::") or node.name == "<module>"
     local wanted = node.external and state.show_external or not node.external and lsp_added
-    if wanted and not seen[id] and node_matches_filter(node, needle_lower) then
+    if wanted and not seen[id] and matches(node) then
       rest[#rest + 1] = node
     end
   end
@@ -265,7 +273,7 @@ function M.get_root_ids(state)
   if state.filter == "" then
     return collect_base_roots(state)
   end
-  return collect_filtered_roots(state, lowercase(state.filter))
+  return collect_filtered_roots(state, filter_matcher(state.filter))
 end
 
 --- Display pieces of `row` in order (indent, glyph, name, count, cycle tag, edge tag, location),
