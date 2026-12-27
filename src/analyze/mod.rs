@@ -11,12 +11,13 @@ pub mod rust;
 use crate::schema::{Edge, FileInfo, Language, LanguageFamily, Node, SymbolKind};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
-use tree_sitter::{Node as TsNode, Parser};
+use tree_sitter::{Node as TsNode, Parser, TreeCursor};
 
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SIGNATURE_LEN: usize = 160;
@@ -228,14 +229,17 @@ pub fn analyze_files(
     files: &[FileInfo],
     rust_ws: &RustWorkspaceInfo,
 ) -> (Vec<Node>, Vec<Edge>, Vec<String>, bool) {
-    // Parallel collection keeps file order, so warnings print sorted by path.
-    let results: Vec<_> = files
-        .par_iter()
-        .map(|file| parse_single_file(root, file))
+    // Largest files first, so that a huge one does not start late and finish long after the rest.
+    let mut by_size: Vec<_> = files.iter().collect();
+    by_size.sort_unstable_by_key(|file| Reverse(file.size));
+    let results: BTreeMap<_, _> = by_size
+        .into_iter()
+        .par_bridge()
+        .map(|file| (&file.path, parse_single_file(root, file)))
         .collect();
     let mut complete = true;
     let mut extracted = Vec::with_capacity(results.len());
-    for result in results {
+    for result in results.into_values() {
         match result {
             Ok(file) => extracted.push(file),
             Err((transient, msg)) => {
@@ -245,7 +249,6 @@ pub fn analyze_files(
         }
     }
 
-    extracted.sort_by(|a, b| a.path.cmp(&b.path));
     let (nodes, edges, entry_points) = resolver::resolve_graph(&extracted, rust_ws);
     std::mem::forget(extracted);
     (nodes, edges, entry_points, complete)
@@ -808,6 +811,37 @@ pub(crate) fn name_of<'a>(node: TsNode<'_>, source: &'a str) -> Option<&'a str> 
 
 pub(crate) fn named_children(node: TsNode<'_>) -> Vec<TsNode<'_>> {
     node.named_children(&mut node.walk()).collect()
+}
+
+/// The children of `node` that have children themselves. The walks only visit these: most nodes
+/// are leaves, and an extractor that handles one on its own has to ask for it (like the C# one for
+/// the `x` of `x => ...`).
+pub(crate) fn inner_children<'t: 'c, 'c>(
+    node: TsNode<'t>,
+    cursor: &'c mut TreeCursor<'t>,
+) -> impl Iterator<Item = TsNode<'t>> + 'c {
+    // The children left to visit, and the nodes in them: once these are equally many, the rest
+    // are leaves.
+    let mut children = node.child_count() as usize;
+    let mut nodes = node.descendant_count() - 1;
+    if nodes > children {
+        cursor.reset(node);
+        cursor.goto_first_child();
+    }
+    std::iter::from_fn(move || {
+        while nodes > children {
+            let child = cursor.node();
+            children -= 1;
+            nodes -= child.descendant_count();
+            if nodes > children {
+                cursor.goto_next_sibling();
+            }
+            if child.child_count() > 0 {
+                return Some(child);
+            }
+        }
+        None
+    })
 }
 
 /// Records the type `name` as declared in `scope` (an `ExtractedFile::defined_types` entry).

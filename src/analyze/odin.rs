@@ -1,6 +1,6 @@
 use crate::analyze::{
-    define_type, format_signature, named_child_of_kind, named_children, qualify, text,
-    ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    define_type, format_signature, inner_children, named_child_of_kind, named_children, qualify,
+    text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::Language;
 use std::collections::HashMap;
@@ -73,7 +73,7 @@ struct ExtractCtx<'a> {
 impl<'a> ExtractCtx<'a> {
     fn push_children(&mut self, node: Node<'a>) {
         let base = self.stack.len();
-        let children = node.named_children(&mut self.cursor);
+        let children = inner_children(node, &mut self.cursor);
         self.stack.extend(children.map(Walk::Enter));
         self.stack[base..].reverse();
     }

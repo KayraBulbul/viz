@@ -4908,6 +4908,19 @@ fn python_long_receiver_keeps_its_import_root_for_resolution() {
 }
 
 #[test]
+fn python_calls_inside_a_broken_operator_are_kept() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(dir.path().join("a.py"), "x is f())\n~not").expect("write a.py");
+
+    let graph = scan_no_cache(&dir);
+    let module = find_node(&graph, "a.py", "a.py::<module>");
+    assert_eq!(
+        edges_from(&graph, &module.id),
+        [("ext::f", Confidence::External)]
+    );
+}
+
+#[test]
 fn rust_external_import_is_not_shadowed_by_memoized_deep_query() {
     // `x` re-exports `clap::Thing` through a glob chain, and crate `b` has its own `Thing`.
     // The deep query for `crate::x::Thing::go()` must not leak a memoized answer into the

@@ -1,6 +1,6 @@
 use crate::analyze::{
-    define_type, format_signature, header, node_text, qualify, strip_quotes, text, ExtractedFile,
-    ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    define_type, format_signature, header, inner_children, node_text, qualify, strip_quotes, text,
+    ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -171,15 +171,15 @@ impl<'a> ExtractCtx<'a> {
             if marks != self.marks() {
                 stack.push(WalkEvent::Exit(marks));
             }
-            // Anonymous tokens never match a kind above and have no children.
             // A stray `}` outside functions: recovery closed one early and its locals spilled out.
             spilled |= self.fn_defs == 0
                 && !spilled
+                && node.has_error()
                 && node
                     .named_children(&mut cursor)
                     .any(|n| n.is_error() && self.source[n.byte_range()].starts_with('}'));
             let first_child = stack.len();
-            stack.extend(node.named_children(&mut cursor).map(WalkEvent::Enter));
+            stack.extend(inner_children(node, &mut cursor).map(WalkEvent::Enter));
             stack[first_child..].reverse();
         }
     }

@@ -1,7 +1,8 @@
 use crate::analyze::odin::FILE_PRIVATE;
 use crate::analyze::{
-    define_type, named_child_of_kind, named_children, node_text, path_heads, qualify, strip_quotes,
-    text, ExtractedFile, LanguageExtractor, RawCall, RawDef, RawImport, MAX_QUALIFIED_SCOPES,
+    define_type, inner_children, named_child_of_kind, named_children, node_text, path_heads,
+    qualify, strip_quotes, text, ExtractedFile, LanguageExtractor, RawCall, RawDef, RawImport,
+    MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -23,7 +24,7 @@ impl LanguageExtractor for LuaExtractor {
             stack: vec![Walk::Enter(root)],
             scopes: Vec::new(),
             fn_ranges: Vec::new(),
-            table_owners: HashMap::new(),
+            field_owners: HashMap::new(),
             visible: HashMap::new(),
             declared: Vec::new(),
             last_binding: 0,
@@ -91,9 +92,9 @@ struct ExtractCtx<'a> {
     scopes: Vec<String>,
     /// Byte ranges of the enclosing function bodies; empty at module level.
     fn_ranges: Vec<(usize, usize)>,
-    /// Maps a table constructor's node `id()` to its owning table name
+    /// Maps the `id()` of a field in a table constructor to the name of the table that owns it
     /// (e.g. `"M"`, `"M.sub"`, `"default"`) and that name's binding.
-    table_owners: HashMap<usize, (String, usize)>,
+    field_owners: HashMap<usize, (String, usize)>,
     /// The bindings each name has here, innermost last; a global's is at the bottom. Every
     /// declared local, parameter and loop variable is a binding of its own, and so is every
     /// global of the file. `0` stands for what the file returns.
@@ -113,7 +114,7 @@ struct ExtractCtx<'a> {
 impl<'a> ExtractCtx<'a> {
     fn push_children(&mut self, node: Node<'a>) {
         let base = self.stack.len();
-        let children = node.named_children(&mut self.cursor);
+        let children = inner_children(node, &mut self.cursor);
         self.stack.extend(children.map(Walk::Enter));
         self.stack[base..].reverse();
     }
@@ -214,7 +215,10 @@ impl<'a> ExtractCtx<'a> {
     fn enter_table(&mut self, table: Node<'a>, owner: String, binding: usize, scope: String) {
         define_type(&mut self.out.defined_types, "", &owner);
         self.followable.insert(binding);
-        self.table_owners.insert(table.id(), (owner, binding));
+        for field in named_children(table) {
+            self.field_owners
+                .insert(field.id(), (owner.clone(), binding));
+        }
         self.open_frame();
         self.scopes.push(scope);
         self.push_children(table);
@@ -439,12 +443,7 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn handle_table_field(&mut self, node: Node<'a>) -> bool {
-        let Some((owner, binding)) = node
-            .parent()
-            .filter(|p| p.kind() == "table_constructor")
-            .and_then(|p| self.table_owners.get(&p.id()))
-            .cloned()
-        else {
+        let Some((owner, binding)) = self.field_owners.remove(&node.id()) else {
             return false;
         };
         let (Some(name_node), Some(raw_val)) = (

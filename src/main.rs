@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process;
 use viz::{write_scan, ScanOptions};
 
+/// Parsing on many threads allocates a lot, and system allocators are slow at that.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "viz",
@@ -37,7 +41,24 @@ enum Commands {
     },
 }
 
+/// Tree-sitter does not check for null, so a failed allocation must not return.
+unsafe extern "C" fn allocation_failed(_: std::ffi::c_int, _: *mut std::ffi::c_void) {
+    eprintln!("viz: memory allocation failed");
+    process::abort();
+}
+
 fn main() {
+    // SAFETY: nothing has used Tree-sitter yet, all four functions belong to mimalloc, and the
+    // handler keeps them from returning null.
+    unsafe {
+        libmimalloc_sys::mi_register_error(Some(allocation_failed), std::ptr::null_mut());
+        tree_sitter::set_allocator(Some(tree_sitter::Allocator {
+            malloc: libmimalloc_sys::mi_malloc,
+            calloc: libmimalloc_sys::mi_calloc,
+            realloc: libmimalloc_sys::mi_realloc,
+            free: libmimalloc_sys::mi_free,
+        }));
+    }
     let Commands::Scan {
         path,
         no_cache,
