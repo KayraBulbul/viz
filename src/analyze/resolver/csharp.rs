@@ -49,6 +49,7 @@ pub(super) struct CsharpTypes<'a> {
     global_usings: Vec<(&'a str, &'a RawImport)>,
     /// What each extension method returns; `None` when those of one name differ.
     extensions: HashMap<&'a str, Option<Written<'a>>>,
+    /// The bases of a type and theirs, nearest first.
     bases: HashMap<&'a str, Vec<&'a str>>,
     /// The types that name a type as their base.
     derived: HashMap<&'a str, Vec<&'a str>>,
@@ -167,7 +168,8 @@ impl<'a> CsharpTypes<'a> {
         // The map above has no fixed order.
         let derived = types.derived.values_mut();
         derived.for_each(|derived| derived.sort_unstable());
-        types.bases = bases;
+        let all_bases = |&full: &&'a str| (full, walk(full, &bases).split_off(1));
+        types.bases = bases.par_iter().map(|(full, _)| all_bases(full)).collect();
         types
     }
 
@@ -206,7 +208,7 @@ impl<'a> CsharpTypes<'a> {
                 let nested = |outer| self.declared(&join_dot(outer, name));
                 nested(scope).or_else(|| {
                     let bases = self.with_bases(self.declared(scope)?);
-                    bases.into_iter().skip(1).find_map(nested)
+                    bases.skip(1).find_map(nested)
                 })
             })
             .or_else(alias)
@@ -220,15 +222,16 @@ impl<'a> CsharpTypes<'a> {
     }
 
     /// `full`, then its bases, nearest first.
-    fn with_bases(&self, full: &'a str) -> Vec<&'a str> {
-        walk(full, &self.bases)
+    fn with_bases(&self, full: &'a str) -> impl Iterator<Item = &'a str> + '_ {
+        let bases = self.bases.get(full).into_iter().flatten();
+        std::iter::once(full).chain(bases.copied())
     }
 
     /// The types whose methods a `full` has: a class does not get those of its interfaces.
     fn with_methods(&self, full: &'a str) -> impl Iterator<Item = &'a str> + '_ {
         let is_class = !self.interfaces.contains(full);
-        let types = self.with_bases(full).into_iter();
-        types.filter(move |ty| !(is_class && self.interfaces.contains(ty)))
+        self.with_bases(full)
+            .filter(move |ty| !(is_class && self.interfaces.contains(ty)))
     }
 
     /// How many directories two files share: several projects can have a type of one name, and
@@ -242,7 +245,7 @@ impl<'a> CsharpTypes<'a> {
     /// The written type of the field, property or method `name` of `full` or of its bases, as
     /// seen from the file `from`.
     fn member(&self, full: &'a str, name: &str, from: usize) -> Option<Written<'a>> {
-        self.with_bases(full).into_iter().find_map(|scope| {
+        self.with_bases(full).find_map(|scope| {
             let found = self.declared.get(scope)?.iter().filter_map(|&file| {
                 let text = self.files[file].member_types.get(scope)?.get(name)?;
                 Some(Written { text, file, scope })
@@ -400,7 +403,7 @@ impl<'a> CsharpTypes<'a> {
             _ if given.is_empty() => Fit::Unknown,
             _ if arg.nullable && !param.nullable && is_value && !boxes => Fit::No,
             (Some(a), Some(b)) if a == b && same_null => Fit::Same,
-            (Some(a), Some(b)) if self.with_bases(a).contains(&b) => Fit::Loose,
+            (Some(a), Some(b)) if self.with_bases(a).any(|a| a == b) => Fit::Loose,
             _ if converts(arg.full) || converts(param.full) => Fit::Unknown,
             (_, Some(_)) => Fit::No,
             (None, None) if given == wanted && element(arg) != element(param) => Fit::Unknown,
@@ -645,7 +648,7 @@ impl<'a> ResolverCtx<'a> {
         let class = match &path.root {
             Root::This => types.declared(call.at.scope),
             // Only a class has constructors, and it comes first.
-            Root::Base => types.with_bases(call.at.scope).get(1).copied(),
+            Root::Base => types.with_bases(call.at.scope).nth(1),
             Root::Type(text) => types.find(Written { text, ..call.at }),
             _ => None,
         };
