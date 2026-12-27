@@ -1,9 +1,10 @@
+use crate::analyze::csharp::CsharpDef;
 use crate::analyze::odin::{BUILTIN, FILE_PRIVATE};
 use crate::analyze::{
     rust_crate_context, ExtractedFile, ImportKind, RawCall, RawDef, RawImport, RustCrateContext,
     RustWorkspaceInfo,
 };
-use crate::schema::{Confidence, Edge, LanguageFamily, Node, SymbolKind};
+use crate::schema::{Confidence, Edge, Language, LanguageFamily, Node, SymbolKind};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -11,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 mod ccpp;
+mod csharp;
 mod go;
 mod jsts;
 mod lua;
@@ -19,7 +21,7 @@ mod python;
 mod rust;
 mod rust_paths;
 
-use {ccpp::*, go::*, jsts::*, lua::*, rust::*, rust_paths::*};
+use {ccpp::*, csharp::*, go::*, jsts::*, lua::*, rust::*, rust_paths::*};
 
 const MAX_HEURISTIC_TARGETS: usize = 8;
 const MAX_REEXPORT_DEPTH: usize = 4;
@@ -66,6 +68,7 @@ struct IndexedNode {
     is_main: bool,
     start_byte: usize,
     end_byte: usize,
+    csharp: Option<CsharpDef>,
 }
 
 impl IndexedNode {
@@ -276,10 +279,10 @@ fn go_package_key(file: &ExtractedFile) -> PackageKey {
 
 /// One table per language family, so lookups by `&str` need no `(family, String)` key.
 #[derive(Default)]
-struct ByFamily<T>([T; 7]);
+struct ByFamily<T>([T; 8]);
 
 // `ByFamily` holds one slot per `LanguageFamily` variant, indexed by discriminant.
-const _: () = assert!(LanguageFamily::Odin as usize == 6);
+const _: () = assert!(LanguageFamily::CSharp as usize == 7);
 
 impl<T> ByFamily<T> {
     fn of(&self, family: LanguageFamily) -> &T {
@@ -361,6 +364,7 @@ impl DefIndexes {
                     is_main: def.is_main,
                     start_byte: def.start_byte,
                     end_byte: def.end_byte,
+                    csharp: def.csharp.clone(),
                 });
                 ix.file_nodes[file_idx].push(idx);
                 let by_name = ix.by_name.of_mut(family);
@@ -439,12 +443,10 @@ impl DefIndexes {
                 takes_self: false,
                 // A script's top level is where it starts; elsewhere initializers only run
                 // before the real `main`, which must stay the first entry point.
-                is_main: matches!(
-                    family,
-                    LanguageFamily::Python | LanguageFamily::JsTs | LanguageFamily::Lua
-                ),
+                is_main: file.is_script,
                 start_byte: 0,
                 end_byte: usize::MAX,
+                csharp: None,
             });
         }
         module_nodes
@@ -651,6 +653,7 @@ pub fn resolve_graph(
         .collect();
 
     let rust_memos = RustMemos::default();
+    let csharp = CsharpTypes::build(files, defs.by_class_name.of(LanguageFamily::CSharp));
     // One context per pool thread, so each thread's depth-0 memo cache lives across all its files.
     let make_ctx = || ResolverCtx {
         files,
@@ -678,6 +681,8 @@ pub fn resolve_graph(
         rust_path_attr_map: &rust_path_attr_map,
         rust_path_attr_names: &rust_path_attr_names,
         rust_memos: &rust_memos,
+        csharp: &csharp,
+        csharp_overrides: RefCell::default(),
         external_import_cache: RefCell::new(HashMap::new()),
         lua_lookups: RefCell::default(),
     };
@@ -808,6 +813,9 @@ struct ResolverCtx<'a> {
     external_import_cache: RefCell<HashMap<VisitKey, bool>>,
     /// Memoizes what a dotted path called in a Lua file resolves to through its imports.
     lua_lookups: RefCell<HashMap<(usize, usize, String), ImportLookup>>,
+    csharp: &'a CsharpTypes<'a>,
+    /// Memoizes what implements or overrides a C# method.
+    csharp_overrides: RefCell<HashMap<usize, Vec<usize>>>,
 }
 
 impl<'a> ResolverCtx<'a> {
@@ -921,6 +929,9 @@ impl<'a> ResolverCtx<'a> {
     /// Resolves one call through the language-independent ladder: receiver rules, explicit
     /// paths, same-file scope, imports, builtins, then project-wide guesses.
     fn resolve_call(&self, site: &CallSite) -> Resolution {
+        if let Some(call) = &site.call.csharp {
+            return self.resolve_csharp_call(site, call);
+        }
         self.resolve_receiver_call(site)
             .or_else(|| self.resolve_explicit_path(site))
             .or_else(|| self.or_lua_bindings(site, self.resolve_in_same_file(site)?))
@@ -1568,6 +1579,7 @@ impl<'a> ResolverCtx<'a> {
             LanguageFamily::CCpp => self.resolve_ccpp_imports(site),
             LanguageFamily::Python => self.resolve_python_imports(site),
             LanguageFamily::Odin => self.resolve_odin_imports(site),
+            LanguageFamily::CSharp => ImportLookup::NotImported,
         }
     }
 }

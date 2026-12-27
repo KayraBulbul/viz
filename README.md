@@ -23,7 +23,7 @@ It needs no language server and no build of your project. When a language server
 
 ## Features
 
-- **9 languages**: TypeScript (with TSX), JavaScript (with JSX), Python, Rust, Go, Lua, Odin, C and C++.
+- **10 languages**: TypeScript (with TSX), JavaScript (with JSX), Python, Rust, Go, Lua, Odin, C, C++ and C#.
 - **Both directions**: outgoing calls (what does this call?) and incoming calls (who calls this?).
 - **Start anywhere**: from the project's entry points with `:Viz`, or from the function under the cursor with `:VizCursor`.
 - **Live preview**: the right pane shows the highlighted source of the selected function.
@@ -215,6 +215,8 @@ The graph is printed on stdout as one JSON object:
 viz reads syntax and does not run a compiler or type checker. Calls made through dynamic dispatch, function pointers or reflection can be missed, matched as a best guess (`~`), or left unresolved and shown as external. The `lsp` option, on by default, fills in some of these when a language server is attached.
 
 Odin packages are directories: a call resolves within its file, then its package, then through `import` paths. Relative imports and the `core:`, `vendor:` and `base:` collections resolve when those directories are inside the scanned tree, so scan an Odin installation root to link `core:fmt` and friends (a `core/` directory of your own takes its place); other imports are external. Calls through struct fields (`obj->proc()`) stay external, and `when`-conditional or OS-suffixed duplicates are best guesses.
+
+C# types are read from the source, across files, `partial` declarations and `global using`s. A call through an interface or abstract method also shows what implements it as best guesses, and so do overloads that the argument types do not tell apart. Reading a property, using an operator and invoking a delegate are not shown as calls.
 
 ## Contributing
 

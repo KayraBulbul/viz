@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const ANALYZER_VERSION: &str = "0.1.0-ts-15";
+pub const ANALYZER_VERSION: &str = "0.1.0-ts-16";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LanguageFamily {
@@ -13,6 +13,7 @@ pub enum LanguageFamily {
     Lua,
     CCpp,
     Odin,
+    CSharp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,6 +30,7 @@ pub enum Language {
     C,
     Cpp,
     Odin,
+    CSharp,
 }
 
 impl Language {
@@ -49,6 +51,7 @@ impl Language {
             b"go" => Some(Self::Go),
             b"lua" => Some(Self::Lua),
             b"odin" => Some(Self::Odin),
+            b"cs" => Some(Self::CSharp),
             b"c" | b"h" => Some(Self::C),
             b"cc" | b"cpp" | b"cxx" | b"hh" | b"hpp" | b"hxx" => Some(Self::Cpp),
             _ => None,
@@ -68,6 +71,7 @@ impl Language {
             Self::C => "c",
             Self::Cpp => "cpp",
             Self::Odin => "odin",
+            Self::CSharp => "csharp",
         }
     }
 
@@ -80,6 +84,7 @@ impl Language {
             Self::Lua => LanguageFamily::Lua,
             Self::C | Self::Cpp => LanguageFamily::CCpp,
             Self::Odin => LanguageFamily::Odin,
+            Self::CSharp => LanguageFamily::CSharp,
         }
     }
 }
@@ -180,6 +185,10 @@ mod tests {
         assert_eq!(
             Language::from_path(Path::new("main.ODIN")),
             Some(Language::Odin)
+        );
+        assert_eq!(
+            Language::from_path(Path::new("Program.cs")),
+            Some(Language::CSharp)
         );
         assert_eq!(Language::from_path(Path::new("README.md")), None);
     }

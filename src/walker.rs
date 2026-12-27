@@ -103,6 +103,7 @@ fn should_skip_dir(path: &Path) -> bool {
     };
     ALWAYS_SKIPPED_DIRS.contains(&name)
         || path.join("pyvenv.cfg").is_file()
+        || (name == "obj" && path.join("project.assets.json").is_file())
         || (name == "target"
             && (path.join("CACHEDIR.TAG").is_file() || path.with_file_name("Cargo.toml").is_file()))
 }
@@ -225,12 +226,22 @@ mod tests {
         fs::write(dir.path().join("env/pyvenv.cfg"), "home = /usr/bin\n").expect("write cfg");
         fs::write(dir.path().join("env/site.py"), "def s(): pass\n").expect("write site");
 
+        // What a .NET build leaves behind, which is not every directory named `obj`.
+        fs::create_dir(dir.path().join("obj")).expect("create obj");
+        fs::write(dir.path().join("obj/project.assets.json"), "{}").expect("write assets");
+        fs::write(dir.path().join("obj/Gen.cs"), "class Gen { }\n").expect("write Gen.cs");
+        fs::create_dir(dir.path().join("src/obj")).expect("create src/obj");
+        fs::write(dir.path().join("src/obj/Mesh.cs"), "class Mesh { }\n").expect("write Mesh.cs");
+
         fs::create_dir_all(dir.path().join("src/venv")).expect("create src/venv");
         fs::write(dir.path().join("src/venv/helper.py"), "def h(): pass\n").expect("write helper");
 
         let files = collect_files(dir.path()).expect("collect files");
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, vec!["src/target/mod.rs", "src/venv/helper.py"]);
+        assert_eq!(
+            paths,
+            vec!["src/obj/Mesh.cs", "src/target/mod.rs", "src/venv/helper.py"]
+        );
     }
 
     #[test]
