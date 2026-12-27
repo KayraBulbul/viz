@@ -276,10 +276,10 @@ fn go_package_key(file: &ExtractedFile) -> PackageKey {
 
 /// One table per language family, so lookups by `&str` need no `(family, String)` key.
 #[derive(Default)]
-struct ByFamily<T>([T; 7]);
+struct ByFamily<T>([T; 8]);
 
 // `ByFamily` holds one slot per `LanguageFamily` variant, indexed by discriminant.
-const _: () = assert!(LanguageFamily::Odin as usize == 6);
+const _: () = assert!(LanguageFamily::CSharp as usize == 7);
 
 impl<T> ByFamily<T> {
     fn of(&self, family: LanguageFamily) -> &T {
@@ -439,10 +439,7 @@ impl DefIndexes {
                 takes_self: false,
                 // A script's top level is where it starts; elsewhere initializers only run
                 // before the real `main`, which must stay the first entry point.
-                is_main: matches!(
-                    family,
-                    LanguageFamily::Python | LanguageFamily::JsTs | LanguageFamily::Lua
-                ),
+                is_main: file.is_script,
                 start_byte: 0,
                 end_byte: usize::MAX,
             });
@@ -1568,6 +1565,7 @@ impl<'a> ResolverCtx<'a> {
             LanguageFamily::CCpp => self.resolve_ccpp_imports(site),
             LanguageFamily::Python => self.resolve_python_imports(site),
             LanguageFamily::Odin => self.resolve_odin_imports(site),
+            LanguageFamily::CSharp => ImportLookup::NotImported,
         }
     }
 }

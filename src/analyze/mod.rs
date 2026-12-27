@@ -1,4 +1,5 @@
 pub mod ccpp;
+pub mod csharp;
 pub mod go;
 pub mod jsts;
 pub mod lua;
@@ -7,7 +8,7 @@ pub mod python;
 pub mod resolver;
 pub mod rust;
 
-use crate::schema::{Edge, FileInfo, Language, Node, SymbolKind};
+use crate::schema::{Edge, FileInfo, Language, LanguageFamily, Node, SymbolKind};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -44,6 +45,7 @@ pub struct RawDef {
     pub is_main: bool,
     pub start_byte: usize,
     pub end_byte: usize,
+    pub csharp: Option<csharp::CsharpDef>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -86,6 +88,7 @@ pub struct RawCall {
     pub binding: usize,
     /// Lua: the callee may be something else than what it is bound to.
     pub uncertain: bool,
+    pub csharp: Option<Box<csharp::CsharpCall>>,
 }
 
 impl RawDef {
@@ -128,6 +131,7 @@ impl RawCall {
             is_constructor_call: false,
             binding: 0,
             uncertain: false,
+            csharp: None,
         }
     }
 }
@@ -157,6 +161,10 @@ pub struct ExtractedFile {
     /// Go `package <name>` declaration for same-package resolution across sibling `.go` files.
     pub package_name: Option<String>,
     pub allow_module_entry: bool,
+    /// Whether the top level is where the program starts, rather than only initializers.
+    pub is_script: bool,
+    /// C#: the types of the fields, properties and methods of each type, as written.
+    pub member_types: HashMap<String, HashMap<String, String>>,
     pub line_count: usize,
 }
 
@@ -174,6 +182,11 @@ impl ExtractedFile {
             declared_mods: Vec::new(),
             package_name: None,
             allow_module_entry: true,
+            is_script: matches!(
+                language.family(),
+                LanguageFamily::Python | LanguageFamily::JsTs | LanguageFamily::Lua
+            ),
+            member_types: HashMap::new(),
             line_count: source.lines().count().max(1),
         }
     }
@@ -206,6 +219,7 @@ pub fn extractor_for(language: Language) -> &'static dyn LanguageExtractor {
         Language::C => &ccpp::CExtractor,
         Language::Cpp => &ccpp::CppExtractor,
         Language::Odin => &odin::OdinExtractor,
+        Language::CSharp => &csharp::CsharpExtractor,
     }
 }
 
