@@ -174,6 +174,7 @@ impl<'a> ExtractCtx<'a> {
             // A stray `}` outside functions: recovery closed one early and its locals spilled out.
             spilled |= self.fn_defs == 0
                 && !spilled
+                && node.has_error()
                 && node
                     .named_children(&mut cursor)
                     .any(|n| n.is_error() && self.source[n.byte_range()].starts_with('}'));
