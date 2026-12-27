@@ -685,7 +685,7 @@ pub fn resolve_graph(
         csharp: &csharp,
         csharp_overrides: RefCell::default(),
         external_import_cache: RefCell::new(HashMap::new()),
-        lua_lookups: RefCell::default(),
+        import_lookups: RefCell::default(),
     };
     let workers: Vec<Mutex<ResolverCtx>> = (0..rayon::current_num_threads().max(1))
         .map(|_| Mutex::new(make_ctx()))
@@ -816,8 +816,9 @@ struct ResolverCtx<'a> {
     rust_memos: &'a RustMemos,
     /// Memoizes `(file_idx, scope, sym) -> bool` for `scope_has_external_named_import` at depth 0.
     external_import_cache: RefCell<HashMap<VisitKey, bool>>,
-    /// Memoizes what a dotted path called in a Lua file resolves to through its imports.
-    lua_lookups: RefCell<HashMap<(usize, usize, String), ImportLookup>>,
+    /// Memoizes what a call resolves to through the imports of its file: by binding and path in
+    /// Lua, by module scope and path in Rust.
+    import_lookups: RefCell<HashMap<(usize, usize, String), ImportLookup>>,
     csharp: &'a CsharpTypes<'a>,
     /// Memoizes what implements or overrides a C# method.
     csharp_overrides: RefCell<HashMap<usize, Vec<usize>>>,
@@ -1576,7 +1577,16 @@ impl<'a> ResolverCtx<'a> {
     fn resolve_via_imports(&self, site: &CallSite) -> ImportLookup {
         match site.family {
             LanguageFamily::Rust => {
-                self.resolve_rust_imports_in_scope(site.file_idx, site.call, site.mod_scope)
+                let qualifier = site.call.qualifier.as_deref().unwrap_or("-");
+                let path = [site.mod_scope, qualifier, &site.call.callee_name].join(" ");
+                let key = (site.file_idx, 0, path);
+                if let Some(lookup) = self.import_lookups.borrow().get(&key) {
+                    return lookup.clone();
+                }
+                let lookup =
+                    self.resolve_rust_imports_in_scope(site.file_idx, site.call, site.mod_scope);
+                self.import_lookups.borrow_mut().insert(key, lookup.clone());
+                lookup
             }
             LanguageFamily::JsTs => self.resolve_jsts_imports(site),
             LanguageFamily::Go => self.resolve_go_imports(site),

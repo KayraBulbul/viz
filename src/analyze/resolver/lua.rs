@@ -209,7 +209,7 @@ impl<'a> ResolverCtx<'a> {
         }
         let path = join_dot(call.qualifier.as_deref().unwrap_or(""), &call.callee_name);
         let key = (file_idx, call.binding, path);
-        if let Some(lookup) = self.lua_lookups.borrow().get(&key) {
+        if let Some(lookup) = self.import_lookups.borrow().get(&key) {
             return lookup.clone();
         }
         let mut walk = LuaWalk::default();
@@ -223,7 +223,7 @@ impl<'a> ResolverCtx<'a> {
             hits.iter_mut()
                 .for_each(|hit| hit.1 = Confidence::Heuristic);
         }
-        self.lua_lookups.borrow_mut().insert(key, lookup.clone());
+        self.import_lookups.borrow_mut().insert(key, lookup.clone());
         lookup
     }
 
