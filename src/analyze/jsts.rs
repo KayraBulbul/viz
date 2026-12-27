@@ -71,7 +71,8 @@ const RANGE: u8 = 4;
 const NAMED: u8 = 8;
 
 enum WalkEvent<'a> {
-    Enter(Node<'a>),
+    /// A node and its parent: `Node::parent` searches for it from the root.
+    Enter(Node<'a>, Node<'a>),
     /// A `pair` or `method_definition` of a `module.exports = { ... }` object.
     EnterModuleExport(Node<'a>),
     /// Activates a function's scope after its decorators/computed name were walked outside it.
@@ -117,7 +118,7 @@ struct ExtractCtx<'a> {
 
 impl<'a> ExtractCtx<'a> {
     fn walk(&mut self, root: Node<'a>) {
-        self.stack.push(WalkEvent::Enter(root));
+        self.stack.push(WalkEvent::Enter(root, root));
         while let Some(event) = self.stack.pop() {
             match event {
                 WalkEvent::Leave(flags) => {
@@ -139,30 +140,31 @@ impl<'a> ExtractCtx<'a> {
                     self.enter_module_export_pair(node)
                 }
                 WalkEvent::EnterModuleExport(node) => self.enter_module_export_method(node),
-                WalkEvent::Enter(node) => self.handle_node(node),
+                WalkEvent::Enter(node, parent) => self.handle_node(node, parent),
             }
         }
     }
 
-    fn handle_node(&mut self, node: Node<'a>) {
+    fn handle_node(&mut self, node: Node<'a>, parent: Node<'a>) {
         // Handlers that return `false` leave the node to the generic child walk (`_` arm).
         match node.kind() {
             "import_statement" => self.record_import_statement(node),
             "export_statement" => self.handle_export_statement(node),
             "class_declaration" | "abstract_class_declaration" | "class" => {
-                self.handle_class(node, None)
+                self.handle_class(node, parent, None)
             }
             "function_declaration" | "generator_function_declaration" => {
-                self.handle_function_decl(node)
+                self.handle_function_decl(node, parent)
             }
             "arrow_function" | "function_expression" | "generator_function" => {
                 self.enter_anon_fn(node)
             }
             "internal_module" | "module" if node.is_named() => self.handle_namespace(node),
-            "method_definition" => self.handle_method_def(node),
-            "public_field_definition" | "field_definition" if self.handle_class_field_fn(node) => {}
-            "variable_declarator" if self.handle_variable_declarator(node) => {}
-            "pair" if self.handle_object_pair(node) => {}
+            "method_definition" => self.handle_method_def(node, parent),
+            "public_field_definition" | "field_definition"
+                if self.handle_class_field_fn(node, parent) => {}
+            "variable_declarator" if self.handle_variable_declarator(node, parent) => {}
+            "pair" if self.handle_object_pair(node, parent) => {}
             "assignment_expression"
                 if self.handle_commonjs_export_assignment(node)
                     || self.handle_fn_assignment(node) => {}
@@ -179,7 +181,7 @@ impl<'a> ExtractCtx<'a> {
 
     fn push_children(&mut self, node: Node<'a>) {
         let cursor = self.cursor.get_or_insert_with(|| node.walk());
-        push_nodes(&mut self.stack, inner_children(node, cursor));
+        push_nodes(&mut self.stack, node, inner_children(node, cursor));
     }
 
     fn this_container(&self) -> Option<String> {
@@ -188,17 +190,21 @@ impl<'a> ExtractCtx<'a> {
 
     /// Names a class/function declaration, aliasing `default` to it when default-exported.
     /// Unnamed default exports are called `default`; other unnamed declarations stay `None`.
-    fn declared_name<'n>(&mut self, node: Node<'a>, explicit: Option<&'n str>) -> Option<&'n str> {
-        let is_default = is_default_exported(node);
+    fn declared_name<'n>(
+        &mut self,
+        parent: Node<'a>,
+        explicit: Option<&'n str>,
+    ) -> Option<&'n str> {
+        let is_default = parent.kind() == "export_statement" && has_token(parent, "default");
         if let (Some(name), true) = (explicit, is_default) {
             self.alias("default", name);
         }
         explicit.or(is_default.then_some("default"))
     }
 
-    fn handle_class(&mut self, node: Node<'a>, name_override: Option<&str>) {
+    fn handle_class(&mut self, node: Node<'a>, parent: Node<'a>, name_override: Option<&str>) {
         let explicit = name_override.or_else(|| field_text(node, "name", self.source));
-        let name = self.declared_name(node, explicit);
+        let name = self.declared_name(parent, explicit);
         // Unnamed class expressions (`return class { load() {} }`) must isolate their methods
         // from any enclosing class on `class_stack`.
         self.class_stack.push(name.map(str::to_string));
@@ -249,27 +255,27 @@ impl<'a> ExtractCtx<'a> {
         self.push_children(node);
     }
 
-    fn handle_function_decl(&mut self, node: Node<'a>) {
+    fn handle_function_decl(&mut self, node: Node<'a>, parent: Node<'a>) {
         let explicit = field_text(node, "name", self.source);
-        let Some(name) = self.declared_name(node, explicit) else {
+        let Some(name) = self.declared_name(parent, explicit) else {
             self.enter_anon_fn(node);
             return;
         };
-        let is_exported = is_inside_export_statement(node);
+        let is_exported = parent.kind() == "export_statement";
         let kind = SymbolKind::Function;
         self.push_def(node, node, name, kind, None, is_exported, name == "default");
         self.enter_fn(name, node, Some(None));
     }
 
-    fn handle_method_def(&mut self, node: Node<'a>) {
+    fn handle_method_def(&mut self, node: Node<'a>, parent: Node<'a>) {
         let Some(name) = prop_name(node, "name", self.source) else {
             self.push_children(node);
             return;
         };
-        let (container, this) = match node.parent() {
-            Some(p) if p.kind() == "class_body" => (self.this_container(), None),
-            Some(p) if p.kind() == "object" => {
-                let owner = self.object_owners.get(&p.id()).cloned();
+        let (container, this) = match parent.kind() {
+            "class_body" => (self.this_container(), None),
+            "object" => {
+                let owner = self.object_owners.get(&parent.id()).cloned();
                 (owner.clone(), Some(owner))
             }
             _ => (None, Some(None)),
@@ -280,8 +286,8 @@ impl<'a> ExtractCtx<'a> {
         self.enter_fn(name, node, this);
     }
 
-    fn handle_class_field_fn(&mut self, node: Node<'a>) -> bool {
-        if !node.parent().is_some_and(|p| p.kind() == "class_body") {
+    fn handle_class_field_fn(&mut self, node: Node<'a>, parent: Node<'a>) -> bool {
+        if parent.kind() != "class_body" {
             return false;
         }
         // The JavaScript grammar's `field_definition` calls the name `property`.
@@ -306,16 +312,13 @@ impl<'a> ExtractCtx<'a> {
         self.stack.push(WalkEvent::PushFn(name, val));
         let cursor = self.cursor.get_or_insert_with(|| node.walk());
         let children = inner_children(node, cursor);
-        push_nodes(&mut self.stack, children.filter(|c| c.id() != raw_val.id()));
+        let children = children.filter(|c| c.id() != raw_val.id());
+        push_nodes(&mut self.stack, node, children);
         true
     }
 
-    fn handle_object_pair(&mut self, node: Node<'a>) -> bool {
-        let Some(owner) = node
-            .parent()
-            .filter(|p| p.kind() == "object")
-            .and_then(|p| self.object_owners.get(&p.id()).cloned())
-        else {
+    fn handle_object_pair(&mut self, node: Node<'a>, parent: Node<'a>) -> bool {
+        let Some(owner) = self.object_owners.get(&parent.id()).cloned() else {
             return false;
         };
         let (Some(name), Some(raw_val)) = (
@@ -341,7 +344,7 @@ impl<'a> ExtractCtx<'a> {
         false
     }
 
-    fn handle_variable_declarator(&mut self, node: Node<'a>) -> bool {
+    fn handle_variable_declarator(&mut self, node: Node<'a>, parent: Node<'a>) -> bool {
         let (Some(name_node), Some(raw_val)) = (
             node.child_by_field_name("name"),
             node.child_by_field_name("value"),
@@ -358,7 +361,11 @@ impl<'a> ExtractCtx<'a> {
         if name_node.kind() != "identifier" || var_name.is_empty() {
             return false;
         }
-        let is_exported = node.parent().is_some_and(is_inside_export_statement);
+        let is_exported = || {
+            parent
+                .parent()
+                .is_some_and(|p| p.kind() == "export_statement")
+        };
         let kind = SymbolKind::Function;
 
         if is_fn_value(val) {
@@ -368,14 +375,14 @@ impl<'a> ExtractCtx<'a> {
             } else {
                 None
             };
-            self.push_def(node, val, var_name, kind, container, is_exported, false);
+            self.push_def(node, val, var_name, kind, container, is_exported(), false);
             self.enter_fn(var_name, val, binds_this(val, None));
             return true;
         }
 
         // React HOC wrappers: `const Comp = memo(() => ...)` / `const Comp = forwardRef((p, r) => ...)`
         if let Some(inner_fn) = hoc_fn(val, self.source) {
-            self.push_def(node, inner_fn, var_name, kind, None, is_exported, false);
+            self.push_def(node, inner_fn, var_name, kind, None, is_exported(), false);
             self.enter_fn(var_name, inner_fn, Some(None));
             return true;
         }
@@ -386,7 +393,7 @@ impl<'a> ExtractCtx<'a> {
         // are visited normally.
         if self.named_fn_depth == 0 {
             if let Some(target) = hoc_ident(val, self.source) {
-                self.alias_same_file(var_name, target, is_exported);
+                self.alias_same_file(var_name, target, is_exported());
                 return false;
             }
         }
@@ -394,9 +401,9 @@ impl<'a> ExtractCtx<'a> {
         if val.kind() == "class" {
             let cls_name = field_text(val, "name", self.source).unwrap_or(var_name);
             if self.named_fn_depth == 0 {
-                self.alias_same_file(var_name, cls_name, is_exported);
+                self.alias_same_file(var_name, cls_name, is_exported());
             }
-            self.handle_class(val, Some(cls_name));
+            self.handle_class(val, node, Some(cls_name));
             return true;
         }
 
@@ -437,7 +444,7 @@ impl<'a> ExtractCtx<'a> {
                     }
                 }
                 None => {
-                    self.handle_class(val, Some(key));
+                    self.handle_class(val, pair, Some(key));
                     return;
                 }
             },
@@ -500,11 +507,11 @@ impl<'a> ExtractCtx<'a> {
                     for prop in &props {
                         self.alias(prop, cls_name);
                     }
-                    self.handle_class(right, Some(cls_name));
+                    self.handle_class(right, node, Some(cls_name));
                 }
                 None => {
                     self.alias_extra_props(&props);
-                    self.handle_class(right, Some(first));
+                    self.handle_class(right, node, Some(first));
                 }
             },
             "object" if self.named_fn_depth == 0 => {
@@ -609,7 +616,7 @@ impl<'a> ExtractCtx<'a> {
                 if let Some(cls_name) = cls_name {
                     self.alias("default", cls_name);
                 }
-                self.handle_class(right, Some(cls_name.unwrap_or("default")));
+                self.handle_class(right, node, Some(cls_name.unwrap_or("default")));
             }
             "object" => {
                 // Defer every property into its own WalkEvent so sibling functions never nest
@@ -632,10 +639,10 @@ impl<'a> ExtractCtx<'a> {
                                 Some(hint) => {
                                     self.add_import(ImportKind::Glob, "*", None, hint, true)
                                 }
-                                None => self.stack.push(WalkEvent::Enter(child)),
+                                None => self.stack.push(WalkEvent::Enter(child, right)),
                             }
                         }
-                        _ => self.stack.push(WalkEvent::Enter(child)),
+                        _ => self.stack.push(WalkEvent::Enter(child, right)),
                     }
                 }
             }
@@ -723,7 +730,7 @@ impl<'a> ExtractCtx<'a> {
             self.enter_fn("default", inner_fn, Some(None));
         } else if let Some(target) = hoc_ident(val, self.source) {
             self.alias("default", target);
-            self.stack.push(WalkEvent::Enter(val));
+            self.stack.push(WalkEvent::Enter(val, node));
         } else if val.kind() == "object" {
             self.enter_object(val, "default", "default");
         } else {
@@ -1040,10 +1047,14 @@ impl<'a> ExtractCtx<'a> {
     }
 }
 
-/// Pushes `nodes` so they are walked in iteration order.
-fn push_nodes<'a>(stack: &mut Vec<WalkEvent<'a>>, nodes: impl Iterator<Item = Node<'a>>) {
+/// Pushes the children `nodes` of `parent` so they are walked in iteration order.
+fn push_nodes<'a>(
+    stack: &mut Vec<WalkEvent<'a>>,
+    parent: Node<'a>,
+    nodes: impl Iterator<Item = Node<'a>>,
+) {
     let start = stack.len();
-    stack.extend(nodes.map(WalkEvent::Enter));
+    stack.extend(nodes.map(|node| WalkEvent::Enter(node, parent)));
     stack[start..].reverse();
 }
 
@@ -1173,16 +1184,6 @@ fn unwrap_callee(mut node: Node<'_>) -> Node<'_> {
         node = inner;
     }
     node
-}
-
-fn is_inside_export_statement(node: Node<'_>) -> bool {
-    node.parent()
-        .is_some_and(|p| p.kind() == "export_statement")
-}
-
-fn is_default_exported(node: Node<'_>) -> bool {
-    node.parent()
-        .is_some_and(|p| p.kind() == "export_statement" && has_token(p, "default"))
 }
 
 /// Whether `node` has an anonymous keyword/punctuation child such as `default` or `*`.
