@@ -526,6 +526,17 @@ local function sort_merged_edges(edges, mode, nodes_by_id)
   end)
 end
 
+--- Whether `line` belongs to `node` itself and not to a smaller node inside it.
+local function owns_line(file_nodes, node, line)
+  local function holds(n)
+    return line >= n.line and line <= n.end_line
+  end
+  return holds(node)
+    and not vim.iter(file_nodes):any(function(n)
+      return holds(n) and n.end_line - n.line < node.end_line - node.line
+    end)
+end
+
 --- Merge exact LSP edges over Tree-sitter edges for `(node, mode)`.
 --- An LSP edge replaces a Tree-sitter edge to the same target, or a heuristic/external one at the
 --- same call site (an LSP call range ends where the callee text ends), so `log(dyn.process())` resolving `log` keeps `process`.
@@ -577,8 +588,18 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
         end
       end
 
+      local ranges = type(call.fromRanges) == "table" and call.fromRanges or {}
+      if #ranges > 0 and mode == "outgoing" and vim.endswith(call_file, ".cs") then
+        -- C# servers list the calls of a local function under its method, and Roslyn also the other way round.
+        ranges = vim.tbl_filter(function(rng)
+          return owns_line(index.nodes_by_file[call_file] or {}, caller, rng.start.line + 1)
+        end, ranges)
+        if #ranges == 0 then
+          return
+        end
+      end
       local sites = {}
-      for _, rng in ipairs(type(call.fromRanges) == "table" and call.fromRanges or {}) do
+      for _, rng in ipairs(ranges) do
         local abs_file = index.root .. "/" .. call_file
         sites[#sites + 1] = {
           rng.start.line + 1,

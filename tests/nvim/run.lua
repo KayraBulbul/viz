@@ -1380,6 +1380,19 @@ run_test("lsp ignores the fields and auto-properties a C# method reads", functio
   assert_eq(got, { "Total", "lsp::A.cs::Order.Order:5" }, "callees")
 end)
 
+run_test("lsp keeps the calls of a C# local function apart from those of its method", function()
+  local function node(name, line, end_line)
+    return { id = name, name = name, qualified_name = name, kind = "method", file = "A.cs", line = line, end_line = end_line, col = 1, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = "/p", files = {}, nodes = { node("Save", 1, 5), node("Local", 3, 4), node("Log", 7, 7) }, edges = {}, entry_points = {} })
+  local function from(line) return { start = { line = line - 1, character = 8 }, ["end"] = { line = line - 1, character = 11 } } end
+  local calls = { { to = { name = "Log(string)", kind = 6, uri = "file:///p/A.cs", range = from(7), selectionRange = from(7) }, fromRanges = { from(2), from(4) } } }
+  for name, line in pairs({ Save = 2, Local = 4 }) do
+    local merged = lsp.merge_edges(idx, idx.nodes_by_id[name], "outgoing", calls)
+    assert_eq({ #merged, merged[1].line }, { 1, line }, name .. " keeps its own call")
+  end
+end)
+
 run_test("lsp-synthesized nodes never become fallback roots", function()
   local tmp = make_temp_dir("lsp_roots")
   local f = tmp .. "/a.py"
