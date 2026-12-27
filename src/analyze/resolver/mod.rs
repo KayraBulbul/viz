@@ -1338,7 +1338,9 @@ impl<'a> ResolverCtx<'a> {
             _ => &[],
         };
         let bases_in = |&f: &usize| Some((f, self.files[f].class_bases.get(class_name)?));
-        candidates.iter().filter_map(bases_in).collect()
+        let declaring = self.class_files(family, class_name).iter();
+        let declaring = declaring.filter(|f| candidates.binary_search(f).is_ok());
+        declaring.filter_map(bases_in).collect()
     }
 
     /// Pushes the `(file, class)` pairs of `class_name`'s base classes onto `queue`.
@@ -1354,11 +1356,11 @@ impl<'a> ResolverCtx<'a> {
                 match family {
                     LanguageFamily::Go => self.enqueue_go_base(src_fidx, expr, queue),
                     LanguageFamily::CCpp => {
-                        let headers = self.ccpp_included_files(src_fidx).iter().copied();
-                        let files =
-                            std::iter::once(src_fidx).chain(headers.filter(|&f| f != src_fidx));
-                        for f in files.filter(|&f| self.file_has_class(f, expr)) {
-                            queue.push((f, expr.clone()));
+                        let headers = self.ccpp_included_files(src_fidx);
+                        for &f in self.class_files(family, expr) {
+                            if f == src_fidx || headers.binary_search(&f).is_ok() {
+                                queue.push((f, expr.clone()));
+                            }
                         }
                     }
                     _ => self.enqueue_imported_base(src_fidx, family, class_name, expr, queue),
