@@ -1,17 +1,23 @@
 use crate::schema::{FileInfo, Graph, ANALYZER_VERSION, SCHEMA_VERSION};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Take, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Length of the hex SHA-256 key that ends every cache file.
-const KEY_LEN: usize = 64;
+const KEY_LEN: u64 = 64;
 
-/// Hex digest of everything a cached graph depends on, including the stored JSON itself.
+/// The stored JSON is hashed in blocks of this size, in parallel.
+const BLOCK_LEN: u64 = 1 << 20;
+
+/// Hex digest of everything a cached graph depends on, including the first `json_len` bytes
+/// of the file at `path`: the stored JSON itself.
 ///
 /// A cache file is the compact graph JSON, a newline, then this key. Checking
 /// freshness is therefore one hash plus a compare, and a hit can be printed as
@@ -21,14 +27,26 @@ fn freshness_key(
     root: &str,
     files: &[FileInfo],
     fingerprint: &str,
-    stored_json: &[u8],
-) -> String {
-    let inputs = serde_json::to_vec(&(ANALYZER_VERSION, version, root, fingerprint, files))
-        .expect("plain data always serializes");
+    path: &Path,
+    json_len: u64,
+) -> io::Result<String> {
+    let inputs = serde_json::to_vec(&(ANALYZER_VERSION, version, root, fingerprint, files))?;
+    let blocks: Vec<_> = (0..json_len.div_ceil(BLOCK_LEN))
+        .into_par_iter()
+        .map_init(Vec::new, |buf, block| {
+            let start = block * BLOCK_LEN;
+            let len = BLOCK_LEN.min(json_len - start);
+            let mut file = File::open(path)?;
+            file.seek(SeekFrom::Start(start))?;
+            buf.clear();
+            file.take(len).read_to_end(buf)?;
+            Ok(Sha256::digest(buf))
+        })
+        .collect::<io::Result<_>>()?;
     let mut hasher = Sha256::new();
     hasher.update(inputs);
-    hasher.update(stored_json);
-    format!("{:x}", hasher.finalize())
+    hasher.update(blocks.concat());
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 pub fn default_cache_dir() -> Option<PathBuf> {
@@ -47,48 +65,58 @@ pub fn cache_path_for(root: &Path, cache_dir: &Path) -> PathBuf {
     cache_dir.join(format!("{digest:x}.json"))
 }
 
-/// Returns the cached graph as compact, newline-terminated JSON if it is still fresh.
-pub fn load_json_if_fresh(
+/// Opens the cached graph as compact, newline-terminated JSON if it is still fresh.
+pub fn open_json_if_fresh(
     cache_path: &Path,
     expected_root: &str,
     current_files: &[FileInfo],
     manifest_fingerprint: &str,
-) -> Option<String> {
+) -> Option<Take<File>> {
     if current_files
         .iter()
         .any(|f| f.mtime_secs.is_none() || f.mtime_nanos.is_none())
     {
         return None;
     }
-    let mut raw = fs::read_to_string(cache_path).ok()?;
-    let key_start = raw.len().checked_sub(KEY_LEN)?;
+    let mut file = File::open(cache_path).ok()?;
+    let json_len = file.metadata().ok()?.len().checked_sub(KEY_LEN)?;
     let key = freshness_key(
         SCHEMA_VERSION,
         expected_root,
         current_files,
         manifest_fingerprint,
-        &raw.as_bytes()[..key_start],
-    );
-    if raw.as_bytes()[key_start..] != *key.as_bytes() {
+        cache_path,
+        json_len,
+    )
+    .ok()?;
+    let mut stored_key = String::new();
+    file.seek(SeekFrom::Start(json_len)).ok()?;
+    file.read_to_string(&mut stored_key).ok()?;
+    if stored_key != key {
         return None;
     }
-    raw.truncate(key_start);
-    Some(raw)
+    file.rewind().ok()?;
+    Some(file.take(json_len))
 }
 
-pub fn load_if_fresh(
-    cache_path: &Path,
-    expected_root: &str,
-    current_files: &[FileInfo],
-    manifest_fingerprint: &str,
-) -> Option<Graph> {
-    let json = load_json_if_fresh(
-        cache_path,
-        expected_root,
-        current_files,
-        manifest_fingerprint,
-    )?;
-    serde_json::from_str(&json).ok()
+/// Parses the JSON of a cache hit.
+pub fn read_graph(mut json: Take<File>) -> Option<Graph> {
+    let mut bytes = Vec::new();
+    json.read_to_end(&mut bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// A scan killed while saving leaves its temp file behind: deletes those in `dir` that start with
+/// `prefix` and that nobody has written to for a minute.
+fn remove_abandoned(dir: &Path, prefix: &str) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let is_temp = entry.file_name().to_string_lossy().starts_with(prefix);
+        let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+        if is_temp && modified.and_then(|time| time.elapsed().ok()) > Some(Duration::from_secs(60))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io::Result<()> {
@@ -97,21 +125,31 @@ pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io:
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache path has no parent"))?;
     fs::create_dir_all(parent)?;
 
-    let mut contents = serde_json::to_vec(graph)?;
-    contents.push(b'\n');
-    let key = freshness_key(
-        graph.version,
-        &graph.root,
-        &graph.files,
-        manifest_fingerprint,
-        &contents,
-    );
-    contents.extend_from_slice(key.as_bytes());
-
     // Write to a unique temp file and rename so readers never see a partial cache.
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let result = fs::write(&tmp_path, contents).and_then(|()| fs::rename(&tmp_path, cache_path));
+    if let Some(name) = cache_path.file_stem() {
+        remove_abandoned(parent, &format!("{}.tmp.", name.to_string_lossy()));
+    }
+    // `create_new`: the process id is not unique across containers that share a cache folder.
+    let mut file = BufWriter::new(File::create_new(&tmp_path)?);
+    let mut write = || {
+        graph.write_json(&mut file)?;
+        file.write_all(b"\n")?;
+        let json_len = file.stream_position()?; // flushes
+        let key = freshness_key(
+            graph.version,
+            &graph.root,
+            &graph.files,
+            manifest_fingerprint,
+            &tmp_path,
+            json_len,
+        )?;
+        file.write_all(key.as_bytes())?;
+        file.flush()?;
+        fs::rename(&tmp_path, cache_path)
+    };
+    let result = write();
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
@@ -123,6 +161,10 @@ mod tests {
     use super::*;
     use crate::schema::Language;
     use tempfile::TempDir;
+
+    fn load_if_fresh(path: &Path, root: &str, files: &[FileInfo], fp: &str) -> Option<Graph> {
+        open_json_if_fresh(path, root, files, fp).and_then(read_graph)
+    }
 
     fn sample_files() -> Vec<FileInfo> {
         vec![FileInfo {
@@ -242,15 +284,39 @@ mod tests {
         let path = cache_path_for(Path::new("/tmp/project-c"), dir.path());
         let files = sample_files();
         save(&path, &sample_graph("/tmp/project-c", files.clone()), "fp1").expect("save cache");
-        assert!(load_json_if_fresh(&path, "/tmp/project-c", &files, "fp1").is_some());
+        let hit = || open_json_if_fresh(&path, "/tmp/project-c", &files, "fp1").is_some();
+        assert!(hit());
 
         let mut raw = fs::read(&path).expect("read cache");
         raw[10] ^= 1;
         fs::write(&path, raw).expect("damage cache");
-        assert_eq!(
-            load_json_if_fresh(&path, "/tmp/project-c", &files, "fp1"),
-            None
-        );
+        assert!(!hit());
+    }
+
+    #[test]
+    fn saving_removes_only_the_abandoned_temp_files_of_the_project() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = cache_path_for(Path::new("/tmp/project-d"), dir.path());
+        let other = cache_path_for(Path::new("/tmp/project-e"), dir.path());
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let temp = |cache: &Path, name: &str, modified| {
+            let path = cache.with_extension(name);
+            let file = File::create(&path).expect("create temp file");
+            file.set_modified(modified).expect("set mtime");
+            path
+        };
+        let abandoned = temp(&path, "tmp.1.0", hour_ago);
+        let in_use = temp(&path, "tmp.2.0", std::time::SystemTime::now());
+        let elsewhere = temp(&other, "tmp.1.0", hour_ago);
+
+        save(
+            &path,
+            &sample_graph("/tmp/project-d", sample_files()),
+            "fp1",
+        )
+        .expect("save cache");
+        assert!(!abandoned.exists());
+        assert!(in_use.exists() && elsewhere.exists() && path.exists());
     }
 
     #[cfg(unix)]

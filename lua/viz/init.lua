@@ -82,6 +82,7 @@ function M.open(opts)
     mode = opts.mode,
     show_external = opts.show_external,
     filter = opts.filter,
+    no_cache = opts.no_cache,
   }
 
   local handle = cli.scan({
@@ -153,7 +154,7 @@ function M.refresh(opts)
     return ui.refresh(opts)
   end
 
-  local refresh_opts = vim.tbl_extend("force", opts, { no_cache = true })
+  local refresh_opts = vim.deepcopy(opts)
   if type(refresh_opts.root) ~= "string" or refresh_opts.root == "" then
     if state.pending then
       refresh_opts = vim.tbl_extend("keep", refresh_opts, state.pending.opts)

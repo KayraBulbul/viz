@@ -72,7 +72,7 @@ Open a file in a project and run `:Viz`. Full documentation is in `:help viz`.
 |---|---|
 | `:Viz [path]` | Open the call tree rooted at the project's entry points |
 | `:VizCursor` | Open the call tree rooted at the function under the cursor |
-| `:VizRefresh` | Scan again without the cache, and refresh the open tree or open one |
+| `:VizRefresh` | Scan again if files changed, and refresh the open tree or open one |
 
 ### Keymaps
 
@@ -86,7 +86,7 @@ Open a file in a project and run `:Viz`. Full documentation is in `:help viz`.
 | `e` | Show or hide external and unresolved symbols |
 | `/` | Find functions by name or file path (case-insensitive substring) |
 | `<C-l>` | Clear the filter |
-| `r` | Scan again without the cache |
+| `r` | Scan again if files changed |
 | `q`, `<Esc>` | Close the tree |
 
 ### Reading the tree

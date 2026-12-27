@@ -444,9 +444,28 @@ run_test("get_last_index follows the modal's index after an in-place refresh", f
   ui.refresh()
   assert(vim.wait(5000, function() return ui.get_session().tree.index ~= before end, 15), "refresh did not replace the index")
   assert(viz.get_last_index() == ui.get_session().tree.index, "get_last_index returns the refreshed index")
+
+  -- a refresh uses the cache unless asked not to
+  local system, cmd = vim.system, nil
+  vim.system = function(c, ...)
+    cmd = c
+    return system(c, ...)
+  end
+  ui.refresh({ no_cache = true })
+  assert(vim.tbl_contains(cmd, "--no-cache"), "refresh({ no_cache = true }) bypasses the cache")
+  ui.refresh()
+  assert(not vim.tbl_contains(cmd, "--no-cache"), "refresh reads and writes the cache")
+  assert(vim.wait(5000, function() return not ui.get_session().refreshing end, 15), "refresh finished")
   local refreshed = viz.get_last_index()
   ui.close()
   assert(viz.get_last_index() == refreshed, "the refreshed index survives closing the modal")
+  viz.refresh({ root = tmp, no_cache = true })
+  viz.refresh()
+  assert(vim.tbl_contains(cmd, "--no-cache"), "a refresh keeps the no_cache of the scan it replaces")
+  viz.refresh({ root = tmp })
+  assert(not vim.tbl_contains(cmd, "--no-cache"), "a refresh without an open tree uses the cache")
+  viz.cancel_pending()
+  vim.system = system
 
   -- while a new scan is handed to on_ready, the open modal's index is already superseded
   viz.open({ root = tmp })

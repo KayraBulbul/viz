@@ -5,7 +5,8 @@ pub mod walker;
 
 use crate::analyze::RustWorkspaceInfo;
 use crate::schema::{FileInfo, Graph, SCHEMA_VERSION};
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Take, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -75,14 +76,14 @@ impl Project {
     }
 
     /// The cached graph as compact JSON, if the cache is enabled and still fresh.
-    fn cached_json(&self) -> Option<String> {
+    fn cached_json(&self) -> Option<Take<File>> {
         let cache_file = self.cache_file.as_deref()?;
-        cache::load_json_if_fresh(cache_file, &self.root_str, &self.files, &self.manifest_fp)
+        cache::open_json_if_fresh(cache_file, &self.root_str, &self.files, &self.manifest_fp)
     }
 
     /// Uses the parsed cache entry when there is one, otherwise analyzes and refreshes the cache.
-    fn into_graph(self, cached_json: Option<String>) -> Graph {
-        if let Some(graph) = cached_json.and_then(|json| serde_json::from_str(&json).ok()) {
+    fn into_graph(self, cached_json: Option<Take<File>>) -> Graph {
+        if let Some(graph) = cached_json.and_then(cache::read_graph) {
             return graph;
         }
 
@@ -113,6 +114,8 @@ impl Project {
     }
 }
 
+/// Scans a project once. Working memory is left to the exit of the process, so calling this again
+/// and again in one process uses more and more memory.
 pub fn scan_project(path: &Path, options: &ScanOptions) -> io::Result<Graph> {
     let project = Project::open(path, options)?;
     let cached = project.cached_json();
@@ -131,17 +134,18 @@ pub fn write_scan(
     out: &mut impl Write,
 ) -> io::Result<()> {
     let project = Project::open(path, options)?;
-    let cached = project.cached_json();
-    if let (Some(json), false) = (&cached, pretty) {
-        return out.write_all(json.as_bytes());
+    let mut cached = project.cached_json();
+    if let (Some(json), false) = (&mut cached, pretty) {
+        return io::copy(json, out).map(|_| ());
     }
 
     let graph = project.into_graph(cached);
     if pretty {
         serde_json::to_writer_pretty(&mut *out, &graph)?;
     } else {
-        serde_json::to_writer(&mut *out, &graph)?;
+        graph.write_json(out)?;
     }
+    std::mem::forget(graph);
     writeln!(out)
 }
 

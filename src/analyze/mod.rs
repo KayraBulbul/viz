@@ -247,6 +247,7 @@ pub fn analyze_files(
 
     extracted.sort_by(|a, b| a.path.cmp(&b.path));
     let (nodes, edges, entry_points) = resolver::resolve_graph(&extracted, rust_ws);
+    std::mem::forget(extracted);
     (nodes, edges, entry_points, complete)
 }
 
