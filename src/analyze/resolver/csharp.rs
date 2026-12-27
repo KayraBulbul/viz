@@ -50,6 +50,8 @@ pub(super) struct CsharpTypes<'a> {
     /// What each extension method returns; `None` when those of one name differ.
     extensions: HashMap<&'a str, Option<Written<'a>>>,
     bases: HashMap<&'a str, Vec<&'a str>>,
+    /// The types that name a type as their base.
+    derived: HashMap<&'a str, Vec<&'a str>>,
 }
 
 /// A type as written in `file` inside the type or namespace `scope`.
@@ -112,6 +114,7 @@ impl<'a> CsharpTypes<'a> {
             global_usings: Vec::new(),
             extensions: HashMap::new(),
             bases: HashMap::new(),
+            derived: HashMap::new(),
         };
         let csharp = files.iter().enumerate();
         for (i, file) in csharp.filter(|(_, file)| file.language == Language::CSharp) {
@@ -156,6 +159,14 @@ impl<'a> CsharpTypes<'a> {
         let bases: HashMap<_, _> = (declared.par_iter().map(bases_of))
             .filter(|(_, bases)| !bases.is_empty())
             .collect();
+        for (full, bases) in &bases {
+            for base in bases {
+                types.derived.entry(base).or_default().push(full);
+            }
+        }
+        // The map above has no fixed order.
+        let derived = types.derived.values_mut();
+        derived.for_each(|derived| derived.sort_unstable());
         types.bases = bases;
         types
     }
@@ -445,7 +456,7 @@ impl<'a> ResolverCtx<'a> {
             return (self.csharp_guess(call), false);
         };
         let own = ty.full.into_iter();
-        let mut hits = self.csharp_methods(own.flat_map(|full| types.with_methods(full)), call);
+        let hits = self.csharp_methods(own.flat_map(|full| types.with_methods(full)), call);
         let indices: Vec<usize> = hits.iter().map(|hit| hit.0).collect();
         if self.fitting(&indices, call, None).is_empty() {
             let extensions = self.csharp_extensions(ty, call);
@@ -456,6 +467,7 @@ impl<'a> ResolverCtx<'a> {
                 return (extensions, is_static && ty.head.is_empty());
             }
         }
+        let mut hits = self.with_csharp_overrides(hits);
         if ty.guess {
             hits.iter_mut()
                 .for_each(|hit| hit.1 = Confidence::Heuristic);
@@ -475,7 +487,7 @@ impl<'a> ResolverCtx<'a> {
         let statics = usings.filter(|u| u.kind == ImportKind::Glob);
         let statics = statics.filter_map(|u| types.declared(&u.source_hint));
         let all = (scopes.chain(statics)).flat_map(|ty| types.with_methods(ty));
-        self.csharp_methods(all, call)
+        self.with_csharp_overrides(self.csharp_methods(all, call))
     }
 
     /// The methods that `call` can mean in the first of `types` that has any.
@@ -699,6 +711,45 @@ impl<'a> ResolverCtx<'a> {
         let own = self.fitting(&own, call, None).into_iter();
         let hits = own.chain(self.fitting(&extensions, call, Some(None)));
         capped_heuristic(hits.map(|(i, _)| i))
+    }
+
+    /// `hits`, and as guesses what implements those that are only declared.
+    fn with_csharp_overrides(
+        &self,
+        mut tagged: Vec<(usize, Confidence)>,
+    ) -> Vec<(usize, Confidence)> {
+        for k in 0..tagged.len() {
+            let i = tagged[k].0;
+            if self.csharp_def(i).is_some_and(|def| !def.has_body) {
+                let mut memo = self.csharp_overrides.borrow_mut();
+                let found = memo.entry(i).or_insert_with(|| self.csharp_overrides_of(i));
+                tagged.extend(found.iter().map(|&i| (i, Confidence::Heuristic)));
+            }
+        }
+        tagged
+    }
+
+    /// The methods that implement or override `i`, unless there are too many to be of use.
+    fn csharp_overrides_of(&self, i: usize) -> Vec<usize> {
+        let info = &self.indexed[i];
+        let (Some(class), Some(def)) = (info.container.as_deref(), self.csharp_def(i)) else {
+            return Vec::new();
+        };
+        let name = last_segment(&info.qualified_name);
+        let derived = walk(class, &self.csharp.derived).into_iter().skip(1);
+        let own = derived.flat_map(|ty| self.methods_named(CSHARP, ty, name));
+        let overrides = own.copied().filter(|&i2| {
+            let fits = |k| {
+                let given = self.csharp_param(i2, k).and_then(|p| self.csharp.read(p));
+                let wanted = self.csharp_param(i, k);
+                wanted.is_none_or(|wanted| self.csharp.fit(given, wanted) != Fit::No)
+            };
+            let other = self.csharp_def(i2);
+            other.is_some_and(|other| other.has_body && other.args == def.args)
+                && (0..def.params.len()).all(fits)
+        });
+        let found = capped_heuristic(overrides);
+        found.into_iter().map(|(i, _)| i).collect()
     }
 }
 

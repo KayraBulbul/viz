@@ -682,6 +682,7 @@ pub fn resolve_graph(
         rust_path_attr_names: &rust_path_attr_names,
         rust_memos: &rust_memos,
         csharp: &csharp,
+        csharp_overrides: RefCell::default(),
         external_import_cache: RefCell::new(HashMap::new()),
         lua_lookups: RefCell::default(),
     };
@@ -813,6 +814,8 @@ struct ResolverCtx<'a> {
     /// Memoizes what a dotted path called in a Lua file resolves to through its imports.
     lua_lookups: RefCell<HashMap<(usize, usize, String), ImportLookup>>,
     csharp: &'a CsharpTypes<'a>,
+    /// Memoizes what implements or overrides a C# method.
+    csharp_overrides: RefCell<HashMap<usize, Vec<usize>>>,
 }
 
 impl<'a> ResolverCtx<'a> {

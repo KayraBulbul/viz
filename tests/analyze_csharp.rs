@@ -976,6 +976,117 @@ public partial class Repo : Base
 }
 
 #[test]
+fn calls_on_an_interface_also_reach_its_implementations() {
+    let (_dir, graph) = scan(&[
+        (
+            "Stores.cs",
+            r#"namespace App;
+
+public interface IStore { void Save(int id); }
+public interface IFileStore : IStore { }
+
+public class SqlStore : IStore
+{
+    public void Save(int id) { }
+}
+
+public class FileStore : IFileStore
+{
+    public void Save(int id) { }
+    public void Save(int id, bool flush) { }
+}
+
+public class Unrelated
+{
+    public void Save(int id) { }
+}
+
+public class Client
+{
+    public void Interface(IStore store) { store.Save(1); }
+    public void Concrete(SqlStore store) { store.Save(1); }
+}
+"#,
+        ),
+        (
+            "Other.cs",
+            "namespace Other;\npublic interface IStore { void Save(int id); }\npublic class MemoryStore : IStore { public void Save(int id) { } }\n",
+        ),
+        (
+            "Shapes.cs",
+            r#"namespace App;
+
+public abstract class Shape
+{
+    public abstract int Area();
+    public int Twice() => Area() * 2;
+}
+
+public class Square : Shape { public override int Area() => 4; }
+public class Tile : Square { public override int Area() => 5; }
+public class Room { public int Area() => 6; }
+"#,
+        ),
+    ]);
+    assert_calls(
+        &graph,
+        "Stores.cs::Client.Interface",
+        &[
+            ("Stores.cs::IStore.Save", Exact),
+            ("Stores.cs::SqlStore.Save", Heuristic),
+            ("Stores.cs::FileStore.Save(int id)", Heuristic),
+        ],
+    );
+    assert_calls(
+        &graph,
+        "Stores.cs::Client.Concrete",
+        &[("Stores.cs::SqlStore.Save", Exact)],
+    );
+    assert_calls(
+        &graph,
+        "Shapes.cs::Shape.Twice",
+        &[
+            ("Shapes.cs::Shape.Area", Exact),
+            ("Shapes.cs::Square.Area", Heuristic),
+            ("Shapes.cs::Tile.Area", Heuristic),
+        ],
+    );
+}
+
+#[test]
+fn guesses_stop_at_eight_candidates() {
+    for count in [8, 9] {
+        let mut source = String::from(
+            "public interface IJob { void Run(); }\n\
+             public class Client\n{\n    public void Interface(IJob job) { job.Run(); }\n    public void Unknown(dynamic x) { x.Handle(); }\n}\n",
+        );
+        for i in 0..count {
+            source += &format!(
+                "public class Job{i} : IJob\n{{\n    public void Run() {{ }}\n    public void Handle() {{ }}\n}}\n"
+            );
+        }
+        let (_dir, graph) = scan(&[("Jobs.cs", &source)]);
+        let guesses = |method: &str| -> Vec<String> {
+            let kept = if count <= 8 { count } else { 0 };
+            (0..kept)
+                .map(|i| format!("Jobs.cs::Job{i}.{method}"))
+                .collect()
+        };
+        let (runs, handles) = (guesses("Run"), guesses("Handle"));
+        let mut interface = vec![("Jobs.cs::IJob.Run", Exact)];
+        interface.extend(runs.iter().map(|name| (name.as_str(), Heuristic)));
+        assert_calls(&graph, "Jobs.cs::Client.Interface", &interface);
+        let mut unknown: Vec<_> = (handles.iter())
+            .map(|name| (name.as_str(), Heuristic))
+            .collect();
+        if unknown.is_empty() {
+            unknown.push(("ext::.Handle", External));
+        }
+        assert_calls(&graph, "Jobs.cs::Client.Unknown", &unknown);
+    }
+}
+
+#[test]
 fn extension_methods_need_their_namespace_in_scope_and_yield_to_members() {
     let (_dir, graph) = scan(&[
         (
@@ -1338,6 +1449,32 @@ fn global_usings_apply_to_their_own_directory() {
     assert_calls(&graph, "App/Sub/Caller.cs::Caller.Call", &[shout]);
     let external = ("ext::.Shout", External);
     assert_calls(&graph, "AppTests/Caller.cs::Caller.Call", &[external]);
+}
+
+#[test]
+fn explicit_interface_implementations_are_reached_through_the_interface_only() {
+    let (_dir, graph) = scan(&[(
+        "Job.cs",
+        r#"public interface IJob { void Run(); }
+
+public class Job : IJob
+{
+    void IJob.Run() { }
+}
+
+public class Use
+{
+    public void Interface(IJob job) { job.Run(); }
+    public void Class(Job job) { job.Run(); }
+}
+"#,
+    )]);
+    assert_calls(
+        &graph,
+        "Job.cs::Use.Interface",
+        &[("Job.cs::IJob.Run", Exact), ("Job.cs::Job.Run", Heuristic)],
+    );
+    assert_calls(&graph, "Job.cs::Use.Class", &[("ext::*", External)]);
 }
 
 #[test]
