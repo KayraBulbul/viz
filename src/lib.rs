@@ -143,7 +143,7 @@ pub fn write_scan(
     if pretty {
         serde_json::to_writer_pretty(&mut *out, &graph)?;
     } else {
-        serde_json::to_writer(&mut *out, &graph)?;
+        graph.write_json(out)?;
     }
     std::mem::forget(graph);
     writeln!(out)

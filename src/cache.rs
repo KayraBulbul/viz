@@ -3,7 +3,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Take, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Take, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -114,20 +114,22 @@ pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io:
     // Write to a unique temp file and rename so readers never see a partial cache.
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let write = || {
-        let mut file = File::create(&tmp_path)?;
-        let mut json = serde_json::to_vec(graph)?;
-        json.push(b'\n');
-        file.write_all(&json)?;
+    // `create_new`: the process id is not unique across containers that share a cache folder.
+    let mut file = BufWriter::new(File::create_new(&tmp_path)?);
+    let mut write = || {
+        graph.write_json(&mut file)?;
+        file.write_all(b"\n")?;
+        let json_len = file.stream_position()?; // flushes
         let key = freshness_key(
             graph.version,
             &graph.root,
             &graph.files,
             manifest_fingerprint,
             &tmp_path,
-            json.len() as u64,
+            json_len,
         )?;
         file.write_all(key.as_bytes())?;
+        file.flush()?;
         fs::rename(&tmp_path, cache_path)
     };
     let result = write();

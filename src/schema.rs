@@ -1,4 +1,6 @@
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::io::{self, Write};
 use std::path::Path;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -152,6 +154,43 @@ pub struct Graph {
     pub entry_points: Vec<String>,
 }
 
+impl Graph {
+    /// Writes the same bytes as `serde_json::to_writer`, but serializes the lists in parallel.
+    pub fn write_json(&self, out: &mut impl Write) -> io::Result<()> {
+        let root = serde_json::to_string(&self.root)?;
+        let (version, generated_at) = (self.version, self.generated_at);
+        write!(
+            out,
+            r#"{{"version":{version},"root":{root},"generated_at":{generated_at},"files":"#
+        )?;
+        write_list(&self.files, out)?;
+        out.write_all(br#","nodes":"#)?;
+        write_list(&self.nodes, out)?;
+        out.write_all(br#","edges":"#)?;
+        write_list(&self.edges, out)?;
+        out.write_all(br#","entry_points":"#)?;
+        write_list(&self.entry_points, out)?;
+        out.write_all(b"}")
+    }
+}
+
+/// Writes `items` as a JSON list, a batch of chunks at a time to keep little of it in memory.
+fn write_list<T: Serialize + Sync>(items: &[T], out: &mut impl Write) -> io::Result<()> {
+    let mut separator = b"[";
+    for batch in items.chunks(1 << 16) {
+        let chunks: Vec<_> = batch
+            .par_chunks(1 << 9)
+            .map(serde_json::to_vec)
+            .collect::<Result<_, _>>()?;
+        for chunk in chunks {
+            out.write_all(separator)?;
+            out.write_all(&chunk[1..chunk.len() - 1])?;
+            separator = b",";
+        }
+    }
+    out.write_all(if items.is_empty() { b"[]" } else { b"]" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +272,9 @@ mod tests {
         let json = serde_json::to_string(&graph).expect("serialize graph");
         let parsed: Graph = serde_json::from_str(&json).expect("deserialize graph");
         assert_eq!(parsed, graph);
+
+        let mut parallel = Vec::new();
+        graph.write_json(&mut parallel).expect("write graph");
+        assert_eq!(String::from_utf8(parallel).unwrap(), json);
     }
 }
