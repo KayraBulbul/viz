@@ -1,6 +1,6 @@
 use crate::analyze::{
-    name_of, qualify, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
-    RawImport,
+    inner_children, name_of, qualify, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall,
+    RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::HashMap;
@@ -99,7 +99,7 @@ impl<'a> ExtractCtx<'a> {
             _ => {}
         }
         let start = stack.len();
-        stack.extend(node.children(cursor).map(Walk::Enter));
+        stack.extend(inner_children(node, cursor).map(Walk::Enter));
         stack[start..].reverse();
     }
 

@@ -1,7 +1,8 @@
 use crate::analyze::odin::FILE_PRIVATE;
 use crate::analyze::{
-    define_type, named_child_of_kind, named_children, node_text, path_heads, qualify, strip_quotes,
-    text, ExtractedFile, LanguageExtractor, RawCall, RawDef, RawImport, MAX_QUALIFIED_SCOPES,
+    define_type, inner_children, named_child_of_kind, named_children, node_text, path_heads,
+    qualify, strip_quotes, text, ExtractedFile, LanguageExtractor, RawCall, RawDef, RawImport,
+    MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -113,7 +114,7 @@ struct ExtractCtx<'a> {
 impl<'a> ExtractCtx<'a> {
     fn push_children(&mut self, node: Node<'a>) {
         let base = self.stack.len();
-        let children = node.named_children(&mut self.cursor);
+        let children = inner_children(node, &mut self.cursor);
         self.stack.extend(children.map(Walk::Enter));
         self.stack[base..].reverse();
     }

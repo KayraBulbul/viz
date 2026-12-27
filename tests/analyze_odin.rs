@@ -442,11 +442,13 @@ fn private_names_procedure_types_and_value_receivers_stay_out_of_packages() {
             "package util\n\nrun :: proc() {}\nCallback :: proc(x: int)\n\n@(private)\nhidden :: proc() {}\n@(private)\nalias_priv :: run\nalias_pub :: run\n",
         ),
         ("util/tagged.odin", "#+private\npackage util\n\nfile_private :: proc() {}\n\n@(private)\nforeign lib {\n\tfa :: proc() ---\n}\n"),
+        // A tag only hides what follows it.
+        ("util/late.odin", "package util\n\nearly :: proc() {}\n#+private\nlate :: proc() {}\n"),
         // An unclosed procedure at the end of a file still counts as one.
         ("util/open.odin", "package util\n\nunclosed :: proc() {\n\trun()\n"),
         (
             "app/main.odin",
-            "package main\n\nimport \"../util\"\n@(extra_linker_flags=\"x\") foreign import lib \"../util\"\n\nmain :: proc() {\n\tutil.alias_priv()\n\tutil.alias_pub()\n\tutil.file_private()\n\tutil.Callback(p)\n\tlib.run()\n\tutil->run()\n\tutil.fa()\n\tutil.unclosed()\n\treg(proc() { main :: proc() {} })\n}\n",
+            "package main\n\nimport \"../util\"\n@(extra_linker_flags=\"x\") foreign import lib \"../util\"\n\nmain :: proc() {\n\tutil.alias_priv()\n\tutil.alias_pub()\n\tutil.file_private()\n\tutil.Callback(p)\n\tlib.run()\n\tutil->run()\n\tutil.fa()\n\tutil.unclosed()\n\tutil.early()\n\tutil.late()\n\treg(proc() { main :: proc() {} })\n}\n",
         ),
     ]);
     let main = find_node(&graph, "app/main.odin", "main");
@@ -461,6 +463,8 @@ fn private_names_procedure_types_and_value_receivers_stay_out_of_packages() {
             ("ext::.run", Confidence::External),
             ("ext::.fa", Confidence::External),
             (id("util/open.odin", "unclosed"), Confidence::Exact),
+            (id("util/late.odin", "early"), Confidence::Exact),
+            ("ext::.late", Confidence::External),
             ("ext::reg", Confidence::External),
         ]
     );

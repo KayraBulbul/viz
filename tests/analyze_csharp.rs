@@ -1230,23 +1230,25 @@ public class Guess
 {
     public void Dynamic(dynamic x) { x.Speak(); }
     public void Untyped() { Run(x => x.Speak()); }
+    public void Several() { Run((ref a, b) => b.Speak()); }
     public void Typed(List<Dog> dogs) { dogs.ForEach((Dog x) => x.Speak()); }
     public void ObjectMethods(dynamic x) { x.ToString(); x.GetHashCode(); }
     public void TypeParameter<T>(T x) { x.ToString(); }
 }
 "#,
         ),
+        ("Broken.cs", "x => x()"),
     ]);
     let dog = "Animals.cs::Dog.Speak";
     let guesses = [(dog, Heuristic), ("Animals.cs::Cat.Speak", Heuristic)];
     let for_each = ("ext::.ForEach", External);
     assert_calls(&graph, "Guess.cs::Guess.Dynamic", &guesses);
-    assert_calls(
-        &graph,
-        "Guess.cs::Guess.Untyped",
-        &[("ext::Run", External), guesses[0], guesses[1]],
-    );
+    let run = [("ext::Run", External), guesses[0], guesses[1]];
+    assert_calls(&graph, "Guess.cs::Guess.Untyped", &run);
+    assert_calls(&graph, "Guess.cs::Guess.Several", &run);
     assert_calls(&graph, "Guess.cs::Guess.Typed", &[for_each, (dog, Exact)]);
+    // Outside a class this is a syntax error, but `x` is still a parameter and not a method.
+    assert_calls(&graph, "Broken.cs::<module>", &[("ext::.x", External)]);
     assert_calls(
         &graph,
         "Guess.cs::Guess.ObjectMethods",

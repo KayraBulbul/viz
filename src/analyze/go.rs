@@ -1,6 +1,6 @@
 use crate::analyze::{
-    define_type, name_of, named_child_of_kind, named_children, node_text, qualify, strip_quotes,
-    text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    define_type, inner_children, name_of, named_child_of_kind, named_children, node_text, qualify,
+    strip_quotes, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use tree_sitter::{Node, Tree, TreeCursor};
@@ -80,7 +80,7 @@ impl<'a> ExtractCtx<'a> {
 
     fn push_children(&mut self, node: Node<'a>) {
         let base = self.stack.len();
-        let children = node.named_children(&mut self.cursor);
+        let children = inner_children(node, &mut self.cursor);
         self.stack.extend(children.map(Walk::Enter));
         self.stack[base..].reverse();
     }

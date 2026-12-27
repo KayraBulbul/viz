@@ -17,7 +17,7 @@ use std::fs;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
-use tree_sitter::{Node as TsNode, Parser};
+use tree_sitter::{Node as TsNode, Parser, TreeCursor};
 
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SIGNATURE_LEN: usize = 160;
@@ -811,6 +811,37 @@ pub(crate) fn name_of<'a>(node: TsNode<'_>, source: &'a str) -> Option<&'a str> 
 
 pub(crate) fn named_children(node: TsNode<'_>) -> Vec<TsNode<'_>> {
     node.named_children(&mut node.walk()).collect()
+}
+
+/// The children of `node` that have children themselves. The walks only visit these: most nodes
+/// are leaves, and an extractor that handles one on its own has to ask for it (like the C# one for
+/// the `x` of `x => ...`).
+pub(crate) fn inner_children<'t: 'c, 'c>(
+    node: TsNode<'t>,
+    cursor: &'c mut TreeCursor<'t>,
+) -> impl Iterator<Item = TsNode<'t>> + 'c {
+    // The children left to visit, and the nodes in them: once these are equally many, the rest
+    // are leaves.
+    let mut children = node.child_count() as usize;
+    let mut nodes = node.descendant_count() - 1;
+    if nodes > children {
+        cursor.reset(node);
+        cursor.goto_first_child();
+    }
+    std::iter::from_fn(move || {
+        while nodes > children {
+            let child = cursor.node();
+            children -= 1;
+            nodes -= child.descendant_count();
+            if nodes > children {
+                cursor.goto_next_sibling();
+            }
+            if child.child_count() > 0 {
+                return Some(child);
+            }
+        }
+        None
+    })
 }
 
 /// Records the type `name` as declared in `scope` (an `ExtractedFile::defined_types` entry).

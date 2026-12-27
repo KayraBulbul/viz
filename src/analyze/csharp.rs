@@ -1,7 +1,7 @@
 use crate::analyze::{
-    define_type, field_text, format_signature, join_dot, name_of, named_child_of_kind,
-    named_children, qualify, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
-    RawImport,
+    define_type, field_text, format_signature, inner_children, join_dot, name_of,
+    named_child_of_kind, named_children, qualify, text, ExtractedFile, ImportKind,
+    LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::HashMap;
@@ -175,13 +175,24 @@ struct ExtractCtx<'a> {
 impl<'a> ExtractCtx<'a> {
     fn push_children(&mut self, node: Node<'a>) {
         let base = self.stack.len();
-        let children = node.named_children(&mut self.cursor);
+        let children = inner_children(node, &mut self.cursor);
         self.stack.extend(children.map(Walk::Enter));
         self.stack[base..].reverse();
     }
 
+    /// For what can hold the parameters of a lambda, `x` in `x => ...`.
+    fn push_with_leaves(&mut self, node: Node<'a>) {
+        let children = named_children(node).into_iter().rev();
+        self.stack.extend(children.map(Walk::Enter));
+    }
+
     /// Visits the children of `node` with variables of their own.
     fn open(&mut self, node: Node<'a>) {
+        self.open_frame();
+        self.push_children(node);
+    }
+
+    fn open_frame(&mut self) {
         self.stack.push(Walk::Leave {
             scope: self.scope.clone(),
             names: self.names.len(),
@@ -189,7 +200,6 @@ impl<'a> ExtractCtx<'a> {
             vars: self.vars.len(),
         });
         self.vars.push(HashMap::new());
-        self.push_children(node);
     }
 
     fn handle_node(&mut self, node: Node<'a>) {
@@ -237,8 +247,10 @@ impl<'a> ExtractCtx<'a> {
             }
             "lambda_expression" | "anonymous_method_expression" => {
                 self.element = self.lambda_elements.remove(&node.id());
-                return self.open(node);
+                self.open_frame();
+                return self.push_with_leaves(node);
             }
+            "ERROR" => return self.push_with_leaves(node),
             "variable_declaration" => self.declare_locals(node),
             "parameter_list"
             | "parameter"

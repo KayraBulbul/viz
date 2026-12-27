@@ -1,6 +1,7 @@
 use crate::analyze::{
-    define_type, field_text, named_child_of_kind, node_text, qualify, strip_quotes, text,
-    ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport, MAX_QUALIFIED_SCOPES,
+    define_type, field_text, inner_children, named_child_of_kind, node_text, qualify, strip_quotes,
+    text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -178,7 +179,7 @@ impl<'a> ExtractCtx<'a> {
 
     fn push_children(&mut self, node: Node<'a>) {
         let cursor = self.cursor.get_or_insert_with(|| node.walk());
-        push_nodes(&mut self.stack, node.children(cursor));
+        push_nodes(&mut self.stack, inner_children(node, cursor));
     }
 
     fn this_container(&self) -> Option<String> {
@@ -304,7 +305,7 @@ impl<'a> ExtractCtx<'a> {
         self.push_children(val);
         self.stack.push(WalkEvent::PushFn(name, val));
         let cursor = self.cursor.get_or_insert_with(|| node.walk());
-        let children = node.children(cursor);
+        let children = inner_children(node, cursor);
         push_nodes(&mut self.stack, children.filter(|c| c.id() != raw_val.id()));
         true
     }
