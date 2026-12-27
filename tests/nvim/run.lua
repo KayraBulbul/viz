@@ -148,6 +148,13 @@ run_test("cli paths handle special characters, prefix boundaries, and symlinks w
   pcall(vim.api.nvim_buf_delete, sub_buf, { force = true })
   pcall(vim.api.nvim_buf_delete, new_buf, { force = true })
 
+  -- C# checkout without .git
+  vim.fn.mkdir(tmp .. "/cs/src/App", "p")
+  vim.fn.writefile({ "{}" }, tmp .. "/cs/global.json")
+  local cs_buf = vim.fn.bufadd(tmp .. "/cs/src/App/Program.cs")
+  assert_eq(cli.find_root(cs_buf), tmp .. "/cs", "global.json marks a C# root")
+  pcall(vim.api.nvim_buf_delete, cs_buf, { force = true })
+
   -- Symlinked project directory resolves to canonical root
   local link_ws = tmp .. "/ws_link"
   local ok_link = uv.fs_symlink(ws, link_ws)
