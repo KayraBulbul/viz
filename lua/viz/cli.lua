@@ -452,7 +452,7 @@ function M.scan(opts, callback)
     end
   end
 
-  local ok, proc_or_err = pcall(vim.system, cmd, { text = true, timeout = timeout_ms }, function(res)
+  local ok, proc_or_err = pcall(vim.system, cmd, { timeout = timeout_ms }, function(res)
     vim.schedule(function()
       if not handle.cancelled then
         local err, graph = parse_result(res, timeout_ms)
