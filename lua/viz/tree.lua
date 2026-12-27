@@ -8,7 +8,8 @@ local function sanitize_line(s)
   if type(s) ~= "string" then
     return ""
   end
-  return s:find("[\r\n]") and (s:gsub("[\r\n]+", " ")) or s
+  -- Plain searches are compiled by LuaJIT, patterns are not, and this runs twice per row.
+  return (s:find("\n", 1, true) or s:find("\r", 1, true)) and (s:gsub("[\r\n]+", " ")) or s
 end
 
 local function edge_priority(edge)
