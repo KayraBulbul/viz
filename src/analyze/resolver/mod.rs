@@ -849,7 +849,7 @@ struct ResolverCtx<'a> {
     /// Memoizes `(file_idx, scope, sym) -> bool` for `scope_has_external_named_import` at depth 0.
     external_import_cache: RefCell<HashMap<VisitKey, bool>>,
     /// Memoizes what a call resolves to through the imports of its file: by binding and path in
-    /// Lua, by module scope and path in Rust.
+    /// Lua, by module scope and path in Rust and Python.
     import_lookups: RefCell<HashMap<(usize, usize, String), ImportLookup>>,
     csharp: &'a CsharpTypes<'a>,
     /// Memoizes what implements or overrides a C# method.
@@ -1609,15 +1609,19 @@ impl<'a> ResolverCtx<'a> {
 
     fn resolve_via_imports(&self, site: &CallSite) -> ImportLookup {
         match site.family {
-            LanguageFamily::Rust => {
-                let qualifier = site.call.qualifier.as_deref().unwrap_or("-");
-                let path = [site.mod_scope, qualifier, &site.call.callee_name].join(" ");
-                let key = (site.file_idx, 0, path);
+            LanguageFamily::Rust | LanguageFamily::Python => {
+                let call = site.call;
+                let qualifier = call.qualifier.as_deref().unwrap_or("-");
+                let path = [site.mod_scope, qualifier, &call.callee_name].join(" ");
+                let key = (site.file_idx, usize::from(call.is_method_call), path);
                 if let Some(lookup) = self.import_lookups.borrow().get(&key) {
                     return lookup.clone();
                 }
-                let lookup =
-                    self.resolve_rust_imports_in_scope(site.file_idx, site.call, site.mod_scope);
+                let lookup = if site.family == LanguageFamily::Python {
+                    self.resolve_python_imports(site)
+                } else {
+                    self.resolve_rust_imports_in_scope(site.file_idx, call, site.mod_scope)
+                };
                 self.import_lookups.borrow_mut().insert(key, lookup.clone());
                 lookup
             }
@@ -1625,7 +1629,6 @@ impl<'a> ResolverCtx<'a> {
             LanguageFamily::Go => self.resolve_go_imports(site),
             LanguageFamily::Lua => self.resolve_lua_imports(site),
             LanguageFamily::CCpp => self.resolve_ccpp_imports(site),
-            LanguageFamily::Python => self.resolve_python_imports(site),
             LanguageFamily::Odin => self.resolve_odin_imports(site),
             LanguageFamily::CSharp => ImportLookup::NotImported,
         }
