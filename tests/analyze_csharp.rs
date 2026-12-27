@@ -1,6 +1,7 @@
 use std::fs;
 use tempfile::TempDir;
-use viz::schema::{Graph, Node, SymbolKind};
+use viz::schema::Confidence::{self, Exact, External, Heuristic};
+use viz::schema::{Edge, Graph, Node, SymbolKind};
 use viz::{scan_project, ScanOptions};
 
 /// Writes `(path, source)` files into a temp project and scans it.
@@ -54,6 +55,53 @@ fn labels(graph: &Graph) -> Vec<String> {
     let own = graph.nodes.iter().filter(|n| !n.external);
     own.map(|n| label(graph, n)).collect()
 }
+
+/// Asserts every edge leaving `caller`, in any order. An external callee is written as its id, or
+/// as `ext::*` where only its being external matters.
+#[track_caller]
+fn assert_calls(graph: &Graph, caller: &str, expected: &[(&str, Confidence)]) {
+    let caller_node = (graph.nodes.iter())
+        .find(|n| !n.external && label(graph, n) == caller)
+        .unwrap_or_else(|| panic!("{caller} not found; available: {:?}", labels(graph)));
+    let mut actual: Vec<(String, Confidence)> = (graph.edges.iter())
+        .filter(|e| e.caller_id == caller_node.id)
+        .map(|e| {
+            let id = e.callee_id.as_str();
+            let callee = match graph.nodes.iter().find(|n| n.id == id && !n.external) {
+                Some(node) => label(graph, node),
+                None if expected.iter().any(|(name, _)| *name == id) => id.to_string(),
+                None => "ext::*".to_string(),
+            };
+            (callee, e.confidence)
+        })
+        .collect();
+    let mut expected: Vec<(String, Confidence)> = (expected.iter())
+        .map(|(name, confidence)| (name.to_string(), *confidence))
+        .collect();
+    actual.sort_by_key(|(name, confidence)| (name.clone(), *confidence as u8));
+    expected.sort_by_key(|(name, confidence)| (name.clone(), *confidence as u8));
+    assert_eq!(actual, expected, "calls of {caller}");
+}
+
+/// Two unrelated classes with the same members: a call must pick the receiver's own.
+const ANIMALS: &str = r#"namespace Zoo;
+
+public class Dog
+{
+    public Dog Friend { get; set; }
+    public void Speak() { }
+    public void Eat() { }
+    public static Dog Create() => null;
+}
+
+public class Cat
+{
+    public Cat Friend { get; set; }
+    public void Speak() { }
+    public void Eat() { }
+    public static Cat Create() => null;
+}
+"#;
 
 #[test]
 fn defines_members_with_code_and_bodiless_methods() {
@@ -195,6 +243,885 @@ fn static_main_is_the_main_entry_point_and_an_instance_main_is_not() {
 }
 
 #[test]
+fn top_level_statements_are_the_main_entry_point_and_call_as_the_module() {
+    let (_dir, graph) = scan(&[
+        (
+            "a_lib/Server.cs",
+            "using System.Threading.Tasks;\nnamespace Lib;\npublic class Server\n{\n    public Server(string[] args) { }\n    public void Start() { }\n    public Task StopAsync() => null;\n    public void Uncalled() { }\n}\n",
+        ),
+        (
+            "z_app/Program.cs",
+            r#"using System;
+using Lib;
+
+var server = new Server(args);
+server.Start();
+Report("up");
+await server.StopAsync();
+
+static void Report(string text) { Console.WriteLine(text); }
+"#,
+        ),
+    ]);
+    let module = find_node(&graph, "z_app/Program.cs", "<module>");
+    assert_eq!(graph.entry_points.first(), Some(&module.id));
+    let report = find_node(&graph, "z_app/Program.cs", "Report");
+    assert_eq!(report.kind, SymbolKind::Function);
+    let report = label(&graph, report);
+    assert_calls(
+        &graph,
+        "z_app/Program.cs::<module>",
+        &[
+            ("a_lib/Server.cs::Server.Server", Exact),
+            ("a_lib/Server.cs::Server.Start", Exact),
+            (&report, Exact),
+            ("a_lib/Server.cs::Server.StopAsync", Exact),
+        ],
+    );
+    assert_calls(&graph, &report, &[("ext::Console.WriteLine", External)]);
+}
+
+#[test]
+fn expression_bodies_and_accessors_own_their_calls() {
+    let (_dir, graph) = scan(&[(
+        "Cart.cs",
+        r#"using System;
+
+public class Cart
+{
+    public int Total => Sum();
+    public int Size
+    {
+        get { return Sum(); }
+        set => Check(value);
+    }
+    public int this[int i] => Pick(i);
+    public event Action Changed
+    {
+        add { Check(1); }
+        remove { Pick(1); }
+    }
+    public Cart() => Check(0);
+    public int Read() => Total + Size;
+
+    private int Sum() => 1;
+    private int Pick(int i) => i;
+    private void Check(int i) { }
+}
+"#,
+    )]);
+    let (sum, pick, check) = (
+        "Cart.cs::Cart.Sum",
+        "Cart.cs::Cart.Pick",
+        "Cart.cs::Cart.Check",
+    );
+    assert_calls(&graph, "Cart.cs::Cart.Total", &[(sum, Exact)]);
+    assert_calls(
+        &graph,
+        "Cart.cs::Cart.Size",
+        &[(sum, Exact), (check, Exact)],
+    );
+    assert_calls(&graph, "Cart.cs::Cart.this[]", &[(pick, Exact)]);
+    assert_calls(
+        &graph,
+        "Cart.cs::Cart.Changed",
+        &[(check, Exact), (pick, Exact)],
+    );
+    assert_calls(&graph, "Cart.cs::Cart.Cart", &[(check, Exact)]);
+    // Reading a property is not a call.
+    assert_calls(&graph, "Cart.cs::Cart.Read", &[]);
+}
+
+#[test]
+fn initializers_belong_to_the_primary_constructor_or_the_module() {
+    let clock = "public class Clock\n{\n    public static Clock Create() => null;\n    public static int Ticks() => 1;\n}\n";
+    let (_dir, graph) = scan(&[
+        ("Clock.cs", clock),
+        (
+            "Timer.cs",
+            "public class Timer(string name)\n{\n    private Clock _clock = Clock.Create();\n    public int Start { get; } = Clock.Ticks();\n    public string Name() => name;\n}\n",
+        ),
+        (
+            "Watch.cs",
+            "public class Watch\n{\n    private Clock _clock = Clock.Create();\n    public int Start { get; } = Clock.Ticks();\n    public Watch() { }\n}\n",
+        ),
+    ]);
+    let calls = [
+        ("Clock.cs::Clock.Create", Exact),
+        ("Clock.cs::Clock.Ticks", Exact),
+    ];
+    assert_calls(&graph, "Timer.cs::Timer.Timer", &calls);
+    assert_calls(&graph, "Watch.cs::<module>", &calls);
+    assert_calls(&graph, "Watch.cs::Watch.Watch", &[]);
+}
+
+#[test]
+fn lambda_calls_belong_to_the_enclosing_member_and_names_are_not_calls() {
+    let (_dir, graph) = scan(&[(
+        "Job.cs",
+        r#"using System;
+using System.Collections.Generic;
+
+public class Job
+{
+    public void Run(List<int> xs)
+    {
+        xs.ForEach(x => Step(x));
+        Action<int> later = delegate (int x) { Step(x); };
+        xs.ForEach(Handle);
+        string name = nameof(Handle);
+        Inner();
+        void Inner() { Handle(1); }
+    }
+
+    private void Step(int x) { }
+    private void Handle(int x) { }
+}
+"#,
+    )]);
+    assert_calls(
+        &graph,
+        "Job.cs::Job.Run",
+        &[
+            ("ext::.ForEach", External),
+            ("Job.cs::Job.Step", Exact),
+            ("Job.cs::Job.Step", Exact),
+            ("ext::.ForEach", External),
+            ("Job.cs::Job.Run.Inner", Exact),
+        ],
+    );
+    // Local functions are nodes, so they own their calls.
+    assert_calls(
+        &graph,
+        "Job.cs::Job.Run.Inner",
+        &[("Job.cs::Job.Handle", Exact)],
+    );
+}
+
+#[test]
+fn a_type_name_means_the_nearest_type_in_scope() {
+    let (_dir, graph) = scan(&[
+        (
+            "Billing.cs",
+            "namespace App.Billing;\npublic class Invoice { public static void Send() { } }\n",
+        ),
+        (
+            "Shipping.cs",
+            "namespace App.Shipping;\npublic class Invoice { public static void Send() { } }\n",
+        ),
+        (
+            "Using.cs",
+            "using App.Billing;\nnamespace Client;\npublic class A { public void Run() { Invoice.Send(); } }\n",
+        ),
+        // Enclosing namespaces come before the file's `using` directives.
+        (
+            "Enclosing.cs",
+            "using App.Billing;\nnamespace App.Shipping.Jobs;\npublic class B { public void Run() { Invoice.Send(); } }\n",
+        ),
+        (
+            "Blocks.cs",
+            "using App.Billing;\nnamespace App\n{\n    namespace Shipping\n    {\n        public class C { public void Run() { Invoice.Send(); } }\n    }\n}\n",
+        ),
+        // A nested type comes before both.
+        (
+            "Nested.cs",
+            "using App.Billing;\nnamespace App.Shipping;\npublic class D\n{\n    public void Run() { Invoice.Send(); }\n    private class Invoice { public static void Send() { } }\n}\n",
+        ),
+        (
+            "Qualified.cs",
+            "namespace App.Reports;\npublic class E\n{\n    public void Full() { App.Billing.Invoice.Send(); }\n    public void Partial() { Shipping.Invoice.Send(); }\n    public void Global() { global::App.Billing.Invoice.Send(); }\n}\n",
+        ),
+    ]);
+    let (billing, shipping) = ("Billing.cs::Invoice.Send", "Shipping.cs::Invoice.Send");
+    for (caller, callee) in [
+        ("Using.cs::A.Run", billing),
+        ("Enclosing.cs::B.Run", shipping),
+        ("Blocks.cs::C.Run", shipping),
+        ("Nested.cs::D.Run", "Nested.cs::D.Invoice.Send"),
+        ("Qualified.cs::E.Full", billing),
+        ("Qualified.cs::E.Partial", shipping),
+        ("Qualified.cs::E.Global", billing),
+    ] {
+        assert_calls(&graph, caller, &[(callee, Exact)]);
+    }
+}
+
+#[test]
+fn aliases_global_usings_and_using_static_bring_names_into_scope() {
+    let (_dir, graph) = scan(&[
+        (
+            "Billing.cs",
+            "namespace App.Billing;\npublic class Invoice { public static void Send() { } }\n",
+        ),
+        (
+            "Shipping.cs",
+            "namespace App.Shipping;\npublic class Invoice { public static void Send() { } }\n",
+        ),
+        (
+            "Tools.cs",
+            "namespace App.Tools;\npublic static class Scale { public static int Clamp(int x) => x; }\n",
+        ),
+        ("Other.cs", "namespace App.Other;\npublic static class Scale { public static int Clamp(int x) => x; }\n"),
+        ("GlobalUsings.cs", "global using App.Tools;\n"),
+        (
+            "Alias.cs",
+            "using Bill = App.Billing.Invoice;\nusing Ship = App.Shipping;\nnamespace Client;\npublic class A\n{\n    public void Type() { Bill.Send(); }\n    public void Namespace() { Ship.Invoice.Send(); }\n}\n",
+        ),
+        (
+            "Global.cs",
+            "namespace Client;\npublic class B { public void Run() { Scale.Clamp(1); } }\n",
+        ),
+        (
+            "Static.cs",
+            "using static App.Other.Scale;\nnamespace Client;\npublic class C { public void Run() { Clamp(1); } }\n\
+             public class D\n{\n    public void Run() { Clamp(1); }\n    private int Clamp(int x) => x;\n}\n",
+        ),
+    ]);
+    for (caller, callee) in [
+        ("Alias.cs::A.Type", "Billing.cs::Invoice.Send"),
+        ("Alias.cs::A.Namespace", "Shipping.cs::Invoice.Send"),
+        ("Global.cs::B.Run", "Tools.cs::Scale.Clamp"),
+        ("Static.cs::C.Run", "Other.cs::Scale.Clamp"),
+        // The type's own member comes before `using static`.
+        ("Static.cs::D.Run", "Static.cs::D.Clamp"),
+    ] {
+        assert_calls(&graph, caller, &[(callee, Exact)]);
+    }
+}
+
+#[test]
+fn unqualified_calls_search_local_functions_then_members_bases_and_outer_types() {
+    let (_dir, graph) = scan(&[
+        (
+            "Component.cs",
+            "namespace Lib;\npublic class Component { protected void Render() { } }\n",
+        ),
+        (
+            "Page.cs",
+            r#"using System.IO;
+using Lib;
+namespace Site;
+
+public class Page : Component
+{
+    public void Local()
+    {
+        Step();
+        void Step() { }
+    }
+    public void Member() { Step(); }
+    public void Inherited() { Render(); }
+    private void Step() { }
+    private static void Layout() { }
+
+    public class Row
+    {
+        public void Outer() { Layout(); }
+    }
+}
+
+public class Widget
+{
+    public void Step() { }
+    public void Render() { }
+    public void Layout() { }
+    public void Close() { }
+}
+
+public class Log : MemoryStream
+{
+    public void Framework() { Close(); }
+}
+"#,
+        ),
+    ]);
+    for (caller, callee) in [
+        ("Page.cs::Page.Local", "Page.cs::Page.Local.Step"),
+        ("Page.cs::Page.Member", "Page.cs::Page.Step"),
+        ("Page.cs::Page.Inherited", "Component.cs::Component.Render"),
+        ("Page.cs::Page.Row.Outer", "Page.cs::Page.Layout"),
+    ] {
+        assert_calls(&graph, caller, &[(callee, Exact)]);
+    }
+    // Inherited from the framework: `Widget.Close` is unrelated.
+    assert_calls(&graph, "Page.cs::Log.Framework", &[("ext::*", External)]);
+}
+
+#[test]
+fn receiver_types_are_read_from_every_kind_of_declaration() {
+    let (_dir, graph) = scan(&[
+        ("Animals.cs", ANIMALS),
+        (
+            "Kennel.cs",
+            r#"using System;
+using System.Collections.Generic;
+namespace Zoo;
+
+public class Kennel
+{
+    private Dog _dog;
+    public Dog Best { get; set; }
+    public Kennel Next { get; set; }
+    public Dog Fetch() => _dog;
+    public static Dog Adopt() => null;
+    public bool TryFetch(out Dog dog) { dog = _dog; return true; }
+
+    public void Parameter(Dog x) { x.Speak(); }
+    public void TypedLocal() { Dog x = Best; x.Speak(); }
+    public void Pattern(object o) { if (o is Dog x) x.Speak(); }
+    public void Loop(List<Dog> dogs) { foreach (Dog x in dogs) x.Speak(); }
+    public void Field() { _dog.Speak(); }
+    public void ThisField() { this._dog.Speak(); }
+    public void Property() { Best.Speak(); }
+    public void MemberChain() { Next.Next.Best.Friend.Speak(); }
+    public void Cast(object o) { ((Dog)o).Speak(); }
+    public void As(object o) { (o as Dog).Speak(); }
+
+    public void NewLocal() { var x = new Dog(); x.Speak(); }
+    public void TargetTypedNew() { Dog x = new(); x.Speak(); }
+    public void CallLocal() { var x = Fetch(); x.Speak(); }
+    public void OutVariable() { if (TryFetch(out Dog x)) x.Speak(); }
+    public void CallResult() { Next.Fetch().Speak(); }
+    public void StaticCallResult() { Kennel.Adopt().Speak(); }
+}
+
+public class BiteError : Exception { public void Speak() { } }
+
+public class Vet
+{
+    public void Catch() { try { } catch (BiteError x) { x.Speak(); } }
+}
+"#,
+        ),
+    ]);
+    let speak = ("Animals.cs::Dog.Speak", Exact);
+    for caller in [
+        "Parameter",
+        "TypedLocal",
+        "Pattern",
+        "Loop",
+        "Field",
+        "ThisField",
+        "Property",
+        "MemberChain",
+        "Cast",
+        "As",
+    ] {
+        assert_calls(&graph, &format!("Kennel.cs::Kennel.{caller}"), &[speak]);
+    }
+    for (caller, first) in [
+        // `Dog` has no written constructor.
+        ("NewLocal", ("ext::*", External)),
+        ("TargetTypedNew", ("ext::*", External)),
+        ("CallLocal", ("Kennel.cs::Kennel.Fetch", Exact)),
+        ("OutVariable", ("Kennel.cs::Kennel.TryFetch", Exact)),
+        ("CallResult", ("Kennel.cs::Kennel.Fetch", Exact)),
+        ("StaticCallResult", ("Kennel.cs::Kennel.Adopt", Exact)),
+    ] {
+        assert_calls(
+            &graph,
+            &format!("Kennel.cs::Kennel.{caller}"),
+            &[first, speak],
+        );
+    }
+    assert_calls(
+        &graph,
+        "Kennel.cs::Vet.Catch",
+        &[("Kennel.cs::BiteError.Speak", Exact)],
+    );
+}
+
+#[test]
+fn a_variable_has_the_type_of_its_own_scope() {
+    let (_dir, graph) = scan(&[
+        ("Animals.cs", ANIMALS),
+        (
+            "Walk.cs",
+            r#"using System.Collections.Generic;
+namespace Zoo;
+
+public class Walk
+{
+    private Cat pet;
+
+    public void Branches(bool big, Dog dog, Cat cat)
+    {
+        if (big) { Dog pet = dog; pet.Speak(); }
+        else { Cat pet = cat; pet.Eat(); }
+    }
+
+    public void Loops(List<Dog> dogs, List<Cat> cats)
+    {
+        foreach (Dog x in dogs) { x.Speak(); }
+        foreach (Cat x in cats) { x.Eat(); }
+    }
+
+    public void Shadowed(Dog pet) { pet.Speak(); this.pet.Eat(); }
+    public void Field() { pet.Speak(); }
+}
+"#,
+        ),
+    ]);
+    let both = [
+        ("Animals.cs::Dog.Speak", Exact),
+        ("Animals.cs::Cat.Eat", Exact),
+    ];
+    for caller in ["Branches", "Loops", "Shadowed"] {
+        assert_calls(&graph, &format!("Walk.cs::Walk.{caller}"), &both);
+    }
+    assert_calls(
+        &graph,
+        "Walk.cs::Walk.Field",
+        &[("Animals.cs::Cat.Speak", Exact)],
+    );
+}
+
+#[test]
+fn a_member_named_like_a_type_is_the_receiver_and_still_reaches_statics() {
+    let (_dir, graph) = scan(&[
+        ("Animals.cs", ANIMALS),
+        (
+            "Owner.cs",
+            r#"namespace Zoo;
+
+public class Owner
+{
+    public Dog Dog { get; set; }
+    public void Instance() { Dog.Speak(); }
+    public void Static() { Dog.Create(); }
+}
+
+public class Swapped
+{
+    public Dog Cat { get; set; }
+    public void Run() { Cat.Speak(); }
+}
+
+public class Plain
+{
+    public void Run() { Cat.Create(); }
+}
+"#,
+        ),
+    ]);
+    for (caller, callee) in [
+        ("Owner.Instance", "Animals.cs::Dog.Speak"),
+        ("Owner.Static", "Animals.cs::Dog.Create"),
+        ("Swapped.Run", "Animals.cs::Dog.Speak"),
+        ("Plain.Run", "Animals.cs::Cat.Create"),
+    ] {
+        assert_calls(&graph, &format!("Owner.cs::{caller}"), &[(callee, Exact)]);
+    }
+}
+
+#[test]
+fn awaited_nullable_and_null_conditional_receivers_keep_their_type() {
+    let (_dir, graph) = scan(&[
+        ("Animals.cs", ANIMALS),
+        (
+            "Loader.cs",
+            r#"using System.Threading.Tasks;
+namespace Zoo;
+
+public class Loader
+{
+    public Dog? Best { get; set; }
+    public Dog? Find() => Best;
+    public Task<Dog> LoadAsync() => null;
+    public ValueTask<Dog> PeekAsync() => default;
+
+    public void Nullable(Dog? x) { x?.Speak(); }
+    public void Members(Loader? x) { x?.Best?.Friend.Speak(); }
+    public void Chain(Loader? x) { x?.Find()?.Speak(); }
+    public void Forgiven(Loader? x) { x!.Find()!.Speak(); }
+    public async Task Awaited() { (await LoadAsync()).Speak(); }
+    public async Task AwaitedLocal(Loader x) { var dog = await x.PeekAsync(); dog.Speak(); }
+}
+
+public class Shelter
+{
+    public Cat Find() => null;
+    public Task<Cat> LoadAsync() => null;
+}
+"#,
+        ),
+    ]);
+    let speak = ("Animals.cs::Dog.Speak", Exact);
+    assert_calls(&graph, "Loader.cs::Loader.Nullable", &[speak]);
+    assert_calls(&graph, "Loader.cs::Loader.Members", &[speak]);
+    for (caller, first) in [
+        ("Chain", "Loader.cs::Loader.Find"),
+        ("Forgiven", "Loader.cs::Loader.Find"),
+        ("Awaited", "Loader.cs::Loader.LoadAsync"),
+        ("AwaitedLocal", "Loader.cs::Loader.PeekAsync"),
+    ] {
+        assert_calls(
+            &graph,
+            &format!("Loader.cs::Loader.{caller}"),
+            &[(first, Exact), speak],
+        );
+    }
+}
+
+#[test]
+fn overloads_are_narrowed_by_argument_count() {
+    let (_dir, graph) = scan(&[(
+        "Store.cs",
+        r#"public class Store
+{
+    public void Save() { }
+    public void Save(int id) { }
+    public void Save(string name) { }
+    public void Save(int id, string name) { }
+    public void Open() { }
+    public void Open(string path, bool create = false, int retries = 1) { }
+    public void Log() { }
+    public void Log(string format, params object[] args) { }
+    public int Max(int a, int b) => a;
+
+    public void None() { Save(); }
+    public void Two() { Save(Max(1, 2), "a,b"); }
+    public void Ambiguous(dynamic x) { Save(x); }
+    public void Optional() { Open(); Open("a"); Open("a", true, 2); }
+    public void Params() { Log(); Log("a"); Log("a", 1, 2, 3); }
+}
+"#,
+    )]);
+    assert_calls(
+        &graph,
+        "Store.cs::Store.None",
+        &[("Store.cs::Store.Save()", Exact)],
+    );
+    assert_calls(
+        &graph,
+        "Store.cs::Store.Two",
+        &[
+            ("Store.cs::Store.Save(int id, string name)", Exact),
+            ("Store.cs::Store.Max", Exact),
+        ],
+    );
+    assert_calls(
+        &graph,
+        "Store.cs::Store.Ambiguous",
+        &[
+            ("Store.cs::Store.Save(int id)", Heuristic),
+            ("Store.cs::Store.Save(string name)", Heuristic),
+        ],
+    );
+    let open = "Store.cs::Store.Open(string path, bool create = false, int retries = 1)";
+    assert_calls(
+        &graph,
+        "Store.cs::Store.Optional",
+        &[
+            ("Store.cs::Store.Open()", Exact),
+            (open, Exact),
+            (open, Exact),
+        ],
+    );
+    let log = "Store.cs::Store.Log(string format, params object[] args)";
+    assert_calls(
+        &graph,
+        "Store.cs::Store.Params",
+        &[("Store.cs::Store.Log()", Exact), (log, Exact), (log, Exact)],
+    );
+}
+
+#[test]
+fn constructor_calls_reach_the_written_constructor() {
+    let (_dir, graph) = scan(&[
+        (
+            "Order.cs",
+            r#"using System;
+namespace Shop;
+
+public class Entity
+{
+    public Entity() : this(0) { }
+    public Entity(int id) { }
+}
+
+public class Order : Entity
+{
+    public string Name { get; set; }
+    public Order() : base(1) { }
+    public Order(string name) : this() { }
+    public void Ship() { }
+}
+
+public class Line(Order order) : Entity(5)
+{
+    public void Print() { order.Ship(); }
+}
+
+public record Point(int X, int Y);
+
+public class Plain { }
+
+public class OrderError : Exception
+{
+    public OrderError(string text) : base(text) { }
+}
+"#,
+        ),
+        (
+            "Old.cs",
+            "namespace Old;\npublic class Order\n{\n    public Order(string name) { }\n    public void Ship() { }\n}\npublic class Plain { public Plain() { } }\n",
+        ),
+        (
+            "Factory.cs",
+            r#"namespace Shop;
+
+public class Factory
+{
+    public void Named() { var x = new Order("a"); }
+    public void TargetTyped() { Order x = new("a"); }
+    public void Initializer() { var x = new Order { Name = "a" }; }
+    public void Primary(Order order) { var x = new Line(order); }
+    public void Record() { var x = new Point(1, 2); }
+    public void Unwritten() { var x = new Plain(); }
+}
+"#,
+        ),
+    ]);
+    for (caller, callee) in [
+        (
+            "Order.cs::Entity.Entity()",
+            "Order.cs::Entity.Entity(int id)",
+        ),
+        ("Order.cs::Order.Order()", "Order.cs::Entity.Entity(int id)"),
+        (
+            "Order.cs::Order.Order(string name)",
+            "Order.cs::Order.Order()",
+        ),
+        ("Order.cs::Line.Line", "Order.cs::Entity.Entity(int id)"),
+        ("Order.cs::Line.Print", "Order.cs::Order.Ship"),
+        (
+            "Factory.cs::Factory.Named",
+            "Order.cs::Order.Order(string name)",
+        ),
+        (
+            "Factory.cs::Factory.TargetTyped",
+            "Order.cs::Order.Order(string name)",
+        ),
+        ("Factory.cs::Factory.Initializer", "Order.cs::Order.Order()"),
+        ("Factory.cs::Factory.Primary", "Order.cs::Line.Line"),
+        ("Factory.cs::Factory.Record", "Order.cs::Point.Point"),
+    ] {
+        assert_calls(&graph, caller, &[(callee, Exact)]);
+    }
+    assert_calls(
+        &graph,
+        "Factory.cs::Factory.Unwritten",
+        &[("ext::*", External)],
+    );
+    assert_calls(
+        &graph,
+        "Order.cs::OrderError.OrderError",
+        &[("ext::*", External)],
+    );
+}
+
+#[test]
+fn partial_types_and_inherited_members_are_found_in_other_files() {
+    let (_dir, graph) = scan(&[
+        // `Storage.Base` is in scope here, but the base is written in the other part, where
+        // `Base` means `Legacy.Base`.
+        (
+            "Repo.cs",
+            "using Storage;\nnamespace App;\npublic partial class Repo\n{\n    public void Part() { Load(); }\n    public void Inherited() { Find(1); }\n}\n",
+        ),
+        (
+            "Repo.Load.cs",
+            r#"using Legacy;
+namespace App;
+
+public partial class Repo : Base
+{
+    private void Load() { }
+    public override void Save() { base.Save(); }
+    public void Own() { this.Save(); }
+}
+"#,
+        ),
+        (
+            "Legacy.cs",
+            "namespace Legacy;\npublic class Base : Root { public virtual void Save() { } }\n",
+        ),
+        ("Root.cs", "namespace Legacy;\npublic class Root { public void Find(int id) { } }\n"),
+        (
+            "Storage.cs",
+            "namespace Storage;\npublic class Base\n{\n    public virtual void Save() { }\n    public void Find(int id) { }\n}\n",
+        ),
+        // Another namespace's `Repo` is another type.
+        (
+            "Other.cs",
+            "namespace Other;\npublic partial class Repo\n{\n    private void Load() { }\n    public void Find(int id) { }\n}\n",
+        ),
+        (
+            "Client.cs",
+            "namespace App;\npublic class Client\n{\n    public void Receiver(Repo repo) { repo.Find(1); }\n    public void Virtual(Legacy.Base x) { x.Save(); }\n}\n",
+        ),
+    ]);
+    for (caller, callee) in [
+        ("Repo.cs::Repo.Part", "Repo.Load.cs::Repo.Load"),
+        ("Repo.cs::Repo.Inherited", "Root.cs::Root.Find"),
+        ("Repo.Load.cs::Repo.Save", "Legacy.cs::Base.Save"),
+        ("Repo.Load.cs::Repo.Own", "Repo.Load.cs::Repo.Save"),
+        ("Client.cs::Client.Receiver", "Root.cs::Root.Find"),
+        // A virtual method with a body is a certain target: its overrides are not guessed.
+        ("Client.cs::Client.Virtual", "Legacy.cs::Base.Save"),
+    ] {
+        assert_calls(&graph, caller, &[(callee, Exact)]);
+    }
+}
+
+#[test]
+fn framework_receivers_are_external_even_when_the_project_has_the_method() {
+    let (_dir, graph) = scan(&[
+        (
+            "Basket.cs",
+            r#"using System;
+using System.Collections.Generic;
+namespace Shop;
+
+public class Basket
+{
+    private readonly Dictionary<string, Basket> _parts;
+    public void Add(int item) { }
+    public void Add(string name, Basket part) { }
+
+    public void Parameter(List<int> xs) { xs.Add(1); }
+    public void Conditional(List<int>? xs) { xs?.Add(1); }
+    public void Field(Basket part) { _parts.Add("a", part); }
+    public void Static() { Console.WriteLine("a"); }
+    public void Own(Basket part) { part.Add(1); }
+}
+"#,
+        ),
+        // Not in scope in `Shop`.
+        (
+            "Fakes.cs",
+            "namespace Fakes;\npublic static class Console { public static void WriteLine(string text) { } }\n",
+        ),
+    ]);
+    for caller in ["Parameter", "Conditional", "Field"] {
+        let caller = format!("Basket.cs::Basket.{caller}");
+        assert_calls(&graph, &caller, &[("ext::.Add", External)]);
+    }
+    assert_calls(
+        &graph,
+        "Basket.cs::Basket.Static",
+        &[("ext::Console.WriteLine", External)],
+    );
+    assert_calls(
+        &graph,
+        "Basket.cs::Basket.Own",
+        &[("Basket.cs::Basket.Add(int item)", Exact)],
+    );
+}
+
+#[test]
+fn generic_types_and_methods_resolve_without_their_type_arguments() {
+    let (_dir, graph) = scan(&[(
+        "Box.cs",
+        r#"using System.Collections.Generic;
+using System.Threading.Tasks;
+namespace App;
+
+public class Box<T>
+{
+    public Box(T item) { }
+    public T Get() => default;
+    public Box<U> Map<U>(U item) => null;
+}
+
+public class Crate<T>
+{
+    public Crate(T item) { }
+    public T Get() => default;
+}
+
+public class Repo<T>
+{
+    public void Save(T item) { }
+    public Task<Box<T>> LoadAsync() => null;
+}
+
+public class NameRepo : Repo<string>
+{
+    public static R Convert<R>(object o) => default;
+
+    public void Receiver(Box<Dictionary<string, int>> box) { box.Get(); }
+    public void Construct() { var box = new Box<int>(1); box.Get(); }
+    public void GenericMethod(Box<int> box) { box.Map<string>("a").Get(); }
+    public void GenericBase() { Save("a"); }
+    public async Task Nested() { (await LoadAsync()).Get(); }
+    public void Unqualified() { Convert<int>(1); }
+    public void Static() { NameRepo.Convert<int>(1); }
+}
+"#,
+    )]);
+    let get = ("Box.cs::Box.Get", Exact);
+    assert_calls(&graph, "Box.cs::NameRepo.Receiver", &[get]);
+    for (caller, first) in [
+        ("Construct", "Box.cs::Box.Box"),
+        ("GenericMethod", "Box.cs::Box.Map"),
+        ("Nested", "Box.cs::Repo.LoadAsync"),
+    ] {
+        let caller = format!("Box.cs::NameRepo.{caller}");
+        assert_calls(&graph, &caller, &[(first, Exact), get]);
+    }
+    for (caller, callee) in [
+        ("GenericBase", "Box.cs::Repo.Save"),
+        ("Unqualified", "Box.cs::NameRepo.Convert"),
+        ("Static", "Box.cs::NameRepo.Convert"),
+    ] {
+        assert_calls(
+            &graph,
+            &format!("Box.cs::NameRepo.{caller}"),
+            &[(callee, Exact)],
+        );
+    }
+}
+
+#[test]
+fn types_that_differ_in_type_parameters_are_different_types() {
+    let (_dir, graph) = scan(&[(
+        "Result.cs",
+        r#"namespace App;
+
+public class Result
+{
+    public void Check() { }
+    public static Result<T> Of<T>(T value) => new Result<T>();
+    public static Result Of(int code) => new Result();
+}
+
+public class Result<T>
+{
+    public void Check() { }
+}
+
+public class Use
+{
+    public void Plain(Result r) { r.Check(); }
+    public void Generic(Result<int> r) { r.Check(); }
+    public void Explicit(int x) { Result.Of<int>(x); }
+}
+"#,
+    )]);
+    let callees = |line: usize| {
+        let edges = graph.edges.iter().filter(|e| e.line == line);
+        let callee = |e: &Edge| graph.nodes.iter().find(|n| n.id == e.callee_id);
+        let found = edges.filter_map(|e| Some((callee(e)?.line, e.confidence)));
+        found.collect::<Vec<_>>()
+    };
+    assert_eq!(callees(17), [(5, Exact)]);
+    assert_eq!(callees(18), [(12, Exact)]);
+    assert_eq!(callees(19), [(6, Exact)]);
+}
+
+#[test]
 fn signatures_start_after_attributes_comments_and_directives() {
     let (_dir, graph) = scan(&[(
         "Sig.cs",
@@ -211,4 +1138,148 @@ fn signatures_start_after_attributes_comments_and_directives() {
     )]);
     let run = find_node(&graph, "Sig.cs", "Sig.Run");
     assert_eq!(run.signature, "public void Run(int x)");
+}
+
+#[test]
+fn a_result_is_a_guess_when_overloads_return_different_types() {
+    let (_dir, graph) = scan(&[(
+        "Two.cs",
+        r#"public class A { public void Go() { } }
+public class B { public void Go() { } }
+public class Two
+{
+    public A Get() => null;
+    public B Get(int i) => null;
+    void Use() { Get().Go(); }
+}
+"#,
+    )]);
+    let get = ("Two.cs::Two.Get()", Exact);
+    let go = ("Two.cs::B.Go", Heuristic);
+    assert_calls(&graph, "Two.cs::Two.Use", &[get, go]);
+}
+
+#[test]
+fn query_variables_have_the_type_of_their_source() {
+    let (_dir, graph) = scan(&[(
+        "Query.cs",
+        r#"using System.Collections.Generic;
+public class Item { public Part Part; public bool Ok() => true; }
+public class Part { public bool Fits() => true; }
+public class Query
+{
+    void Run(List<Item> a, List<Part> b)
+    {
+        var q = from x in a let y = x.Part join z in b on y.Fits() equals z.Fits() where x.Ok() select x;
+    }
+}
+"#,
+    )]);
+    let fits = ("Query.cs::Part.Fits", Exact);
+    let ok = ("Query.cs::Item.Ok", Exact);
+    assert_calls(&graph, "Query.cs::Query.Run", &[fits, fits, ok]);
+}
+
+#[test]
+fn only_methods_are_called_by_name() {
+    let (_dir, graph) = scan(&[(
+        "Delete.cs",
+        r#"public class Delete : Endpoint
+{
+    public Delete(string route) { }
+    public int Count { get { return 3; } }
+    void Configure(Delete other) { Delete("/x"); other.Count(); }
+}
+"#,
+    )]);
+    let external = ("ext::*", External);
+    let configure = "Delete.cs::Delete.Configure";
+    assert_calls(&graph, configure, &[external, external]);
+}
+
+#[test]
+fn a_type_that_several_projects_have_means_the_nearest() {
+    let program = "class Program { static void Run() { } static void Main() { Run(); } }";
+    let files: Vec<String> = (0..12).map(|i| format!("s{i}/Program.cs")).collect();
+    let files: Vec<_> = files.iter().map(|path| (path.as_str(), program)).collect();
+    let (_dir, graph) = scan(&files);
+    let run = ("s9/Program.cs::Program.Run", Exact);
+    assert_calls(&graph, "s9/Program.cs::Program.Main", &[run]);
+}
+
+#[test]
+fn types_nested_in_a_base_class_are_in_scope() {
+    let (_dir, graph) = scan(&[(
+        "Nested.cs",
+        r#"public class Item { public void Go() { } }
+public class Base { protected class Item { public Item() { } public void Go() { } } }
+public class Derived : Base { void Use() { var item = new Item(); item.Go(); } }
+"#,
+    )]);
+    let new = ("Nested.cs::Base.Item.Item", Exact);
+    let go = ("Nested.cs::Base.Item.Go", Exact);
+    assert_calls(&graph, "Nested.cs::Derived.Use", &[new, go]);
+}
+
+#[test]
+fn a_namespace_alias_can_be_followed_by_colons() {
+    let (_dir, graph) = scan(&[
+        (
+            "Channel.cs",
+            "namespace Grpc.Core;\npublic class Channel { public void Open() { } }\n",
+        ),
+        (
+            "Use.cs",
+            "using grpc = Grpc.Core;\nclass Use { void Run(grpc::Channel c) { c.Open(); } }\n",
+        ),
+    ]);
+    let open = ("Channel.cs::Channel.Open", Exact);
+    assert_calls(&graph, "Use.cs::Use.Run", &[open]);
+}
+
+#[test]
+fn types_that_are_their_own_base_are_searched_once() {
+    let (_dir, graph) = scan(&[(
+        "Cycle.cs",
+        r#"public class A : B { public void Go() { } }
+public class B : A { void Use() { Go(); Missing(); } }
+"#,
+    )]);
+    let calls = [("Cycle.cs::A.Go", Exact), ("ext::Missing", External)];
+    assert_calls(&graph, "Cycle.cs::B.Use", &calls);
+}
+
+#[test]
+fn members_come_from_the_nearest_type_of_that_name() {
+    let context = |ty: &str| {
+        format!("public class {ty} {{ public void Run() {{ }} }} public class Ctx {{ public {ty} Db; }}")
+    };
+    let (_dir, graph) = scan(&[
+        ("A/Ctx.cs", &context("Foo")),
+        ("B/Ctx.cs", &context("Bar")),
+        ("B/U.cs", "class U { void M(Ctx c) { c.Db.Run(); } }"),
+    ]);
+    assert_calls(&graph, "B/U.cs::U.M", &[("B/Ctx.cs::Bar.Run", Exact)]);
+}
+
+#[test]
+fn a_generic_method_without_arguments_needs_type_arguments() {
+    let (_dir, graph) = scan(&[(
+        "Get.cs",
+        r#"public class Box<T>() { }
+public class A
+{
+    T Get<T>() => default;
+    A Get() => null;
+    void Use() { Get(); Get<int>(); new Box<int>(); }
+}
+"#,
+    )]);
+    let line = |line: usize| {
+        let node = |id: &str| graph.nodes.iter().find(|n| n.id == id && n.line == line);
+        let edges = graph.edges.iter().filter(|e| e.line == 6);
+        let found = edges.filter(|e| e.confidence == Exact && node(&e.callee_id).is_some());
+        found.count()
+    };
+    assert_eq!([line(5), line(4), line(1)], [1, 1, 1]);
 }

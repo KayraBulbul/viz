@@ -1,0 +1,543 @@
+use super::*;
+use crate::analyze::csharp::{
+    CsharpCall, Path, Root, ELEMENT, INTERFACES, NON_NULL, NULLABLE, VALUE_TYPES,
+};
+use crate::analyze::join_dot;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::VecDeque;
+
+const CSHARP: LanguageFamily = LanguageFamily::CSharp;
+
+/// Namespaces that the .NET SDK imports by itself and in which projects like to put their own
+/// extension methods.
+const IMPLICIT_USINGS: [&str; 9] = [
+    "Microsoft.AspNetCore.Builder",
+    "Microsoft.AspNetCore.Hosting",
+    "Microsoft.AspNetCore.Http",
+    "Microsoft.AspNetCore.Routing",
+    "Microsoft.Extensions.Configuration",
+    "Microsoft.Extensions.DependencyInjection",
+    "Microsoft.Extensions.Hosting",
+    "Microsoft.Extensions.Logging",
+    "System.Linq",
+];
+
+/// The C# types of the project. A type is known by its full name (``Ns.Outer.Inner`1``),
+/// whatever number of files its `partial` declarations are in.
+pub(super) struct CsharpTypes<'a> {
+    files: &'a [ExtractedFile],
+    /// Full name -> the files that declare the type.
+    declared: &'a HashMap<String, Vec<usize>>,
+    /// The last segments of the full names, to turn away framework types cheaply.
+    simple_names: HashSet<&'a str>,
+    interfaces: HashSet<&'a str>,
+    value_types: HashSet<&'a str>,
+    /// Every `global using` with the directory that it is for.
+    global_usings: Vec<(&'a str, &'a RawImport)>,
+    bases: HashMap<&'a str, Vec<&'a str>>,
+}
+
+/// A type as written in `file` inside the type or namespace `scope`.
+#[derive(Clone, Copy)]
+struct Written<'a> {
+    text: &'a str,
+    file: usize,
+    scope: &'a str,
+}
+
+/// What is known about the type of an expression.
+#[derive(Clone, Copy)]
+struct Type<'a> {
+    /// Its name as written, without type arguments; empty when only its origin is known.
+    head: &'a str,
+    /// Its full name if the project declares it.
+    full: Option<&'a str>,
+    /// Its last type argument: what a collection, a task or a mock is about.
+    arg: Option<Written<'a>>,
+    nullable: bool,
+    /// Whether the expression may as well have another type.
+    guess: bool,
+}
+
+impl<'a> CsharpTypes<'a> {
+    pub(super) fn build(
+        files: &'a [ExtractedFile],
+        declared: &'a HashMap<String, Vec<usize>>,
+    ) -> Self {
+        let mut types = Self {
+            files,
+            declared,
+            simple_names: declared.keys().map(|full| last_segment(full)).collect(),
+            interfaces: HashSet::new(),
+            value_types: HashSet::new(),
+            global_usings: Vec::new(),
+            bases: HashMap::new(),
+        };
+        let is_csharp = |file: &&ExtractedFile| file.language == Language::CSharp;
+        for file in files.iter().filter(is_csharp) {
+            let global = file.imports.iter().filter(|imp| imp.is_reexport);
+            let global = global.map(|imp| (parent_dir(&file.path), imp));
+            types.global_usings.extend(global);
+            types.interfaces.extend(types_in(file, INTERFACES));
+            types.value_types.extend(types_in(file, VALUE_TYPES));
+        }
+        let bases_of = |(full, in_files): (&'a String, &'a Vec<usize>)| {
+            let mut bases: Vec<&str> = Vec::new();
+            for &file in in_files {
+                for text in files[file].class_bases.get(full).into_iter().flatten() {
+                    let scope = full.as_str();
+                    let base = types.find(Written { text, file, scope });
+                    bases.extend(base.filter(|base| base != full));
+                }
+            }
+            (full.as_str(), bases)
+        };
+        let bases: HashMap<_, _> = (declared.par_iter().map(bases_of))
+            .filter(|(_, bases)| !bases.is_empty())
+            .collect();
+        types.bases = bases;
+        types
+    }
+
+    fn declared(&self, full: &str) -> Option<&'a str> {
+        let found = self.declared.get_key_value(full);
+        found.map(|(full, _)| full.as_str())
+    }
+
+    /// The usings that apply to `file`.
+    fn usings(&self, file: usize) -> impl Iterator<Item = &'a RawImport> + '_ {
+        let ExtractedFile { imports, path, .. } = &self.files[file];
+        let applies = |dir: &str| {
+            let rest = path.strip_prefix(dir);
+            dir.is_empty() || rest.is_some_and(|rest| rest.starts_with('/'))
+        };
+        let global = self.global_usings.iter();
+        let global = global.filter(move |(dir, _)| applies(dir));
+        imports.iter().chain(global.map(|(_, using)| *using))
+    }
+
+    /// The full name of a project type, found the way the compiler looks a type name up:
+    /// enclosing types and namespaces from the inside out, then usings.
+    fn find(&self, ty: Written) -> Option<&'a str> {
+        let name = &*full_name(ty.text);
+        let (first, rest) = name.split_once('.').unwrap_or((name, ""));
+        let alias = || {
+            let mut usings = self.usings(ty.file);
+            let alias = usings.find(|u| u.kind == ImportKind::Symbol && u.local_name == first)?;
+            self.declared(&join_dot(&full_name(&alias.source_hint), rest))
+        };
+        if !self.simple_names.contains(last_segment(name)) {
+            return alias();
+        }
+        enclosing(ty.scope)
+            .find_map(|scope| {
+                let nested = |outer| self.declared(&join_dot(outer, name));
+                nested(scope).or_else(|| {
+                    let bases = self.with_bases(self.declared(scope)?);
+                    bases.into_iter().skip(1).find_map(nested)
+                })
+            })
+            .or_else(alias)
+            .or_else(|| {
+                let usings = self.usings(ty.file);
+                let usings = usings.filter(|u| u.kind != ImportKind::Symbol);
+                let usings = usings.map(|u| u.source_hint.as_str());
+                let mut usings = usings.chain(IMPLICIT_USINGS);
+                usings.find_map(|namespace| self.declared(&join_dot(namespace, name)))
+            })
+    }
+
+    /// `full`, then its bases, nearest first.
+    fn with_bases(&self, full: &'a str) -> Vec<&'a str> {
+        walk(full, &self.bases)
+    }
+
+    /// The types whose methods a `full` has: a class does not get those of its interfaces.
+    fn with_methods(&self, full: &'a str) -> impl Iterator<Item = &'a str> + '_ {
+        let is_class = !self.interfaces.contains(full);
+        let types = self.with_bases(full).into_iter();
+        types.filter(move |ty| !(is_class && self.interfaces.contains(ty)))
+    }
+
+    /// How many directories two files share: several projects can have a type of one name, and
+    /// the nearest is meant.
+    fn nearness(&self, file: usize, other: usize) -> usize {
+        let path = |file: usize| parent_dir(&self.files[file].path).split('/');
+        let dirs = path(file).zip(path(other));
+        dirs.take_while(|(a, b)| a == b).count()
+    }
+
+    /// The written type of the field, property or method `name` of `full` or of its bases, as
+    /// seen from the file `from`.
+    fn member(&self, full: &'a str, name: &str, from: usize) -> Option<Written<'a>> {
+        self.with_bases(full).into_iter().find_map(|scope| {
+            let found = self.declared.get(scope)?.iter().filter_map(|&file| {
+                let text = self.files[file].member_types.get(scope)?.get(name)?;
+                Some(Written { text, file, scope })
+            });
+            found.min_by_key(|found| Reverse(self.nearness(found.file, from)))
+        })
+    }
+
+    /// `None` when the type is unknown: `dynamic`, or a type parameter by its usual name.
+    fn read(&self, ty: Written<'a>) -> Option<Type<'a>> {
+        let written = ty.text.trim_start_matches('~').trim();
+        let text = written.trim_end_matches('?');
+        let (head, arg) = if let Some(element) = text.strip_suffix(']') {
+            (ELEMENT, element.rfind('[').map(|at| &element[..at]))
+        } else if let Some((head, args)) = text.split_once('<') {
+            (head.trim(), args.strip_suffix('>').map(last_argument))
+        } else {
+            (text, None)
+        };
+        let arg = arg.map(|text| Written { text, ..ty });
+        let guess = ty.text.starts_with('~');
+        if matches!(last_segment(head), "Task" | "ValueTask") && arg.is_some() {
+            let result = self.read(arg?)?;
+            return Some(Type { guess, ..result });
+        }
+        let full = self.find(Written { text, ..ty });
+        if full.is_none() && (is_type_parameter(head) || head == "dynamic") {
+            return None;
+        }
+        Some(Type {
+            head,
+            full,
+            arg,
+            nullable: text.len() < written.len(),
+            guess,
+        })
+    }
+
+    fn known(&self, full: &'a str) -> Type<'a> {
+        Type {
+            head: simple_name(full),
+            full: Some(full),
+            arg: None,
+            nullable: false,
+            guess: false,
+        }
+    }
+
+    /// The type of `member` of an expression of type `ty`; `at` is the call it is written in.
+    fn follow(&self, ty: Type<'a>, member: &'a str, at: Written<'a>) -> Option<Type<'a>> {
+        let (name, given) = match member.split_once('<') {
+            Some((name, args)) => (name, args.strip_suffix('>').map(last_argument)),
+            None => (member, None),
+        };
+        if name == NON_NULL || name == NULLABLE {
+            let nullable = name == NULLABLE;
+            return Some(Type { nullable, ..ty });
+        }
+        // `Get<Order>()` most likely gives an `Order`, and `options.Value` or `list.First()` what
+        // the type is about. So does `list.Where(...)`, as far as its elements are concerned.
+        let given = given.map(|text| Written { text, ..at });
+        let as_guess = |ty| Type { guess: true, ..ty };
+        let likely = || self.read(given.or(ty.arg)?).map(as_guess);
+        let Some(full) = ty.full else {
+            if name == ELEMENT {
+                return self.read(ty.arg?);
+            }
+            // Or else something of the framework, whatever it is.
+            let (head, arg) = ("", None);
+            let other = Type { head, arg, ..ty };
+            return likely().or(Some(other));
+        };
+        let is_nullable = ty.nullable && self.value_types.contains(full);
+        if is_nullable && matches!(name, "Value" | "GetValueOrDefault") {
+            let nullable = false;
+            return Some(Type { nullable, ..ty });
+        }
+        if let Some(written) = self.member(full, name, at.file) {
+            // The overload with a type parameter is the one that is given a type.
+            let is_sure = given.is_none() || !written.text.starts_with('~');
+            let found = self.read(written).filter(|_| is_sure);
+            return found.or_else(likely);
+        }
+        if let Some(nested) = self.declared(&join_dot(full, &full_name(member))) {
+            return Some(self.known(nested));
+        }
+        if ty.guess {
+            return Some(ty);
+        }
+        let element = ty.arg.filter(|_| name == ELEMENT);
+        self.read(element.or(given)?)
+    }
+
+    /// The type of a receiver or an argument, if anything is known about it.
+    fn type_of(&self, path: &'a Path, at: Written<'a>) -> Option<Type<'a>> {
+        let mut members = path.members.as_slice();
+        let start = match &path.root {
+            Root::This | Root::Base => self.declared(at.scope).map(|full| self.known(full)),
+            Root::Type(text) => self.read(Written { text, ..at }),
+            Root::Unknown => None,
+            Root::Name => {
+                let name = members[0].split('<').next().unwrap_or("");
+                let mut scopes = enclosing(at.scope).filter_map(|scope| self.declared(scope));
+                if let Some(written) = scopes.find_map(|scope| self.member(scope, name, at.file)) {
+                    members = &members[1..];
+                    self.read(written)
+                } else {
+                    let mut text = String::new();
+                    let found = members.iter().enumerate().find_map(|(i, member)| {
+                        text = join_dot(&text, member);
+                        Some((i, self.find(Written { text: &text, ..at })?))
+                    });
+                    members = &members[found.map_or(1, |(i, _)| i + 1)..];
+                    // Neither a member nor a type of the project: it is the framework's.
+                    let other = Type {
+                        head: "",
+                        full: None,
+                        ..self.known(name)
+                    };
+                    Some(found.map_or(other, |(_, full)| self.known(full)))
+                }
+            }
+        };
+        let mut members = members.iter();
+        members.try_fold(start?, |ty, member| {
+            let next = self.follow(ty, member, at)?;
+            let guess = ty.guess || next.guess;
+            Some(Type { guess, ..next })
+        })
+    }
+}
+
+/// A call and where it is.
+#[derive(Clone, Copy)]
+struct Call<'a> {
+    name: &'a str,
+    csharp: &'a CsharpCall,
+    at: Written<'a>,
+}
+
+impl<'a> ResolverCtx<'a> {
+    pub(super) fn resolve_csharp_call(
+        &self,
+        site: &CallSite<'a>,
+        csharp: &'a CsharpCall,
+    ) -> Resolution {
+        let types = self.csharp;
+        let call = Call {
+            name: &site.call.callee_name,
+            csharp,
+            at: Written {
+                text: "",
+                file: site.file_idx,
+                scope: &csharp.scope,
+            },
+        };
+        let Some(path) = &csharp.receiver else {
+            return (self.csharp_unqualified(site, call), false);
+        };
+        if site.call.is_constructor_call {
+            return (self.csharp_constructors(path, call), false);
+        }
+        if path.root == Root::Base && path.members.is_empty() {
+            let own = types.declared(&csharp.scope).into_iter();
+            let bases = own.flat_map(|own| types.with_methods(own).skip(1));
+            return (self.csharp_methods(bases, call), false);
+        }
+        let Some(ty) = types.type_of(path, call.at) else {
+            return (Vec::new(), false);
+        };
+        let own = ty.full.into_iter();
+        let mut hits = self.csharp_methods(own.flat_map(|full| types.with_methods(full)), call);
+        if hits.is_empty() {
+            // `Console.WriteLine` rather than `.WriteLine` when the type itself is written.
+            let is_static = path.root == Root::Name && path.members.len() == 1;
+            return (hits, is_static && ty.head.is_empty());
+        }
+        if ty.guess {
+            hits.iter_mut()
+                .for_each(|hit| hit.1 = Confidence::Heuristic);
+        }
+        (hits, false)
+    }
+
+    /// `F()`: a local function, or a method of the enclosing types or of a `using static`.
+    fn csharp_unqualified(&self, site: &CallSite<'a>, call: Call<'a>) -> Vec<(usize, Confidence)> {
+        let types = self.csharp;
+        let local = self.same_file_in_scope(site);
+        if !local.is_empty() {
+            return tag_matches(local, Confidence::Exact);
+        }
+        let scopes = enclosing(call.at.scope).filter_map(|scope| types.declared(scope));
+        let usings = types.usings(site.file_idx);
+        let statics = usings.filter(|u| u.kind == ImportKind::Glob);
+        let statics = statics.filter_map(|u| types.declared(&u.source_hint));
+        let all = (scopes.chain(statics)).flat_map(|ty| types.with_methods(ty));
+        self.csharp_methods(all, call)
+    }
+
+    /// The methods that `call` can mean in the first of `types` that has any.
+    fn csharp_methods(
+        &self,
+        types: impl Iterator<Item = &'a str>,
+        call: Call<'a>,
+    ) -> Vec<(usize, Confidence)> {
+        if self.named(CSHARP, call.name).is_empty() {
+            return Vec::new();
+        }
+        // A type's own name is that of its constructors.
+        let types = types.filter(|ty| simple_name(ty) != call.name);
+        self.csharp_overloads(types.map(|ty| (ty, call.name)), call)
+    }
+
+    fn csharp_overloads(
+        &self,
+        methods: impl Iterator<Item = (&'a str, &'a str)>,
+        call: Call<'a>,
+    ) -> Vec<(usize, Confidence)> {
+        for (ty, name) in methods {
+            let hits = self.methods_named(CSHARP, ty, name).iter().copied();
+            let hits: Vec<usize> = hits.filter(|&i| self.takes(i, call)).collect();
+            if !hits.is_empty() {
+                return tag_matches(self.nearest(&hits, call), Confidence::Exact);
+            }
+        }
+        Vec::new()
+    }
+
+    /// Drops the copies of a method that other projects have in a type of the same name.
+    fn nearest(&self, hits: &[usize], call: Call<'a>) -> Vec<usize> {
+        if hits.len() < 2 {
+            return hits.to_vec();
+        }
+        let mut nearest = HashMap::new();
+        for &i in hits {
+            let IndexedNode {
+                container,
+                csharp,
+                file_idx,
+                ..
+            } = &self.indexed[i];
+            let signature = csharp.as_ref().map(|c| (&c.params, c.args, c.type_params));
+            let near = self.csharp.nearness(*file_idx, call.at.file);
+            let known = nearest
+                .entry((container, signature))
+                .or_insert((near, Vec::new()));
+            if near > known.0 {
+                *known = (near, Vec::new());
+            }
+            if near == known.0 {
+                known.1.push(i);
+            }
+        }
+        nearest.into_values().flat_map(|(_, hits)| hits).collect()
+    }
+
+    /// Whether `call` can mean the method `i`, going by the number of arguments.
+    fn takes(&self, i: usize, call: Call) -> bool {
+        self.csharp_def(i).is_some_and(|def| {
+            let args = call.csharp.args.len();
+            let given = call.csharp.type_args;
+            (def.args.0..=def.args.1).contains(&args)
+                // Without arguments, there is nothing to infer type arguments from.
+                && (given == def.type_params || given == 0 && def.args.1 > 0)
+                && !def.is_explicit
+        })
+    }
+
+    fn csharp_def(&self, i: usize) -> Option<&'a CsharpDef> {
+        self.indexed[i].csharp.as_ref()
+    }
+
+    fn csharp_constructors(&self, path: &'a Path, call: Call<'a>) -> Vec<(usize, Confidence)> {
+        let types = self.csharp;
+        let class = match &path.root {
+            Root::This => types.declared(call.at.scope),
+            // Only a class has constructors, and it comes first.
+            Root::Base => types.with_bases(call.at.scope).get(1).copied(),
+            Root::Type(text) => types.find(Written { text, ..call.at }),
+            _ => None,
+        };
+        let constructors = class.into_iter().map(|full| (full, simple_name(full)));
+        self.csharp_overloads(constructors, call)
+    }
+}
+
+/// `start`, then what `next` leads to from there, nearest first and each once.
+fn walk<'a>(start: &'a str, next: &HashMap<&'a str, Vec<&'a str>>) -> Vec<&'a str> {
+    let mut found = vec![start];
+    if !next.contains_key(start) {
+        return found;
+    }
+    let mut queue = VecDeque::from([start]);
+    let mut seen = HashSet::from([start]);
+    while let Some(full) = queue.pop_front() {
+        for &other in next.get(full).into_iter().flatten() {
+            if seen.insert(other) {
+                found.push(other);
+                queue.push_back(other);
+            }
+        }
+    }
+    found
+}
+
+/// `A.B.C`, `A.B`, `A` and the empty global namespace.
+fn enclosing(scope: &str) -> impl Iterator<Item = &str> {
+    let outer = std::iter::successors(Some(scope), |scope| Some(scope.rsplit_once('.')?.0));
+    outer.filter(|s| !s.is_empty()).chain([""])
+}
+
+fn last_segment(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// `C` for ``A.B.C`1``.
+fn simple_name(full: &str) -> &str {
+    last_segment(full).split('`').next().unwrap_or(full)
+}
+
+/// ``A.B`2.C`` for `A.B<X, Y>.C?`.
+fn full_name(text: &str) -> Cow<'_, str> {
+    let text = text.trim().trim_end_matches('?');
+    if !text.contains('<') {
+        return text.into();
+    }
+    let (mut name, mut depth, mut args) = (String::new(), 0, 1);
+    for c in text.chars() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => {
+                depth -= 1;
+                if c == '>' && depth == 0 {
+                    name.push_str(&format!("`{args}"));
+                    args = 1;
+                }
+            }
+            ',' if depth == 1 => args += 1,
+            c if depth == 0 && !c.is_whitespace() => name.push(c),
+            _ => {}
+        }
+    }
+    name.into()
+}
+
+/// `B<C, D>` of `A, B<C, D>`.
+fn last_argument(args: &str) -> &str {
+    let mut depth = 0;
+    let comma = args.char_indices().rev().find(|&(_, c)| {
+        match c {
+            '>' | ')' | ']' => depth += 1,
+            '<' | '(' | '[' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    });
+    args[comma.map_or(0, |(at, _)| at + 1)..].trim()
+}
+
+/// `T`, `T1`, `TValue` or `K`, by convention.
+fn is_type_parameter(head: &str) -> bool {
+    if head.len() == 1 {
+        return head.starts_with(char::is_uppercase);
+    }
+    let rest = head.strip_prefix('T');
+    rest.is_some_and(|rest| {
+        rest.starts_with(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit())
+    })
+}
