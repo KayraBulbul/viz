@@ -8,6 +8,7 @@ use crate::schema::{Confidence, Edge, Language, LanguageFamily, Node, SymbolKind
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::forget;
 use std::ops::Deref;
@@ -613,7 +614,16 @@ fn resolve_file_calls(
             }
         }
     }
+    edges.sort_unstable_by(by_place);
     (edges, externals, called)
+}
+
+/// The order of the edges in the output. No two are equal: they are deduplicated per caller.
+fn by_place(a: &Edge, b: &Edge) -> Ordering {
+    fn key(e: &Edge) -> (&str, &str, usize, usize, &str) {
+        (&e.caller_id, &e.file, e.line, e.col, &e.callee_id)
+    }
+    key(a).cmp(&key(b))
 }
 
 /// Nodes called by nothing (or `main`), falling back to exported nodes, then to all of them;
@@ -724,7 +734,8 @@ pub fn resolve_graph(
         .collect();
 
     let mut external_nodes: BTreeMap<String, Node> = BTreeMap::new();
-    let mut edges: Vec<Edge> = Vec::new();
+    let count = per_file.iter().map(|(edges, ..)| edges.len()).sum();
+    let mut edges: Vec<Edge> = Vec::with_capacity(count);
     let mut has_incoming = vec![false; defs.indexed.len()];
     for (file_edges, file_externals, called) in per_file {
         edges.extend(file_edges);
@@ -736,11 +747,8 @@ pub fn resolve_graph(
         }
     }
 
-    // Sort keys are unique (edges are deduplicated per caller), so an unstable sort is exact.
-    fn sort_key(e: &Edge) -> (&str, &str, usize, usize, &str) {
-        (&e.caller_id, &e.file, e.line, e.col, &e.callee_id)
-    }
-    edges.par_sort_unstable_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    // Nearly in order already, which makes this cheap: files are, and so are the edges of each.
+    edges.par_sort_by(by_place);
 
     // Freeing millions of small strings takes longer than exiting with them still allocated.
     forget(workers);
