@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Take, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -105,6 +106,19 @@ pub fn read_graph(mut json: Take<File>) -> Option<Graph> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// A scan killed while saving leaves its temp file behind: deletes those in `dir` that start with
+/// `prefix` and that nobody has written to for a minute.
+fn remove_abandoned(dir: &Path, prefix: &str) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let is_temp = entry.file_name().to_string_lossy().starts_with(prefix);
+        let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+        if is_temp && modified.and_then(|time| time.elapsed().ok()) > Some(Duration::from_secs(60))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io::Result<()> {
     let parent = cache_path
         .parent()
@@ -114,6 +128,9 @@ pub fn save(cache_path: &Path, graph: &Graph, manifest_fingerprint: &str) -> io:
     // Write to a unique temp file and rename so readers never see a partial cache.
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    if let Some(name) = cache_path.file_stem() {
+        remove_abandoned(parent, &format!("{}.tmp.", name.to_string_lossy()));
+    }
     // `create_new`: the process id is not unique across containers that share a cache folder.
     let mut file = BufWriter::new(File::create_new(&tmp_path)?);
     let mut write = || {
@@ -274,6 +291,32 @@ mod tests {
         raw[10] ^= 1;
         fs::write(&path, raw).expect("damage cache");
         assert!(!hit());
+    }
+
+    #[test]
+    fn saving_removes_only_the_abandoned_temp_files_of_the_project() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = cache_path_for(Path::new("/tmp/project-d"), dir.path());
+        let other = cache_path_for(Path::new("/tmp/project-e"), dir.path());
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let temp = |cache: &Path, name: &str, modified| {
+            let path = cache.with_extension(name);
+            let file = File::create(&path).expect("create temp file");
+            file.set_modified(modified).expect("set mtime");
+            path
+        };
+        let abandoned = temp(&path, "tmp.1.0", hour_ago);
+        let in_use = temp(&path, "tmp.2.0", std::time::SystemTime::now());
+        let elsewhere = temp(&other, "tmp.1.0", hour_ago);
+
+        save(
+            &path,
+            &sample_graph("/tmp/project-d", sample_files()),
+            "fp1",
+        )
+        .expect("save cache");
+        assert!(!abandoned.exists());
+        assert!(in_use.exists() && elsewhere.exists() && path.exists());
     }
 
     #[cfg(unix)]
