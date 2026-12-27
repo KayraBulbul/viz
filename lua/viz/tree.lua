@@ -129,8 +129,10 @@ local function visible_target(state, edge)
   end
 end
 
+--- Drawing asks this for every row, so it reads the unsorted lists: only expanded nodes get theirs sorted.
 local function has_children(state, node_id)
-  for _, edge in ipairs(raw_edges(state, node_id)) do
+  local entry = lsp_entry(state, state.mode, node_id)
+  for _, edge in ipairs(entry and entry.edges or state.index.unsorted[state.mode][node_id] or {}) do
     if visible_target(state, edge) then
       return true
     end

@@ -250,6 +250,7 @@ local function build_index(graph, warnings)
     all_project_nodes = all_project_nodes,
     outgoing = outgoing,
     incoming = incoming,
+    unsorted = { outgoing = raw_out, incoming = raw_in },
     entry_points = entry_points,
     warnings = warnings or {},
   }
