@@ -113,6 +113,8 @@ impl Project {
     }
 }
 
+/// Scans a project once. Working memory is left to the exit of the process, so calling this again
+/// and again in one process uses more and more memory.
 pub fn scan_project(path: &Path, options: &ScanOptions) -> io::Result<Graph> {
     let project = Project::open(path, options)?;
     let cached = project.cached_json();
@@ -142,6 +144,7 @@ pub fn write_scan(
     } else {
         serde_json::to_writer(&mut *out, &graph)?;
     }
+    std::mem::forget(graph);
     writeln!(out)
 }
 

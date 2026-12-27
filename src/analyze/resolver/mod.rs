@@ -8,6 +8,7 @@ use crate::schema::{Confidence, Edge, Language, LanguageFamily, Node, SymbolKind
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::mem::forget;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -725,6 +726,10 @@ pub fn resolve_graph(
         entry_points.push(nodes[idx].id.clone());
     }
     nodes.extend(external_nodes.into_values());
+    // Freeing millions of small strings takes longer than exiting with them still allocated.
+    forget(workers);
+    forget((file_indexes, csharp));
+    forget((defs, paths, enclosing, rust_memos));
     (nodes, edges, entry_points)
 }
 
