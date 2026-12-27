@@ -402,6 +402,46 @@ run_test("scan indexes a large graph over several event-loop ticks and honours c
   cleanup_dir(tmp)
 end)
 
+run_test("scan decodes JSON of several slices like JSON decoded at once", function()
+  local tmp = make_temp_dir("decode")
+  -- the text that slices are cut at, inside strings
+  local tricky = '},{"id":"x"},{ "}],"edges":[{' .. ("x"):rep(400) .. "},{"
+  local files, nodes, edges, eps = {}, {}, {}, {}
+  for i = 1, 6000 do
+    files[i] = ('{"path":"f%d.py","size":%d}'):format(i, i)
+    nodes[i] = ('{"id":"n%d","name":"n%d","file":"f%d.py","line":1,"signature":%s}'):format(i, i, i, vim.json.encode(tricky))
+    edges[i] = ('{"caller_id":"n%d","callee_id":"n1","file":%s,"line":%d,"col":1}'):format(i, vim.json.encode(tricky), i)
+    eps[i] = ('"n%d"'):format(i)
+  end
+  local parts = {
+    '"version":1,"root":"' .. tmp .. '","files":[' .. table.concat(files, ",") .. "]",
+    '"nodes":[' .. table.concat(nodes, ",") .. "]",
+    '"edges":[' .. table.concat(edges, ",") .. "]",
+    '"entry_points":[' .. table.concat(eps, ",") .. "]",
+  }
+  vim.fn.writefile({ "#!/bin/sh", "cat '" .. tmp .. "/graph.json'" }, tmp .. "/fakeviz")
+  vim.fn.setfperm(tmp .. "/fakeviz", "rwxr-xr-x")
+
+  local decode = vim.json.decode
+  -- the order the CLI writes, and one that starts with a list
+  for _, order in ipairs({ { 1, 2, 3, 4 }, { 3, 2, 1, 4 } }) do
+    local json = "{" .. table.concat(vim.tbl_map(function(i) return parts[i] end, order), ",") .. "}"
+    vim.fn.writefile({ json }, tmp .. "/graph.json")
+    local calls, idx = 0, nil
+    vim.json.decode = function(...)
+      calls = calls + 1
+      return decode(...)
+    end
+    cli.scan({ root = tmp, bin = tmp .. "/fakeviz" }, function(err, index) idx = assert(index, err) end)
+    local done = vim.wait(10000, function() return idx end, 10)
+    vim.json.decode = decode
+    assert(done, "scan did not finish")
+    assert(calls > 3, "decoded in slices, saw " .. calls)
+    assert(vim.deep_equal(idx.graph, cli.index_graph(decode(json)).graph), "same graph")
+  end
+  cleanup_dir(tmp)
+end)
+
 run_test("config setup warns once per unknown or invalid option and uses the default", function()
   local warnings, notify = {}, vim.notify
   vim.notify = function(msg) warnings[#warnings + 1] = msg end

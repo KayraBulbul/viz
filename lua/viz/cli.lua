@@ -108,7 +108,7 @@ local function append(map, key, item)
   end
 end
 
--- Large graphs are indexed in slices of this many items so indexing never blocks the editor (JSON decoding still does).
+-- Large graphs are indexed in slices of this many items so indexing never blocks the editor.
 local SLICE = 20000
 
 --- Visit `list` in order, yielding the builder coroutine after every `SLICE` items.
@@ -344,7 +344,39 @@ local function parse_stderr_warnings(stderr)
   return warnings
 end
 
---- Turn a finished `viz scan` process into `err, decoded_graph`.
+-- The CLI's JSON is decoded in slices of about this many bytes, for the same reason.
+local DECODE_BYTES = 2 ^ 17
+
+--- Decode the JSON object in `chunks`, yielding the running coroutine between slices. A slice ends
+--- between two items of a list (`},{"` and a letter never meet inside a JSON string, where quotes are
+--- escaped) and is made a whole object by closing that list and opening it again in the next slice.
+local function decode_sliced(chunks)
+  local graph, slice, size, open = {}, {}, 0, nil
+  for i = 1, #chunks do
+    local chunk = chunks[i]
+    chunks[i] = false -- frees the text as it is decoded
+    local cut = i < #chunks and size > DECODE_BYTES and chunk:find('},{"%a')
+    slice[#slice + 1] = cut and chunk:sub(1, cut) .. "]}" or chunk
+    size = size + #chunk
+    if cut or i == #chunks then
+      local text = table.concat(slice)
+      local part = vim.json.decode(text, { luanil = { object = true, array = true } })
+      for key, value in pairs(part) do
+        graph[key] = graph[key] and vim.list_extend(graph[key], value) or value
+      end
+      if cut then
+        if not open or next(part, next(part)) then
+          open = text:match('^.*("[%w_]+":%[)') -- the last list that was opened
+        end
+        slice, size = { "{" .. open, chunk:sub(cut + 2) }, 0
+        coroutine.yield()
+      end
+    end
+  end
+  return graph
+end
+
+--- Turn a finished `viz scan` process into `err, decoded_graph`; yields between slices of work.
 local function parse_result(res, timeout_ms)
   if res.code == 124 then
     return "viz scan timed out after " .. timeout_ms .. "ms"
@@ -358,14 +390,11 @@ local function parse_result(res, timeout_ms)
     return "viz scan failed: " .. (msg ~= "" and msg or "exit code " .. res.code)
   end
 
-  if res.stdout == "" then
+  if #res.stdout == 0 then
     return "viz scan returned empty output"
   end
 
-  local ok, decoded = pcall(vim.json.decode, res.stdout, { luanil = { object = true, array = true } })
-  if not ok or type(decoded) ~= "table" then
-    return "failed to decode viz JSON output: " .. truncate_msg(tostring(decoded))
-  end
+  local decoded = decode_sliced(res.stdout)
   if decoded.version ~= 1 then
     return "unsupported viz graph schema version: " .. tostring(decoded.version)
   end
@@ -381,20 +410,22 @@ local function parse_result(res, timeout_ms)
   return nil, decoded
 end
 
---- Asynchronous `index_graph`: `done(err, index)` runs after the slices, one per event-loop tick.
-local function index_graph_async(handle, graph, warnings, done)
-  local step = coroutine.wrap(build_index)
-  local args = { graph, warnings }
+--- Decode and index the output of a finished `viz scan` in slices, one per event-loop tick, then
+--- call `done(err, index)`.
+local function load_async(handle, res, timeout_ms, done)
+  local co = coroutine.create(function()
+    local err, graph = parse_result(res, timeout_ms)
+    return err, not err and build_index(graph, parse_stderr_warnings(res.stderr)) or nil
+  end)
   local function tick()
     if handle.cancelled then
       return
     end
-    local ok, index = pcall(step, unpack(args))
-    args = {}
+    local ok, err, index = coroutine.resume(co)
     if not ok then
-      done("failed to index viz graph: " .. truncate_msg(tostring(index)))
-    elseif index then
-      done(nil, index)
+      done("failed to read viz JSON output: " .. truncate_msg(tostring(err)))
+    elseif err or index then
+      done(err, index)
     else
       vim.schedule(tick)
     end
@@ -452,16 +483,14 @@ function M.scan(opts, callback)
     end
   end
 
-  local ok, proc_or_err = pcall(vim.system, cmd, { timeout = timeout_ms }, function(res)
+  local chunks = {}
+  local function on_stdout(_, data)
+    chunks[#chunks + 1] = data
+  end
+  local ok, proc_or_err = pcall(vim.system, cmd, { stdout = on_stdout, timeout = timeout_ms }, function(res)
     vim.schedule(function()
-      if not handle.cancelled then
-        local err, graph = parse_result(res, timeout_ms)
-        if err then
-          callback(err)
-        else
-          index_graph_async(handle, graph, parse_stderr_warnings(res.stderr), callback)
-        end
-      end
+      res.stdout = chunks
+      load_async(handle, res, timeout_ms, callback)
     end)
   end)
   if not ok then
