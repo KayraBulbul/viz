@@ -17,4 +17,4 @@ end, { desc = "Open viz call graph rooted at the function under the cursor" })
 
 vim.api.nvim_create_user_command("VizRefresh", function()
   require("viz").refresh()
-end, { desc = "Re-scan the project without cache and refresh viz" })
+end, { desc = "Re-scan the project if files changed and refresh viz" })

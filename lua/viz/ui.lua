@@ -543,7 +543,7 @@ function M.refresh(opts)
 
   s.pending_refresh = cli.scan({
     root = s.tree.index.root,
-    no_cache = true,
+    no_cache = opts.no_cache,
     bin = opts.bin,
     timeout_ms = opts.timeout_ms,
   }, function(err, new_index)

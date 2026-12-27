@@ -49,7 +49,7 @@ graph as a floating call tree with a source preview beside it.
     a function, it falls back to the project's entry points.
 
 :VizRefresh                                                      *:VizRefresh*
-    Scan again without the cache. Refreshes the open tree in place, or
+    Scan again if files changed. Refreshes the open tree in place, or
     opens one when none is open.
 
 ==============================================================================
@@ -68,7 +68,7 @@ Every key can be changed with the `keymaps` option.
     `/`                 Find functions by name or file path (substring,
                       case-insensitive)
     `<C-l>`             Clear the filter
-    `r`                 Scan again without the cache
+    `r`                 Scan again if files changed
     `q`, `<Esc>`        Close the tree
 
 ==============================================================================
@@ -161,7 +161,9 @@ require("viz").open({opts})                                       *viz.open()*
 require("viz").open_cursor({opts})                         *viz.open_cursor()*
     Like |viz.open()|, rooted at the function under the cursor.
 
-require("viz").refresh()                                       *viz.refresh()*
-    What |:VizRefresh| runs.
+require("viz").refresh({opts})                                 *viz.refresh()*
+    What |:VizRefresh| runs. A file counts as changed when its size or
+    modification time did. Set `no_cache` in {opts} to scan regardless,
+    without updating the cache.
 
  vim:tw=78:ts=8:ft=help:norl:
