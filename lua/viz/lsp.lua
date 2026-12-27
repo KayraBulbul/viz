@@ -223,17 +223,16 @@ function M.compute_lsp_position(abs_path, bufnr, node, offset_encoding)
   return { line = chosen_line - 1, character = convert_col(chosen_text, offset_encoding, chosen_col) }
 end
 
---- Strip a trailing parameter list (`Widget::Widget(int)` -> `Widget::Widget`) and generic
---- parameters (`foo<T>` -> `foo`), preserving C++ `operator()` and `operator<`.
+--- Strip a trailing parameter list (`Widget::Widget(int)` -> `Widget::Widget`), generic parameters
+--- (`Box<T>.Put<U>` -> `Box.Put`) and C# indexer parameters (`this[int]` -> `this[]`), preserving
+--- C++ `operator()` and `operator<`.
 local function normalize_lsp_symbol_name(raw_name)
-  local s = vim.trim(raw_name or "")
-  for _, strip in ipairs({ { "operator()", "(" }, { "operator<", "<" } }) do
-    local cut = not s:find(strip[1], 1, true) and s:find(strip[2], 1, true)
-    if cut and cut > 1 then
-      s = vim.trim(s:sub(1, cut - 1))
-    end
+  local s = vim.trim(raw_name or ""):gsub("%f[%w_]this%b[]", "this[]")
+  if not s:find("operator<", 1, true) then
+    s = s:gsub("(" .. IDENT_BYTE .. ")%b<>", "%1")
   end
-  return s
+  local cut = not s:find("operator()", 1, true) and s:find("(", 1, true)
+  return cut and cut > 1 and vim.trim(s:sub(1, cut - 1)) or s
 end
 
 local function symbol_leaf(name)
@@ -245,10 +244,11 @@ local function item_matches_node_name(item_name, node)
   if norm_item == "" then
     return false
   end
-  local item_leaf = symbol_leaf(norm_item)
+  -- Leaves compare by their last word: C# servers name `static Foo` `Foo` and `operator int` `explicit operator int`.
+  local item_leaf = symbol_leaf(norm_item):match("%S*$")
   local node_name = normalize_lsp_symbol_name(node.name)
   local node_qname = normalize_lsp_symbol_name(node.qualified_name)
-  local node_leaf = symbol_leaf(node_qname ~= "" and node_qname or node_name)
+  local node_leaf = symbol_leaf(node_qname ~= "" and node_qname or node_name):match("%S*$")
 
   return norm_item == node_name
     or norm_item == node_qname

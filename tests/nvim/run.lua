@@ -1324,6 +1324,33 @@ run_test("lsp position picks the declaration, not a later qualified call, on one
   cleanup_dir(tmp)
 end)
 
+-- Item names as sent by Roslyn's language server and csharp-ls.
+run_test("lsp matches C# item names to their nodes", function()
+  local cases = {
+    { "Box<int>.Put<U>(U)", "Box.Put" },
+    { "Put<U>(U)", "Box.Put" },
+    { "Dictionary<string, List<int>>.Add(System.Func<int, bool>)", "Dictionary.Add" },
+    { "Store.System.IComparable<Shop.Order>.CompareTo(Shop.Order)", "Store.CompareTo" },
+    { "Store.this[Shop.Order]", "Store.this[]" },
+    { "this[int]", "Store.this[]" },
+    { "Store.Store()", "Store.static Store" },
+    { "~Store()", "Store.~Store" },
+    { "Box<T>.explicit operator int(Shop.Box<T>)", "Box.operator int" },
+    { "operator +(Box<T>, Box<T>)", "Box.operator +" },
+    { "Box<T>.operator <(Shop.Box<T>, Shop.Box<T>)", "Box.operator <" },
+  }
+  local range = { start = { line = 1, character = 0 }, ["end"] = { line = 1, character = 1 } }
+  for _, case in ipairs(cases) do
+    local function node(id, qualified_name, line)
+      return { id = id, name = qualified_name:match("[^.]+$"), qualified_name = qualified_name, kind = "method", file = "A.cs", line = line, end_line = line, col = 1, external = false }
+    end
+    local idx = cli.index_graph({ version = 1, root = "/p", files = {}, nodes = { node("caller", "Main", 1), node("callee", case[2], 2) }, edges = {}, entry_points = {} })
+    local item = { name = case[1], kind = 6, uri = "file:///p/A.cs", range = range, selectionRange = range }
+    local merged = lsp.merge_edges(idx, idx.nodes_by_id.caller, "outgoing", { { to = item, fromRanges = {} } })
+    assert_eq(merged[1].callee_id, "callee", case[1])
+  end
+end)
+
 run_test("lsp-synthesized nodes never become fallback roots", function()
   local tmp = make_temp_dir("lsp_roots")
   local f = tmp .. "/a.py"
