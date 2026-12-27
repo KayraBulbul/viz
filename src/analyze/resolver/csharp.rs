@@ -111,14 +111,14 @@ impl<'a> CsharpTypes<'a> {
         let mut types = Self {
             files,
             declared,
-            by_last_segment: HashMap::new(),
-            interfaces: HashSet::new(),
-            value_types: HashSet::new(),
-            convertible: HashSet::new(),
+            by_last_segment: HashMap::default(),
+            interfaces: HashSet::default(),
+            value_types: HashSet::default(),
+            convertible: HashSet::default(),
             global_usings: Vec::new(),
-            extensions: HashMap::new(),
-            bases: HashMap::new(),
-            derived: HashMap::new(),
+            extensions: HashMap::default(),
+            bases: HashMap::default(),
+            derived: HashMap::default(),
         };
         for full in declared.keys() {
             let same = types.by_last_segment.entry(last_segment(full));
@@ -552,7 +552,7 @@ impl<'a> ResolverCtx<'a> {
         if hits.len() < 2 {
             return hits.to_vec();
         }
-        let mut nearest = HashMap::new();
+        let mut nearest = HashMap::default();
         for &i in hits {
             let info = &self.indexed[i];
             let signature = info
@@ -780,7 +780,7 @@ fn walk<'a>(start: &'a str, next: &HashMap<&'a str, Vec<&'a str>>) -> Vec<&'a st
         return found;
     }
     let mut queue = VecDeque::from([start]);
-    let mut seen = HashSet::from([start]);
+    let mut seen = HashSet::from_iter([start]);
     while let Some(full) = queue.pop_front() {
         for &other in next.get(full).into_iter().flatten() {
             if seen.insert(other) {

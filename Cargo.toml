@@ -15,6 +15,7 @@ ignore = "0.4"
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 mimalloc = { version = "0.1", features = ["v2"] }
 rayon = "1"
+rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

@@ -6,8 +6,9 @@ use crate::analyze::{
 };
 use crate::schema::{Confidence, Edge, Language, LanguageFamily, Node, SymbolKind};
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::forget;
 use std::ops::Deref;
 use std::path::Path;
@@ -113,7 +114,7 @@ struct FileIndex<'a> {
 
 impl<'a> FileIndex<'a> {
     fn build(file: &'a ExtractedFile, nodes: &[usize], indexed: &[IndexedNode<'a>]) -> Self {
-        let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut names: HashMap<&str, Vec<usize>> = HashMap::default();
         for (def, &i) in file.defs.iter().zip(nodes) {
             names.entry(def.name.as_str()).or_default().push(i);
         }
@@ -121,7 +122,7 @@ impl<'a> FileIndex<'a> {
             .filter(|&i| indexed[i].inner_self_name.is_some())
             .collect();
         let containers = nodes.iter().filter_map(|&i| indexed[i].container).collect();
-        let mut lua_bindings: HashMap<_, Vec<_>> = HashMap::new();
+        let mut lua_bindings: HashMap<_, Vec<_>> = HashMap::default();
         if file.language.family() == LanguageFamily::Lua {
             for imp in &file.imports {
                 let key = (imp.binding, imp.local_name.as_str());
@@ -431,7 +432,7 @@ fn index_file<'a>(
 ) -> Vec<(Node, IndexedNode<'a>)> {
     let family = file.language.family();
     let file_stem = module_stem(&file.path, family);
-    let mut used_ids = HashSet::new();
+    let mut used_ids = HashSet::default();
     let index = |def: &'a RawDef| {
         let (kind, container, module_scope) = if family == LanguageFamily::CCpp {
             reclassify_ccpp_def(def, file_idx, &paths.ccpp_known_namespaces, includes)
@@ -562,8 +563,8 @@ fn resolve_file_calls(
     let mut edges: Vec<Edge> = Vec::new();
     let mut externals: Vec<Node> = Vec::new();
     let mut called: Vec<usize> = Vec::new();
-    let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::new();
-    let mut seen_external: HashMap<String, usize> = HashMap::new();
+    let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::default();
+    let mut seen_external: HashMap<String, usize> = HashMap::default();
     for call in &file.calls {
         if ctx.is_odin_conversion(file, call) {
             continue;
@@ -706,7 +707,7 @@ pub fn resolve_graph(
         rust_memos: &rust_memos,
         csharp: &csharp,
         csharp_overrides: RefCell::default(),
-        external_import_cache: RefCell::new(HashMap::new()),
+        external_import_cache: RefCell::new(HashMap::default()),
         import_lookups: RefCell::default(),
     };
     let workers: Vec<Mutex<ResolverCtx>> = (0..rayon::current_num_threads().max(1))
@@ -1092,7 +1093,7 @@ impl<'a> ResolverCtx<'a> {
         if site.family != LanguageFamily::Rust {
             return None;
         }
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let (hits, confidence) = self.resolve_rust_unprefixed_path(
             site.file_idx,
             qual,
@@ -1318,7 +1319,7 @@ impl<'a> ResolverCtx<'a> {
         start_class: &str,
         method_name: &str,
     ) -> Vec<usize> {
-        let mut visited: HashSet<(usize, String)> = HashSet::new();
+        let mut visited: HashSet<(usize, String)> = HashSet::default();
         visited.insert((origin_file_idx, start_class.to_string()));
 
         let mut queue: Vec<(usize, String)> = Vec::new();
@@ -1425,7 +1426,7 @@ impl<'a> ResolverCtx<'a> {
                 } else {
                     self.files_matching_import_module(src_fidx, src_file, imp, mod_prefix, family)
                 };
-                let mut visited = HashSet::new();
+                let mut visited = HashSet::default();
                 for target in targets {
                     queue.extend(find_class(target, base_cls, &mut visited));
                 }
@@ -1456,7 +1457,7 @@ impl<'a> ResolverCtx<'a> {
             } else {
                 self.files_matching_import(src_fidx, src_file, imp, family)
             };
-            let mut visited = HashSet::new();
+            let mut visited = HashSet::default();
             for target in targets {
                 for name in names {
                     let hits = find_class(target, name, &mut visited);

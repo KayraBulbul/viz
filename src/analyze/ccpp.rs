@@ -3,7 +3,7 @@ use crate::analyze::{
     ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use tree_sitter::{Node, Tree};
 
 pub struct CExtractor;

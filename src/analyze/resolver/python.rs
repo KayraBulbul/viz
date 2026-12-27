@@ -116,7 +116,7 @@ impl<'a> ResolverCtx<'a> {
         let family = LanguageFamily::Python;
         let unqualified = call.qualifier.is_none() && !call.is_method_call;
         let mut scan = ImportScan::default();
-        let mut glob_visited: HashSet<VisitKey> = HashSet::new();
+        let mut glob_visited: HashSet<VisitKey> = HashSet::default();
 
         for imp in &file.imports {
             if unqualified && imp.kind == ImportKind::Glob {
@@ -218,7 +218,7 @@ impl<'a> ResolverCtx<'a> {
         name: &str,
         exact: &mut BTreeSet<usize>,
     ) -> (bool, bool) {
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let (mut resolved, mut external_reexport) = (false, false);
         for &target in targets {
             match self.resolve_python_symbol_in_file(target, name, 0, &mut visited) {
@@ -241,7 +241,7 @@ impl<'a> ResolverCtx<'a> {
         method: &str,
         exact: &mut BTreeSet<usize>,
     ) {
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         for &target in targets {
             let classes = self.resolve_python_class_in_file(target, class_name, 0, &mut visited);
             for (cls_fidx, cls_name) in classes {

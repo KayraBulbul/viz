@@ -56,7 +56,7 @@ impl<'a> ResolverCtx<'a> {
         'a: 's,
     {
         let (mut procs, mut is_type) = (Vec::new(), false);
-        let mut seen: HashSet<(usize, &str, bool, usize)> = HashSet::new();
+        let mut seen: HashSet<(usize, &str, bool, usize)> = HashSet::default();
         // Shortest routes first, so a member is first seen with the most hops left.
         let mut queue: VecDeque<_> = start.into();
         while let Some((files, name, exported, hops, home)) = queue.pop_front() {
@@ -107,7 +107,7 @@ impl<'a> ResolverCtx<'a> {
         exported: bool,
     ) -> Vec<(&'a [usize], &'a str, bool, usize)> {
         let key = (go_package_key(file), name.to_string());
-        let (mut targets, mut done) = (Vec::new(), HashSet::new());
+        let (mut targets, mut done) = (Vec::new(), HashSet::default());
         for &(fidx, imp_idx) in self.odin_aliases.get(&key).into_iter().flatten() {
             let (afile, imp) = (&self.files[fidx], &self.files[fidx].imports[imp_idx]);
             let target = imp.imported_name.as_deref().unwrap_or_default();
@@ -123,7 +123,7 @@ impl<'a> ResolverCtx<'a> {
                 .imports
                 .iter()
                 .filter(|p| p.local_name == imp.source_hint);
-            let mut hints = HashSet::new();
+            let mut hints = HashSet::default();
             let pkgs = pkgs.filter(|p| p.kind == ImportKind::Module);
             for pkg in pkgs.filter(|p| hints.insert(&p.source_hint)) {
                 targets.push((

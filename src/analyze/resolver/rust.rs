@@ -604,7 +604,7 @@ impl<'a> ResolverCtx<'a> {
         callee_name: &str,
         caller_mod_scope: &str,
     ) -> Resolved {
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let mut lk = Lookup::new(callee_name, &mut visited);
         self.resolve_rust_path(file_idx, qual, caller_mod_scope, &mut lk)
     }
@@ -826,7 +826,7 @@ impl<'a> ResolverCtx<'a> {
         let imports_type_externally = || {
             self.rust_files_in(&mod_path, explicit_root_file)
                 .any(|fidx| {
-                    let mut visited = HashSet::new();
+                    let mut visited = HashSet::default();
                     let mut ext = Lookup::new(type_name, &mut visited);
                     self.scope_has_external_named_import(fidx, "", &mut ext)
                 })
@@ -917,7 +917,7 @@ impl<'a> ResolverCtx<'a> {
         }
         let key = (fidx, inline_scope.to_string(), mod_name.to_string());
         self.rust_memos.reexported_mods.get_or_compute(key, || {
-            let mut visited = HashSet::new();
+            let mut visited = HashSet::default();
             let mut lk = Lookup::new(mod_name, &mut visited);
             self.reexported_module_walk(fidx, inline_scope, &mut lk)
                 .into()
@@ -1348,7 +1348,7 @@ impl<'a> ResolverCtx<'a> {
     /// Whether `path` names something in the project rather than an external crate.
     fn is_in_project_path(&self, fidx: usize, path: &str, scope: &str) -> bool {
         is_rust_relative_or_crate_path(path)
-            || self.rust_unprefixed_path_is_local(fidx, path, scope, &mut HashSet::new())
+            || self.rust_unprefixed_path_is_local(fidx, path, scope, &mut HashSet::default())
             || self.is_known_rust_crate_path(path)
     }
 
@@ -1388,12 +1388,12 @@ impl<'a> ResolverCtx<'a> {
                 file_idx,
                 path,
                 caller_mod_scope,
-                &mut Lookup::new(name, &mut HashSet::new()),
+                &mut Lookup::new(name, &mut HashSet::default()),
             );
             if !found.0.is_empty() {
                 return Followed::Project(found);
             }
-            let mut ext_visited = HashSet::new();
+            let mut ext_visited = HashSet::default();
             let is_ext_reexport = self.glob_target_has_external_import(
                 file_idx,
                 path,
@@ -1471,8 +1471,8 @@ impl<'a> ResolverCtx<'a> {
         let sym = qualifier.map_or(callee, |q| split_first(q).0);
         let mut tally = Tally::default();
         let mut glob_saw_external = false;
-        let mut glob_visited = HashSet::new();
-        let mut ext_visited = HashSet::new();
+        let mut glob_visited = HashSet::default();
+        let mut ext_visited = HashSet::default();
         let mut resolving = Lookup::new(callee, &mut glob_visited);
         let mut ext_lookup = Lookup::new(sym, &mut ext_visited);
         for imp in scope_imports() {

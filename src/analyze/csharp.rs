@@ -4,7 +4,7 @@ use crate::analyze::{
     LanguageExtractor, RawCall, RawDef, RawImport,
 };
 use crate::schema::{Language, SymbolKind};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use tree_sitter::{Node, Tree, TreeCursor};
@@ -114,11 +114,11 @@ impl LanguageExtractor for CsharpExtractor {
             scope: "".into(),
             names: Vec::new(),
             fn_ranges: Vec::new(),
-            vars: vec![HashMap::new()],
+            vars: vec![HashMap::default()],
             conditions: Vec::new(),
-            lambda_elements: HashMap::new(),
+            lambda_elements: HashMap::default(),
             element: None,
-            extended: HashMap::new(),
+            extended: HashMap::default(),
         };
         while let Some(event) = ctx.stack.pop() {
             match event {
@@ -199,7 +199,7 @@ impl<'a> ExtractCtx<'a> {
             fn_ranges: self.fn_ranges.len(),
             vars: self.vars.len(),
         });
-        self.vars.push(HashMap::new());
+        self.vars.push(HashMap::default());
     }
 
     fn handle_node(&mut self, node: Node<'a>) {

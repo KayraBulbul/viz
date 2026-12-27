@@ -454,7 +454,7 @@ impl<'a> IncludeIndex<'a> {
     /// first match of an ambiguous header wins and each header's paired implementation files are
     /// visited too, without following their includes.
     fn walk(&self, start: usize, with_impls: bool, mut visit: impl FnMut(usize) -> bool) -> bool {
-        let mut seen = HashSet::from([start]);
+        let mut seen = HashSet::from_iter([start]);
         let mut queue = vec![(start, 0)];
         for fidx in self.paired(start) {
             if seen.insert(fidx) {
