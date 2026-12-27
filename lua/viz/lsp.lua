@@ -539,7 +539,7 @@ end
 
 --- Merge exact LSP edges over Tree-sitter edges for `(node, mode)`.
 --- An LSP edge replaces a Tree-sitter edge to the same target, or a heuristic/external one at the
---- same call site (an LSP call range ends where the callee text ends), so `log(dyn.process())` resolving `log` keeps `process`.
+--- same call site (an LSP call range ends where the callee text, its arguments or its initializer end), so `log(dyn.process())` resolving `log` keeps `process`.
 function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
   if not raw_calls or #raw_calls == 0 then
     return nil
@@ -616,8 +616,8 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
       for _, site in ipairs(sites) do
         add_edge(site[1], site[2])
         if site[3] then
-          covered_calls[call_file .. ":" .. site[3]] = true
-          covered_calls[call_file .. ":" .. site[3] .. ":" .. site[4]] = true
+          covered_calls[call_file] = covered_calls[call_file] or {}
+          table.insert(covered_calls[call_file], site)
         end
       end
     end
@@ -634,16 +634,22 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
   for _, ts_edge in ipairs(index[mode][source_node.id] or {}) do
     local target_id = mode == "incoming" and ts_edge.caller_id or ts_edge.callee_id
     local target_node = index.nodes_by_id[target_id]
-    -- Covered when an LSP range ends where the callee text (path segments, generics) at the edge ends.
-    -- The line is read only when some LSP range ends on it: an incoming merge has one file per caller.
+    -- Covered when an LSP range ends where the callee text (path segments, generics) at the edge ends,
+    -- or its arguments or initializer: Roslyn sends the whole call `a.F(x)` or `new A { B = x }`.
     local replaced = lsp_targets[target_id]
     local guess = ts_edge.confidence == "heuristic" or (target_node and target_node.external)
-    if not replaced and guess and covered_calls[ts_edge.file .. ":" .. ts_edge.line] then
-      local text, e = line_text(index.root .. "/" .. ts_edge.file, ts_edge.line), ts_edge.col
-      repeat
-        e = text:match("^[%w_$~#\128-\255]+()", e) or text:match("^::()", e) or text:match("^%b<>()", e)
-        replaced = replaced or (e and covered_calls[ts_edge.file .. ":" .. ts_edge.line .. ":" .. e])
-      until not e
+    for _, site in ipairs(not replaced and guess and covered_calls[ts_edge.file] or {}) do
+      if site[1] <= ts_edge.line and ts_edge.line <= site[3] then
+        local path = index.root .. "/" .. ts_edge.file
+        local last = line_text(path, site[3]):sub(1, site[4] - 1)
+        local lines = vim.list_slice(file_lines[path], ts_edge.line, site[3] - 1)
+        local text = table.concat(vim.list_extend(lines, { last }), "\n")
+        local e = ts_edge.col
+        repeat
+          replaced = replaced or e == #text + 1 and e > ts_edge.col
+          e = text:match("^[%w_$~#\128-\255]+()", e) or text:match("^::()", e) or text:match("^%b<>()", e) or text:match("^%s*%b()()", e) or text:match("^%s*%b{}()", e)
+        until not e
+      end
     end
     if not replaced then
       lsp_edges[#lsp_edges + 1] = ts_edge

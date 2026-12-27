@@ -1246,6 +1246,11 @@ run_test("lsp merge drops a Tree-sitter guess only when the LSP range ends where
     { "clangd new ns::Point(2): the range covers only ns", { [7] = "  new ns::Point(2)" }, { 7, 7, 7, 9 }, "ns", { { "ns::Point", 7, 7, false } } },
     { "clangd ns::Point(3)", { [7] = "  ns::Point(3)" }, { 7, 3, 7, 5 }, "ns", { { "ns::Point", 7, 3, false } } },
     { "clangd Stack<int>::make(): the edge name has no <int>", { [10] = "  Stack<int>::make()" }, { 10, 15, 10, 19 }, "make", { { "Stack::make", 10, 3, false } } },
+    { "Roslyn this.Get(b.Run(1)) covers the whole call", { [2] = "    this.Get(b.Run(1))" }, { 2, 5, 2, 23 }, "this.Get(b.Run(1))", { { "Cache.Get", 2, 10, false }, { "Cache.Run", 2, 16, true } } },
+    { "Roslyn b.Run(1) as an argument keeps Get", { [2] = "    this.Get(b.Run(1))" }, { 2, 14, 2, 22 }, "b.Run(1)", { { "Cache.Get", 2, 10, true }, { "Cache.Run", 2, 16, false } } },
+    { "Roslyn a.Get().Run<int>(1)", { [2] = "    a.Get().Run<int>(1)" }, { 2, 5, 2, 24 }, "a.Get().Run<int>(1)", { { "Cache.Get", 2, 7, true }, { "Cache.Run", 2, 13, false } } },
+    { "Roslyn new Dto { Id = Next() }", { [2] = "    new Dto { Id = Next() }" }, { 2, 5, 2, 28 }, "new Dto { Id = Next() }", { { "Dto", 2, 9, false }, { "Next", 2, 20, true } } },
+    { "Roslyn b.Save(Next()) over two lines", { [2] = "    b.Save(", [3] = "      Next())" }, { 2, 5, 3, 14 }, "b.Save(\n      Next())", { { "Repo.Save", 2, 7, false }, { "Next", 3, 7, true } } },
     { "inner get survives the outer c.wrap(...).get range", { [4] = "    c.wrap(m.get(1)).get(2)" }, { 4, 5, 4, 25 }, "c.wrap(m.get(1)).get", { { "Cache.get", 4, 14, true } } },
     {
       "both inner gets survive a multi-line outer range",
