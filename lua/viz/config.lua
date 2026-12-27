@@ -15,6 +15,7 @@ M.defaults = {
     "go.mod",
     "package.json",
     "pyproject.toml",
+    "global.json",
     "compile_commands.json",
     "ols.json",
     ".stylua.toml",

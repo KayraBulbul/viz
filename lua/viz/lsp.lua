@@ -223,17 +223,16 @@ function M.compute_lsp_position(abs_path, bufnr, node, offset_encoding)
   return { line = chosen_line - 1, character = convert_col(chosen_text, offset_encoding, chosen_col) }
 end
 
---- Strip a trailing parameter list (`Widget::Widget(int)` -> `Widget::Widget`) and generic
---- parameters (`foo<T>` -> `foo`), preserving C++ `operator()` and `operator<`.
+--- Strip a trailing parameter list (`Widget::Widget(int)` -> `Widget::Widget`), generic parameters
+--- (`Box<T>.Put<U>` -> `Box.Put`) and C# indexer parameters (`this[int]` -> `this[]`), preserving
+--- C++ `operator()` and `operator<`.
 local function normalize_lsp_symbol_name(raw_name)
-  local s = vim.trim(raw_name or "")
-  for _, strip in ipairs({ { "operator()", "(" }, { "operator<", "<" } }) do
-    local cut = not s:find(strip[1], 1, true) and s:find(strip[2], 1, true)
-    if cut and cut > 1 then
-      s = vim.trim(s:sub(1, cut - 1))
-    end
+  local s = vim.trim(raw_name or ""):gsub("%f[%w_]this%b[]", "this[]")
+  if not s:find("operator<", 1, true) then
+    s = s:gsub("(" .. IDENT_BYTE .. ")%b<>", "%1")
   end
-  return s
+  local cut = not s:find("operator()", 1, true) and s:find("(", 1, true)
+  return cut and cut > 1 and vim.trim(s:sub(1, cut - 1)) or s
 end
 
 local function symbol_leaf(name)
@@ -245,10 +244,11 @@ local function item_matches_node_name(item_name, node)
   if norm_item == "" then
     return false
   end
-  local item_leaf = symbol_leaf(norm_item)
+  -- Leaves compare by their last word: C# servers name `static Foo` `Foo` and `operator int` `explicit operator int`.
+  local item_leaf = symbol_leaf(norm_item):match("%S*$")
   local node_name = normalize_lsp_symbol_name(node.name)
   local node_qname = normalize_lsp_symbol_name(node.qualified_name)
-  local node_leaf = symbol_leaf(node_qname ~= "" and node_qname or node_name)
+  local node_leaf = symbol_leaf(node_qname ~= "" and node_qname or node_name):match("%S*$")
 
   return norm_item == node_name
     or norm_item == node_qname
@@ -411,9 +411,15 @@ local function match_or_create_node(index, item, mode, to_col)
   if rel_path then
     local file_nodes = index.nodes_by_file[rel_path] or {}
 
-    -- Map LSP File (1), Module (2), or tsserver's filename-labelled top-level item (`a.ts` at 1:1)
-    -- to the file's `<module>` node instead of accidentally matching a function declared on line 1.
-    if item.kind == 1 or item.kind == 2 or (item_line == 1 and item_col == 1 and raw_name == vim.fs.basename(rel_path)) then
+    -- Map LSP File (1), Module (2), tsserver's filename-labelled top-level item (`a.ts` at 1:1) or C#
+    -- top-level statements to the file's `<module>` node instead of accidentally matching a function
+    -- declared on line 1.
+    if
+      item.kind == 1
+      or item.kind == 2
+      or (item_line == 1 and item_col == 1 and raw_name == vim.fs.basename(rel_path))
+      or raw_name:find("<top-level-statements-entry-point>", 1, true)
+    then
       for _, cand in ipairs(file_nodes) do
         if cand.name == "<module>" then
           return cand
@@ -454,6 +460,12 @@ local function match_or_create_node(index, item, mode, to_col)
       if ctor then
         return ctor
       end
+    end
+
+    -- C# servers also list the fields and auto-properties that a method reads or that call it to initialize
+    -- themselves; only a method (6), constructor (9), function (12) or operator (25) counts here.
+    if vim.endswith(rel_path, ".cs") and not vim.list_contains({ 6, 9, 12, 25 }, item.kind) then
+      return nil
     end
 
     -- Synthesize a lightweight project node for LSP-discovered definitions missed by Tree-sitter.
@@ -514,9 +526,20 @@ local function sort_merged_edges(edges, mode, nodes_by_id)
   end)
 end
 
+--- Whether `line` belongs to `node` itself and not to a smaller node inside it.
+local function owns_line(file_nodes, node, line)
+  local function holds(n)
+    return line >= n.line and line <= n.end_line
+  end
+  return holds(node)
+    and not vim.iter(file_nodes):any(function(n)
+      return holds(n) and n.end_line - n.line < node.end_line - node.line
+    end)
+end
+
 --- Merge exact LSP edges over Tree-sitter edges for `(node, mode)`.
 --- An LSP edge replaces a Tree-sitter edge to the same target, or a heuristic/external one at the
---- same call site (an LSP call range ends where the callee text ends), so `log(dyn.process())` resolving `log` keeps `process`.
+--- same call site (an LSP call range ends where the callee text, its arguments or its initializer end), so `log(dyn.process())` resolving `log` keeps `process`.
 function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
   if not raw_calls or #raw_calls == 0 then
     return nil
@@ -565,8 +588,18 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
         end
       end
 
+      local ranges = type(call.fromRanges) == "table" and call.fromRanges or {}
+      if #ranges > 0 and mode == "outgoing" and vim.endswith(call_file, ".cs") then
+        -- C# servers list the calls of a local function under its method, and Roslyn also the other way round.
+        ranges = vim.tbl_filter(function(rng)
+          return owns_line(index.nodes_by_file[call_file] or {}, caller, rng.start.line + 1)
+        end, ranges)
+        if #ranges == 0 then
+          return
+        end
+      end
       local sites = {}
-      for _, rng in ipairs(type(call.fromRanges) == "table" and call.fromRanges or {}) do
+      for _, rng in ipairs(ranges) do
         local abs_file = index.root .. "/" .. call_file
         sites[#sites + 1] = {
           rng.start.line + 1,
@@ -583,8 +616,8 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
       for _, site in ipairs(sites) do
         add_edge(site[1], site[2])
         if site[3] then
-          covered_calls[call_file .. ":" .. site[3]] = true
-          covered_calls[call_file .. ":" .. site[3] .. ":" .. site[4]] = true
+          covered_calls[call_file] = covered_calls[call_file] or {}
+          table.insert(covered_calls[call_file], site)
         end
       end
     end
@@ -601,16 +634,22 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
   for _, ts_edge in ipairs(index[mode][source_node.id] or {}) do
     local target_id = mode == "incoming" and ts_edge.caller_id or ts_edge.callee_id
     local target_node = index.nodes_by_id[target_id]
-    -- Covered when an LSP range ends where the callee text (path segments, generics) at the edge ends.
-    -- The line is read only when some LSP range ends on it: an incoming merge has one file per caller.
+    -- Covered when an LSP range ends where the callee text (path segments, generics) at the edge ends,
+    -- or its arguments or initializer: Roslyn sends the whole call `a.F(x)` or `new A { B = x }`.
     local replaced = lsp_targets[target_id]
     local guess = ts_edge.confidence == "heuristic" or (target_node and target_node.external)
-    if not replaced and guess and covered_calls[ts_edge.file .. ":" .. ts_edge.line] then
-      local text, e = line_text(index.root .. "/" .. ts_edge.file, ts_edge.line), ts_edge.col
-      repeat
-        e = text:match("^[%w_$~#\128-\255]+()", e) or text:match("^::()", e) or text:match("^%b<>()", e)
-        replaced = replaced or (e and covered_calls[ts_edge.file .. ":" .. ts_edge.line .. ":" .. e])
-      until not e
+    for _, site in ipairs(not replaced and guess and covered_calls[ts_edge.file] or {}) do
+      if site[1] <= ts_edge.line and ts_edge.line <= site[3] then
+        local path = index.root .. "/" .. ts_edge.file
+        local last = line_text(path, site[3]):sub(1, site[4] - 1)
+        local lines = vim.list_slice(file_lines[path], ts_edge.line, site[3] - 1)
+        local text = table.concat(vim.list_extend(lines, { last }), "\n")
+        local e = ts_edge.col
+        repeat
+          replaced = replaced or e == #text + 1 and e > ts_edge.col
+          e = text:match("^[%w_$~#\128-\255]+()", e) or text:match("^::()", e) or text:match("^%b<>()", e) or text:match("^%s*%b()()", e) or text:match("^%s*%b{}()", e)
+        until not e
+      end
     end
     if not replaced then
       lsp_edges[#lsp_edges + 1] = ts_edge

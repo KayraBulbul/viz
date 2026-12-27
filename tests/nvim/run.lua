@@ -148,6 +148,13 @@ run_test("cli paths handle special characters, prefix boundaries, and symlinks w
   pcall(vim.api.nvim_buf_delete, sub_buf, { force = true })
   pcall(vim.api.nvim_buf_delete, new_buf, { force = true })
 
+  -- C# checkout without .git
+  vim.fn.mkdir(tmp .. "/cs/src/App", "p")
+  vim.fn.writefile({ "{}" }, tmp .. "/cs/global.json")
+  local cs_buf = vim.fn.bufadd(tmp .. "/cs/src/App/Program.cs")
+  assert_eq(cli.find_root(cs_buf), tmp .. "/cs", "global.json marks a C# root")
+  pcall(vim.api.nvim_buf_delete, cs_buf, { force = true })
+
   -- Symlinked project directory resolves to canonical root
   local link_ws = tmp .. "/ws_link"
   local ok_link = uv.fs_symlink(ws, link_ws)
@@ -1246,6 +1253,11 @@ run_test("lsp merge drops a Tree-sitter guess only when the LSP range ends where
     { "clangd new ns::Point(2): the range covers only ns", { [7] = "  new ns::Point(2)" }, { 7, 7, 7, 9 }, "ns", { { "ns::Point", 7, 7, false } } },
     { "clangd ns::Point(3)", { [7] = "  ns::Point(3)" }, { 7, 3, 7, 5 }, "ns", { { "ns::Point", 7, 3, false } } },
     { "clangd Stack<int>::make(): the edge name has no <int>", { [10] = "  Stack<int>::make()" }, { 10, 15, 10, 19 }, "make", { { "Stack::make", 10, 3, false } } },
+    { "Roslyn this.Get(b.Run(1)) covers the whole call", { [2] = "    this.Get(b.Run(1))" }, { 2, 5, 2, 23 }, "this.Get(b.Run(1))", { { "Cache.Get", 2, 10, false }, { "Cache.Run", 2, 16, true } } },
+    { "Roslyn b.Run(1) as an argument keeps Get", { [2] = "    this.Get(b.Run(1))" }, { 2, 14, 2, 22 }, "b.Run(1)", { { "Cache.Get", 2, 10, true }, { "Cache.Run", 2, 16, false } } },
+    { "Roslyn a.Get().Run<int>(1)", { [2] = "    a.Get().Run<int>(1)" }, { 2, 5, 2, 24 }, "a.Get().Run<int>(1)", { { "Cache.Get", 2, 7, true }, { "Cache.Run", 2, 13, false } } },
+    { "Roslyn new Dto { Id = Next() }", { [2] = "    new Dto { Id = Next() }" }, { 2, 5, 2, 28 }, "new Dto { Id = Next() }", { { "Dto", 2, 9, false }, { "Next", 2, 20, true } } },
+    { "Roslyn b.Save(Next()) over two lines", { [2] = "    b.Save(", [3] = "      Next())" }, { 2, 5, 3, 14 }, "b.Save(\n      Next())", { { "Repo.Save", 2, 7, false }, { "Next", 3, 7, true } } },
     { "inner get survives the outer c.wrap(...).get range", { [4] = "    c.wrap(m.get(1)).get(2)" }, { 4, 5, 4, 25 }, "c.wrap(m.get(1)).get", { { "Cache.get", 4, 14, true } } },
     {
       "both inner gets survive a multi-line outer range",
@@ -1322,6 +1334,75 @@ run_test("lsp position picks the declaration, not a later qualified call, on one
   assert_eq(at("Error", 9, 1), { line = 8, character = 19 }, "method named like its generic receiver type")
   assert_eq(at("Set", 10, 1), { line = 9, character = 16 }, "method named like its generic receiver type, value receiver")
   cleanup_dir(tmp)
+end)
+
+-- Item names as sent by Roslyn's language server and csharp-ls.
+run_test("lsp matches C# item names to their nodes", function()
+  local cases = {
+    { "Box<int>.Put<U>(U)", "Box.Put" },
+    { "Put<U>(U)", "Box.Put" },
+    { "Dictionary<string, List<int>>.Add(System.Func<int, bool>)", "Dictionary.Add" },
+    { "Store.System.IComparable<Shop.Order>.CompareTo(Shop.Order)", "Store.CompareTo" },
+    { "Store.this[Shop.Order]", "Store.this[]" },
+    { "this[int]", "Store.this[]" },
+    { "Store.Store()", "Store.static Store" },
+    { "~Store()", "Store.~Store" },
+    { "Box<T>.explicit operator int(Shop.Box<T>)", "Box.operator int" },
+    { "operator +(Box<T>, Box<T>)", "Box.operator +" },
+    { "Box<T>.operator <(Shop.Box<T>, Shop.Box<T>)", "Box.operator <" },
+  }
+  local range = { start = { line = 1, character = 0 }, ["end"] = { line = 1, character = 1 } }
+  for _, case in ipairs(cases) do
+    local function node(id, qualified_name, line)
+      return { id = id, name = qualified_name:match("[^.]+$"), qualified_name = qualified_name, kind = "method", file = "A.cs", line = line, end_line = line, col = 1, external = false }
+    end
+    local idx = cli.index_graph({ version = 1, root = "/p", files = {}, nodes = { node("caller", "Main", 1), node("callee", case[2], 2) }, edges = {}, entry_points = {} })
+    local item = { name = case[1], kind = 6, uri = "file:///p/A.cs", range = range, selectionRange = range }
+    local merged = lsp.merge_edges(idx, idx.nodes_by_id.caller, "outgoing", { { to = item, fromRanges = {} } })
+    assert_eq(merged[1].callee_id, "callee", case[1])
+  end
+end)
+
+run_test("lsp maps the caller of C# top-level statements to <module>", function()
+  local function node(name, line, end_line)
+    return { id = name, name = name, qualified_name = name, kind = "function", file = "Program.cs", line = line, end_line = end_line, col = 1, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = "/p", files = {}, nodes = { node("<module>", 1, 3), node("Helper", 3, 3) }, edges = {}, entry_points = {} })
+  local range = { start = { line = 0, character = 0 }, ["end"] = { line = 3, character = 0 } }
+  for _, name in ipairs({ "Program.<top-level-statements-entry-point>", "<top-level-statements-entry-point>" }) do -- Roslyn, csharp-ls
+    local item = { name = name, kind = 6, uri = "file:///p/Program.cs", range = range, selectionRange = range }
+    local merged = lsp.merge_edges(idx, idx.nodes_by_id.Helper, "incoming", { { from = item, fromRanges = {} } })
+    assert_eq(merged[1].caller_id, "<module>", name)
+  end
+end)
+
+run_test("lsp ignores the fields and auto-properties a C# method reads", function()
+  local function node(name, line)
+    return { id = name, name = name, qualified_name = "Order." .. name, kind = "method", file = "A.cs", line = line, end_line = line, col = 1, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = "/p", files = {}, nodes = { node("Save", 1), node("Total", 2) }, edges = {}, entry_points = {} })
+  local function call(name, kind, line)
+    local range = { start = { line = line - 1, character = 0 }, ["end"] = { line = line - 1, character = 1 } }
+    return { to = { name = "Order." .. name, kind = kind, uri = "file:///p/A.cs", range = range, selectionRange = range }, fromRanges = {} }
+  end
+  -- `Total` has a body, so it is a node; `Id` and `_name` are not.
+  local merged = lsp.merge_edges(idx, idx.nodes_by_id.Save, "outgoing", { call("Total", 7, 2), call("Id", 7, 3), call("_name", 8, 4), call("Order()", 6, 5) })
+  local got = vim.tbl_map(function(e) return e.callee_id end, merged)
+  table.sort(got)
+  assert_eq(got, { "Total", "lsp::A.cs::Order.Order:5" }, "callees")
+end)
+
+run_test("lsp keeps the calls of a C# local function apart from those of its method", function()
+  local function node(name, line, end_line)
+    return { id = name, name = name, qualified_name = name, kind = "method", file = "A.cs", line = line, end_line = end_line, col = 1, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = "/p", files = {}, nodes = { node("Save", 1, 5), node("Local", 3, 4), node("Log", 7, 7) }, edges = {}, entry_points = {} })
+  local function from(line) return { start = { line = line - 1, character = 8 }, ["end"] = { line = line - 1, character = 11 } } end
+  local calls = { { to = { name = "Log(string)", kind = 6, uri = "file:///p/A.cs", range = from(7), selectionRange = from(7) }, fromRanges = { from(2), from(4) } } }
+  for name, line in pairs({ Save = 2, Local = 4 }) do
+    local merged = lsp.merge_edges(idx, idx.nodes_by_id[name], "outgoing", calls)
+    assert_eq({ #merged, merged[1].line }, { 1, line }, name .. " keeps its own call")
+  end
 end)
 
 run_test("lsp-synthesized nodes never become fallback roots", function()
