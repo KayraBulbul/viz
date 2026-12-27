@@ -1351,6 +1351,19 @@ run_test("lsp matches C# item names to their nodes", function()
   end
 end)
 
+run_test("lsp maps the caller of C# top-level statements to <module>", function()
+  local function node(name, line, end_line)
+    return { id = name, name = name, qualified_name = name, kind = "function", file = "Program.cs", line = line, end_line = end_line, col = 1, external = false }
+  end
+  local idx = cli.index_graph({ version = 1, root = "/p", files = {}, nodes = { node("<module>", 1, 3), node("Helper", 3, 3) }, edges = {}, entry_points = {} })
+  local range = { start = { line = 0, character = 0 }, ["end"] = { line = 3, character = 0 } }
+  for _, name in ipairs({ "Program.<top-level-statements-entry-point>", "<top-level-statements-entry-point>" }) do -- Roslyn, csharp-ls
+    local item = { name = name, kind = 6, uri = "file:///p/Program.cs", range = range, selectionRange = range }
+    local merged = lsp.merge_edges(idx, idx.nodes_by_id.Helper, "incoming", { { from = item, fromRanges = {} } })
+    assert_eq(merged[1].caller_id, "<module>", name)
+  end
+end)
+
 run_test("lsp-synthesized nodes never become fallback roots", function()
   local tmp = make_temp_dir("lsp_roots")
   local f = tmp .. "/a.py"

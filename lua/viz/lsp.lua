@@ -411,9 +411,15 @@ local function match_or_create_node(index, item, mode, to_col)
   if rel_path then
     local file_nodes = index.nodes_by_file[rel_path] or {}
 
-    -- Map LSP File (1), Module (2), or tsserver's filename-labelled top-level item (`a.ts` at 1:1)
-    -- to the file's `<module>` node instead of accidentally matching a function declared on line 1.
-    if item.kind == 1 or item.kind == 2 or (item_line == 1 and item_col == 1 and raw_name == vim.fs.basename(rel_path)) then
+    -- Map LSP File (1), Module (2), tsserver's filename-labelled top-level item (`a.ts` at 1:1) or C#
+    -- top-level statements to the file's `<module>` node instead of accidentally matching a function
+    -- declared on line 1.
+    if
+      item.kind == 1
+      or item.kind == 2
+      or (item_line == 1 and item_col == 1 and raw_name == vim.fs.basename(rel_path))
+      or raw_name:find("<top-level-statements-entry-point>", 1, true)
+    then
       for _, cand in ipairs(file_nodes) do
         if cand.name == "<module>" then
           return cand
