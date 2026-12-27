@@ -23,6 +23,9 @@ const IMPLICIT_USINGS: [&str; 9] = [
     "System.Linq",
 ];
 
+/// Up to this many full names, comparing with each is faster than building one to look up.
+const MAX_COMPARED: usize = 16;
+
 /// The keywords for types of the framework.
 #[rustfmt::skip]
 const ALIASES: [(&str, &str); 17] = [
@@ -39,8 +42,8 @@ pub(super) struct CsharpTypes<'a> {
     files: &'a [ExtractedFile],
     /// Full name -> the files that declare the type.
     declared: &'a HashMap<String, Vec<usize>>,
-    /// The last segments of the full names, to turn away framework types cheaply.
-    simple_names: HashSet<&'a str>,
+    /// The full names by their last segment.
+    by_last_segment: HashMap<&'a str, Vec<&'a str>>,
     interfaces: HashSet<&'a str>,
     value_types: HashSet<&'a str>,
     /// The types that define conversions, to or from which other types may fit.
@@ -108,7 +111,7 @@ impl<'a> CsharpTypes<'a> {
         let mut types = Self {
             files,
             declared,
-            simple_names: declared.keys().map(|full| last_segment(full)).collect(),
+            by_last_segment: HashMap::new(),
             interfaces: HashSet::new(),
             value_types: HashSet::new(),
             convertible: HashSet::new(),
@@ -117,6 +120,10 @@ impl<'a> CsharpTypes<'a> {
             bases: HashMap::new(),
             derived: HashMap::new(),
         };
+        for full in declared.keys() {
+            let same = types.by_last_segment.entry(last_segment(full));
+            same.or_default().push(full);
+        }
         let csharp = files.iter().enumerate();
         for (i, file) in csharp.filter(|(_, file)| file.language == Language::CSharp) {
             let global = file.imports.iter().filter(|imp| imp.is_reexport);
@@ -200,15 +207,27 @@ impl<'a> CsharpTypes<'a> {
             let alias = usings.find(|u| u.kind == ImportKind::Symbol && u.local_name == first)?;
             self.declared(&join_dot(&full_name(&alias.source_hint), rest))
         };
-        if !self.simple_names.contains(last_segment(name)) {
+        let Some(same) = self.by_last_segment.get(last_segment(name)) else {
             return alias();
-        }
+        };
+        // `outer.name`, if it is one of them.
+        let within = |outer: &str| {
+            if same.len() > MAX_COMPARED || outer.is_empty() || name.is_empty() {
+                return self.declared(&join_dot(outer, name));
+            }
+            let is_it = |full: &&&str| {
+                let rest = full
+                    .strip_suffix(name)
+                    .and_then(|full| full.strip_suffix('.'));
+                rest == Some(outer)
+            };
+            same.iter().find(is_it).copied()
+        };
         enclosing(ty.scope)
             .find_map(|scope| {
-                let nested = |outer| self.declared(&join_dot(outer, name));
-                nested(scope).or_else(|| {
+                within(scope).or_else(|| {
                     let bases = self.with_bases(self.declared(scope)?);
-                    bases.skip(1).find_map(nested)
+                    bases.skip(1).find_map(within)
                 })
             })
             .or_else(alias)
@@ -217,7 +236,7 @@ impl<'a> CsharpTypes<'a> {
                 let usings = usings.filter(|u| u.kind != ImportKind::Symbol);
                 let usings = usings.map(|u| u.source_hint.as_str());
                 let mut usings = usings.chain(IMPLICIT_USINGS);
-                usings.find_map(|namespace| self.declared(&join_dot(namespace, name)))
+                usings.find_map(within)
             })
     }
 
