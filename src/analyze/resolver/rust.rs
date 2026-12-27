@@ -326,6 +326,12 @@ impl<'a> ResolverCtx<'a> {
             || self.rust_path_attr_names.contains(name)
     }
 
+    /// Whether `name` is defined or renamed (`use ... as name`) anywhere in the project; for any
+    /// other name every search for a definition comes back empty.
+    fn is_rust_definition_name(&self, name: &str) -> bool {
+        !self.named(LanguageFamily::Rust, name).is_empty() || self.rust_aliased_names.contains(name)
+    }
+
     fn is_known_rust_crate_path(&self, qual: &str) -> bool {
         self.rust_crates.contains_key(crate_name(qual))
     }
@@ -428,6 +434,9 @@ impl<'a> ResolverCtx<'a> {
         depth: usize,
         visited: &mut HashSet<VisitKey>,
     ) -> Resolved {
+        if !self.is_rust_definition_name(callee_name) {
+            return nothing();
+        }
         let mut lk = Lookup {
             name: callee_name,
             depth,
@@ -607,6 +616,9 @@ impl<'a> ResolverCtx<'a> {
         caller_mod_scope: &str,
         lk: &mut Lookup,
     ) -> Resolved {
+        if !self.is_rust_definition_name(lk.name) {
+            return nothing();
+        }
         let Some(rctx) = self.rust_contexts[file_idx].as_ref() else {
             return nothing();
         };
