@@ -771,7 +771,6 @@ fn stored_procedures_survive_comments_scopes_and_uneven_assignments() {
 import "lib"
 
 Handler :: proc()
-Ops :: struct { name: string, run: Handler, Handler: Handler }
 TABLE := map[string]Handler{
 	// first
 	"a" = a, // last
@@ -794,6 +793,9 @@ main :: proc() {
 	ops.Handler = /* why */ a
 	(ops.Handler)()
 	lib.run()
+	for g := TABLE["a"]; g != nil; g = nil {
+	}
+	g()
 	for h in TABLE // all
 	{
 		h()
@@ -805,6 +807,10 @@ b :: proc() {}
 g :: proc() {}
 unrelated :: proc() {}
 "#,
+        ),
+        (
+            "ops.odin",
+            "package main\n\nOps :: struct { name: string, run: Handler, Handler: Handler }\n",
         ),
         ("lib/linux.odin", "package lib\n\nrun :: proc() {}\n"),
         ("lib/windows.odin", "package lib\n\nrun :: proc() {}\n"),
@@ -825,6 +831,7 @@ unrelated :: proc() {}
             guess("a"),
             (id("lib/linux.odin", "run"), Confidence::Heuristic),
             (id("lib/windows.odin", "run"), Confidence::Heuristic),
+            (id("main.odin", "g"), Confidence::Exact),
             guess("a"),
         ]
     );

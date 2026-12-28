@@ -6,8 +6,11 @@ use super::*;
 const MAX_STORED_TARGETS: usize = 64;
 
 /// The functions kept in each field and table of the project, whatever object or type it belongs
-/// to: `(file that puts it there, function)` in order for a table, `(0, function)` for a field.
+/// to: `(file that puts it there, function)` in order, and once more for `ANY_FILE`.
 pub(super) type StoredFunctions = ByFamily<HashMap<Slot, Vec<(usize, usize)>>>;
+
+/// Comes after every file index.
+pub(super) const ANY_FILE: usize = usize::MAX;
 
 impl ResolverCtx<'_> {
     /// Where file `file_idx` stores which functions.
@@ -18,17 +21,17 @@ impl ResolverCtx<'_> {
     ) -> Vec<(Slot, usize)> {
         let mut found = Vec::new();
         for (slot, function) in &self.files[file_idx].stored {
+            let caller = find_enclosing_def(enclosing, function.byte);
+            // Never a guess by name alone: most of these are plain values, not functions.
+            let known = self.resolve_known(&self.call_site(file_idx, function, caller));
+            let Some((hits, _)) = known.filter(|(hits, _)| !hits.is_empty()) else {
+                continue;
+            };
             let slots = match slot {
                 Slot::Position(ty, at) => self.fields_at(file_idx, ty, *at),
                 _ => vec![slot.clone()],
             };
-            if slots.is_empty() {
-                continue;
-            }
-            let caller = find_enclosing_def(enclosing, function.byte);
-            // Never a guess by name alone: most of these are plain values, not functions.
-            let known = self.resolve_known(&self.call_site(file_idx, function, caller));
-            for (target, _) in known.map_or(Vec::new(), |(hits, _)| hits) {
+            for (target, _) in hits {
                 found.extend(slots.iter().map(|slot| (slot.clone(), target)));
             }
         }
@@ -43,21 +46,23 @@ impl ResolverCtx<'_> {
         let own = declaring.contains(&file_idx);
         let files = declaring.iter().filter(|&&f| !own || f == file_idx);
         let fields = files.filter_map(|&f| self.files[f].type_fields[ty].get(at));
-        fields.cloned().map(Slot::Field).collect()
+        let fields: HashSet<&String> = fields.collect();
+        fields.into_iter().cloned().map(Slot::Field).collect()
     }
 
     /// The functions that `slot` may hold. A table is looked for in this file first.
     fn functions_in(&self, site: &CallSite, slot: &Slot) -> Vec<usize> {
         let stored = self.stored.get().and_then(|s| s.of(site.family).get(slot));
-        let mut stored = stored.map_or(&[][..], Vec::as_slice);
-        if matches!(slot, Slot::Element(_)) {
-            let start = stored.partition_point(|&(file_idx, _)| file_idx < site.file_idx);
-            let end = stored.partition_point(|&(file_idx, _)| file_idx <= site.file_idx);
-            if start < end {
-                stored = &stored[start..end];
-            }
-        }
-        distinct(stored.iter().map(|&(_, target)| target))
+        let stored = stored.map_or(&[][..], Vec::as_slice);
+        let from = |file_idx: usize| {
+            let start = stored.partition_point(|&(f, _)| f < file_idx);
+            let end = stored.partition_point(|&(f, _)| f <= file_idx);
+            &stored[start..end]
+        };
+        let is_table = matches!(slot, Slot::Element(_));
+        let own = Some(from(site.file_idx)).filter(|own| is_table && !own.is_empty());
+        let functions = own.unwrap_or_else(|| from(ANY_FILE));
+        distinct(functions.iter().map(|&(_, target)| target))
     }
 
     /// What a call through a table or a parenthesized field leads to, or one of a variable that

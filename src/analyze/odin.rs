@@ -117,17 +117,17 @@ impl<'a> ExtractCtx<'a> {
             | "union_declaration" => {
                 if let Some(name) = named_child_of_kind(node, "identifier") {
                     self.declare_type(name);
-                    if node.kind() == "struct_declaration" {
+                    if node.kind() == "struct_declaration" && self.fn_ranges.is_empty() {
                         self.record_fields(node, name);
                     }
                 }
             }
             "struct" | "map" => self.record_literal(node),
-            "for_statement" => self.record_loop(node),
-            "block" | "if_statement" | "switch_statement" | "switch_case" => {
-                self.block_ends.retain(|&end| end > node.start_byte());
-                self.block_ends.push(node.end_byte());
+            "for_statement" => {
+                self.enter_block(node);
+                self.record_loop(node);
             }
+            "block" | "if_statement" | "switch_statement" | "switch_case" => self.enter_block(node),
             // `#+private` and `#+private file` hide everything the file declares.
             "build_tag" if text(node, self.source).starts_with("#+private") => {
                 self.private_tag =
@@ -411,17 +411,17 @@ impl<'a> ExtractCtx<'a> {
         (name.kind() == "identifier").then(|| text(name, self.source))
     }
 
+    fn enter_block(&mut self, node: Node<'a>) {
+        self.block_ends.retain(|&end| end > node.start_byte());
+        self.block_ends.push(node.end_byte());
+    }
+
     fn record_fields(&mut self, node: Node<'a>, name: Node<'a>) {
         let fields = parts(node).filter(|f| f.kind() == "field").flat_map(parts);
         let fields = fields.filter(|n| n.kind() == "identifier");
         let fields = fields.map(|n| text(n, self.source).to_string()).collect();
         let name = text(name, self.source).to_string();
-        // A type inside a procedure does not replace the package's.
-        if self.fn_ranges.is_empty() {
-            self.out.type_fields.insert(name, fields);
-        } else {
-            self.out.type_fields.entry(name).or_insert(fields);
-        }
+        self.out.type_fields.insert(name, fields);
     }
 
     /// `c.run = f`, `TABLE[key] = f`, `run := c.run`, and the literals that are given a name.

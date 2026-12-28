@@ -749,9 +749,8 @@ pub fn resolve_graph(
     for (file_idx, found) in stored_by_file.into_iter().enumerate() {
         let places = functions.of_mut(files[file_idx].language.family());
         for (slot, target) in found {
-            let is_table = matches!(slot, Slot::Element(_));
-            let from = if is_table { file_idx } else { 0 };
-            places.entry(slot).or_default().push((from, target));
+            let functions = places.entry(slot).or_default();
+            functions.extend([(file_idx, target), (ANY_FILE, target)]);
         }
     }
     let places = functions.0.iter_mut().flat_map(HashMap::values_mut);
