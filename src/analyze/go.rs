@@ -1,8 +1,10 @@
 use crate::analyze::{
     define_type, inner_children, name_of, named_child_of_kind, named_children, node_text, qualify,
-    strip_quotes, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    strip_quotes, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawHeld,
+    RawImport, Slot,
 };
 use crate::schema::{Language, SymbolKind};
+use rustc_hash::FxHashMap as HashMap;
 use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct GoExtractor;
@@ -12,6 +14,16 @@ const PRIMITIVE_TYPES: [&str; 21] = [
     "bool", "byte", "complex64", "complex128", "error", "float32", "float64", "int", "int8",
     "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64",
     "uintptr", "any",
+];
+
+/// How many of the latest fields and tables that a variable was read from are known.
+const MAX_SLOTS: usize = 8;
+
+const TABLE_TYPES: [&str; 4] = [
+    "slice_type",
+    "array_type",
+    "implicit_length_array_type",
+    "map_type",
 ];
 
 /// `(receiver_var_name, receiver_type_name)` of a method declaration.
@@ -32,6 +44,10 @@ impl LanguageExtractor for GoExtractor {
             scopes: Vec::new(),
             recv_stack: Vec::new(),
             fn_ranges: Vec::new(),
+            block_ends: Vec::new(),
+            locals: HashMap::default(),
+            table_types: table_types(root, source),
+            literals: HashMap::default(),
         };
         while let Some(event) = ctx.stack.pop() {
             match event {
@@ -71,6 +87,25 @@ struct ExtractCtx<'a> {
     /// `func (s *Server) Run()` resolves directly to `Server.helper`.
     recv_stack: Vec<Option<Recv>>,
     fn_ranges: Vec<(usize, usize)>,
+    /// Where the blocks entered so far end. The ones that are over are dropped by `block_end`.
+    block_ends: Vec<usize>,
+    /// The parameters and variables around here by name, the innermost last.
+    locals: HashMap<&'a str, Vec<Local>>,
+    /// The slices, arrays and maps that the file declares as types: `type commands []Command`.
+    table_types: HashMap<&'a str, Node<'a>>,
+    /// What is known from the outside of the `{...}` literals not visited yet, by node id: the name
+    /// of the variable or field they are for, and their type.
+    literals: HashMap<usize, (&'a str, Option<Node<'a>>)>,
+}
+
+/// A parameter or variable, which hides the function of its name.
+struct Local {
+    /// The bytes in which the name means it: from after its declaration.
+    range: std::ops::Range<usize>,
+    /// The fields and tables it was read from.
+    slots: Vec<Slot>,
+    /// It may be a function literal, which has a definition of its own.
+    is_function: bool,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -94,6 +129,10 @@ impl<'a> ExtractCtx<'a> {
             fn_ranges: self.fn_ranges.len(),
         });
         self.fn_ranges.push((node.start_byte(), node.end_byte()));
+        self.block_ends.push(node.end_byte());
+        // The parameters in function types are none.
+        let lists = parts(node).filter(|part| part.kind() == "parameter_list");
+        lists.flat_map(parts).for_each(|p| self.declare_names(p));
         self.push_children(node);
     }
 
@@ -111,11 +150,51 @@ impl<'a> ExtractCtx<'a> {
             }
             "import_spec" => return self.record_import_spec(node),
             "function_declaration" | "method_declaration" => return self.handle_func_decl(node),
-            "short_var_declaration" | "var_spec" if self.handle_var_func_literal(node) => return,
+            "short_var_declaration" | "var_spec" | "assignment_statement" => {
+                if self.handle_assignment(node) {
+                    return;
+                }
+            }
             "func_literal" => return self.enter_fn(node),
             "type_spec" => self.record_type_spec(node),
             "call_expression" => self.record_call_expression(node),
             "type_conversion_expression" => self.record_generic_conversion_call(node),
+            // `[]struct{...}{{"exit", exit}}` finds its type by where that is.
+            "struct_type" => {
+                let (fields, _) = self.fields(node);
+                let place = node.start_byte().to_string();
+                self.out.type_fields.insert(place, fields);
+            }
+            "composite_literal" => {
+                let (name, _) = self.literals.remove(&node.id()).unwrap_or_default();
+                if let Some(body) = last_child(node) {
+                    self.literals.insert(body.id(), (name, node.child(0)));
+                }
+            }
+            "literal_value" => return self.handle_literal(node),
+            "const_spec" => self.declare_names(node),
+            "for_statement" => {
+                self.block_ends.push(node.end_byte());
+                self.record_range(node);
+            }
+            "type_switch_statement" => {
+                self.block_ends.push(node.end_byte());
+                if let Some(alias) = node.child_by_field_name("alias") {
+                    self.declare_names(alias);
+                }
+            }
+            "receive_statement" if node.child(1).is_some_and(|op| op.kind() == ":=") => {
+                node.child(0)
+                    .into_iter()
+                    .for_each(|list| self.declare_names(list));
+            }
+            "block"
+            | "if_statement"
+            | "expression_switch_statement"
+            | "expression_case"
+            | "type_case"
+            | "communication_case"
+            | "default_case" => self.block_ends.push(node.end_byte()),
             _ => {}
         }
         self.push_children(node);
@@ -160,26 +239,39 @@ impl<'a> ExtractCtx<'a> {
             define_type(&mut self.out.defined_types, "", name);
         }
 
-        // Embedded struct fields (`type Admin struct { Base; *Logger }`) so promoted methods resolve.
-        let Some(struct_type) = node
-            .child_by_field_name("type")
-            .filter(|t| t.kind() == "struct_type")
-        else {
+        let ty = node.child_by_field_name("type");
+        let Some(struct_type) = ty.filter(|t| t.kind() == "struct_type") else {
             return;
         };
-        let lists = named_children(struct_type)
-            .into_iter()
-            .filter(|c| c.kind() == "field_declaration_list");
-        let bases = lists
-            .flat_map(named_children)
-            .filter(|f| f.kind() == "field_declaration" && f.child_by_field_name("name").is_none())
-            .filter_map(|f| f.child_by_field_name("type"))
-            .filter_map(|t| go_type_name(t, self.source, true))
-            .filter(|base| base != name);
-        for base in bases {
-            let class_bases = self.out.class_bases.entry(name.to_string());
-            class_bases.or_default().push(base);
+        let (fields, mut bases) = self.fields(struct_type);
+        bases.retain(|base| base != name);
+        if !bases.is_empty() {
+            let known = self.out.class_bases.entry(name.to_string());
+            known.or_default().extend(bases);
         }
+        // Types inside functions are not known by their name.
+        if self.fn_ranges.is_empty() {
+            self.out.type_fields.insert(name.to_string(), fields);
+        }
+    }
+
+    /// The fields of a struct in order, and the types it embeds (`struct { Base; *Logger }`), so
+    /// promoted methods resolve.
+    fn fields(&self, struct_type: Node<'a>) -> (Vec<String>, Vec<String>) {
+        let (mut fields, mut bases) = (Vec::new(), Vec::new());
+        let list = named_child_of_kind(struct_type, "field_declaration_list");
+        for field in list.into_iter().flat_map(parts) {
+            let names = parts(field).filter(|part| part.kind() == "field_identifier");
+            let known = fields.len();
+            fields.extend(names.map(|n| text(n, self.source).to_string()));
+            let base = field.child_by_field_name("type");
+            let base = base.filter(|_| fields.len() == known);
+            if let Some(base) = base.and_then(|t| go_type_name(t, self.source, true)) {
+                fields.push(last_segment(&base).to_string());
+                bases.push(base);
+            }
+        }
+        (fields, bases)
     }
 
     fn handle_func_decl(&mut self, node: Node<'a>) {
@@ -216,17 +308,64 @@ impl<'a> ExtractCtx<'a> {
         self.recv_stack.push(recv);
     }
 
+    /// `c.run = f`, `table[key] = f`, `run, ok := table[key]`, and the literals that are given a
+    /// name. Returns whether the children were pushed.
+    fn handle_assignment(&mut self, node: Node<'a>) -> bool {
+        let (mut targets, mut values) = (Vec::new(), Vec::new());
+        for part in parts(node) {
+            match part.kind() {
+                "identifier" => targets.push(part),
+                "expression_list" if targets.is_empty() => targets.extend(parts(part)),
+                "expression_list" => values.extend(parts(part)),
+                _ => {}
+            }
+        }
+        let is_new = node.kind() != "assignment_statement";
+        if let ([name], [value], true) = (&targets[..], &values[..], is_new) {
+            if self.handle_var_func_literal(node, *name, *value) {
+                return true;
+            }
+        }
+        // One value for more names is `run, ok := table[key]`.
+        if values.len() != 1 && values.len() != targets.len() {
+            values.clear();
+        }
+        let mut values = values.into_iter();
+        for target in targets {
+            let value = values.next();
+            if is_new {
+                let is_function = value.is_some_and(|value| self.is_same_function(target, value));
+                self.declare(target, node.end_byte(), is_function);
+            }
+            let Some(value) = value else {
+                continue;
+            };
+            let name = self.place_name(target).unwrap_or_default();
+            if self.name_literal(value, name, None) {
+                continue;
+            }
+            if let Some(slot) = self.slot(target) {
+                let function = self.stored_function(value);
+                self.out.stored.extend(function.map(|f| (slot, f)));
+            } else if value.kind() == "identifier" {
+                let other = self.local(text(value, self.source), value.start_byte());
+                for slot in other.map_or(Vec::new(), |other| other.slots.clone()) {
+                    self.hold(target, slot, node.end_byte());
+                }
+            } else if let Some(slot) = self.slot(value) {
+                self.hold(target, slot, node.end_byte());
+            }
+        }
+        false
+    }
+
     /// Matches a single `f := func(...) { ... }` or `var f = func(...) { ... }`.
-    fn handle_var_func_literal(&mut self, node: Node<'a>) -> bool {
-        let (lhs, rhs) = if node.kind() == "short_var_declaration" {
-            ("left", "right")
-        } else {
-            ("name", "value")
-        };
-        let single = |field| node.child_by_field_name(field).and_then(single_expr);
-        let (Some(name_node), Some(val)) = (single(lhs), single(rhs)) else {
-            return false;
-        };
+    fn handle_var_func_literal(
+        &mut self,
+        node: Node<'a>,
+        name_node: Node<'a>,
+        val: Node<'a>,
+    ) -> bool {
         if name_node.kind() != "identifier" || val.kind() != "func_literal" {
             return false;
         }
@@ -236,101 +375,285 @@ impl<'a> ExtractCtx<'a> {
         }
         let container = self.current_recv().map(|(_, ty)| ty.clone());
         self.push_def(node, val, name, SymbolKind::Function, container);
+        self.declare(name_node, val.start_byte(), true);
         self.enter_fn(val);
         self.scopes.push(name.to_string());
         true
     }
 
     fn record_call_expression(&mut self, node: Node<'a>) {
-        let Some(func) = node.child_by_field_name("function").map(unwrap_go_callee) else {
-            return;
-        };
-        match func.kind() {
-            "identifier" => self.push_plain_call(node, func),
-            "selector_expression" => {
-                let Some(field) = func.child_by_field_name("field") else {
-                    return;
-                };
-                let name = text(field, self.source);
-                let qualifier = func
-                    .child_by_field_name("operand")
-                    .and_then(|o| extract_go_qualifier(o, self.source));
-                let raw_target = format!("{}.{name}", qualifier.as_deref().unwrap_or(""));
-                // `s.helper()` on the current method's receiver variable resolves via `self`.
-                let receiver = self.current_recv().and_then(|(var, _)| var.as_deref());
-                let qualifier = match qualifier {
-                    Some(q) if receiver == Some(&q) => Some("self".into()),
-                    q => q,
-                };
-                self.push_call(node, field, qualifier, raw_target, true);
+        if let Some(callee) = node.child(0) {
+            let func = unwrap_go_callee(callee);
+            let is_indexed = callee.kind() == "index_expression";
+            let call = self.call(node, func);
+            self.push_call(call, is_indexed);
+            if func.kind() == "identifier" && !is_indexed {
+                self.record_held(node, func);
             }
-            _ => {}
         }
     }
 
     /// In `tree-sitter-go`, single-argument generic calls (`pkg.Identity[int](42)`, `Fn[T](x)`)
     /// parse as `type_conversion_expression(type: generic_type(...), operand: ...)`.
     fn record_generic_conversion_call(&mut self, node: Node<'a>) {
-        let Some(generic) = node
-            .child_by_field_name("type")
-            .filter(|t| t.kind() == "generic_type")
-        else {
-            return;
-        };
-        let Some(inner) = generic
-            .child_by_field_name("type")
-            .or_else(|| generic.named_child(0))
-        else {
-            return;
-        };
-        match inner.kind() {
-            "type_identifier" | "identifier" => self.push_plain_call(node, inner),
-            "qualified_type" => {
-                let (Some(pkg), Some(name)) = (
-                    inner.child_by_field_name("package"),
-                    inner.child_by_field_name("name"),
-                ) else {
-                    return;
-                };
-                let pkg = text(pkg, self.source);
-                if !pkg.is_empty() {
-                    let raw_target = format!("{pkg}.{}", text(name, self.source));
-                    self.push_call(node, name, Some(pkg.to_string()), raw_target, true);
-                }
-            }
-            _ => {}
+        let ty = node.child(0);
+        if let Some(generic) = ty.filter(|t| t.kind() == "generic_type") {
+            let call = self.call(node, unwrap_go_callee(generic));
+            self.push_call(call, true);
         }
     }
 
-    /// Records a call to a bare function name, ignoring conversions to builtin types.
-    fn push_plain_call(&mut self, call: Node<'a>, ident: Node<'a>) {
-        let name = text(ident, self.source);
-        if !PRIMITIVE_TYPES.contains(&name) {
-            self.push_call(call, ident, None, name.to_string(), false);
-        }
+    /// `indexed` calls are recorded twice: `table[key](x)` looks the same as `f[int](x)`. The
+    /// resolver drops the first one if no function is stored in a table of that name.
+    fn push_call(&mut self, call: Option<RawCall>, indexed: bool) {
+        let table = call.clone().filter(|_| indexed).map(|mut call| {
+            call.slot = Some(Box::new(Slot::Element(call.callee_name.clone())));
+            call
+        });
+        self.out.calls.extend(table);
+        self.out.calls.extend(call);
     }
 
-    /// `name_node` is the callee's name: it gives both `callee_name` and the call position.
-    fn push_call(
-        &mut self,
-        call: Node<'a>,
-        name_node: Node<'a>,
-        qualifier: Option<String>,
-        raw_target: String,
-        is_method_call: bool,
-    ) {
-        let callee_name = text(name_node, self.source);
-        if callee_name.is_empty() {
-            return;
+    /// The call `node` of `func`, which is `f`, `x.f` or, as a type, `pkg.f`.
+    fn call(&self, node: Node<'a>, func: Node<'a>) -> Option<RawCall> {
+        let (name_node, operand) = match func.kind() {
+            "identifier" | "type_identifier" => (func, None),
+            "selector_expression" | "qualified_type" => (last_child(func)?, func.child(0)),
+            _ => return None,
+        };
+        let name = text(name_node, self.source);
+        let is_method_call = name_node.id() != func.id();
+        // `string(x)` is a conversion to a builtin type.
+        if name.is_empty() || (!is_method_call && PRIMITIVE_TYPES.contains(&name)) {
+            return None;
         }
-        self.out.calls.push(RawCall::new(
+        let qualifier = operand.and_then(|o| extract_go_qualifier(o, self.source));
+        let raw_target = match is_method_call {
+            true => format!("{}.{name}", qualifier.as_deref().unwrap_or("")),
+            false => name.to_string(),
+        };
+        // `s.helper()` on the current method's receiver variable resolves via `self`.
+        let receiver = self.current_recv().and_then(|(var, _)| var.as_deref());
+        let qualifier = match qualifier {
+            Some(q) if receiver == Some(&q) => Some("self".into()),
+            q => q,
+        };
+        Some(RawCall::new(
             name_node,
-            call.start_byte(),
-            callee_name.to_string(),
+            node.start_byte(),
+            name.to_string(),
             qualifier,
             raw_target,
             is_method_call,
-        ));
+        ))
+    }
+
+    /// Where the innermost block around `at` ends, if it is inside a function.
+    fn block_end(&mut self, at: usize) -> Option<usize> {
+        while self.block_ends.pop_if(|end| *end <= at).is_some() {}
+        self.block_ends.last().copied()
+    }
+
+    /// Notes the parameter or variable `name`, which can be used from `start` on. Those of the
+    /// package are not noted: they are no functions either way.
+    fn declare(&mut self, name: Node<'a>, start: usize, is_function: bool) {
+        if let Some(end) = self.block_end(name.start_byte()) {
+            let name = text(name, self.source);
+            self.local(name, start);
+            let same = self.locals.entry(name).or_default();
+            same.push(Local {
+                range: start..end,
+                slots: Vec::new(),
+                is_function,
+            });
+        }
+    }
+
+    /// Notes the names directly in `node`: a parameter, a constant or a list.
+    fn declare_names(&mut self, node: Node<'a>) {
+        let names = parts(node).filter(|part| part.kind() == "identifier");
+        names.for_each(|name| self.declare(name, name.end_byte(), false));
+    }
+
+    /// Whether `target := value` is `f := f` of a function.
+    fn is_same_function(&mut self, target: Node<'a>, value: Node<'a>) -> bool {
+        let name = text(value, self.source);
+        let local = self.local(name, value.start_byte());
+        local.is_none_or(|local| local.is_function) && name == text(target, self.source)
+    }
+
+    /// The local variable that `name` means at `at`. Forgets those that ended before.
+    fn local(&mut self, name: &str, at: usize) -> Option<&mut Local> {
+        let same = self.locals.get_mut(name)?;
+        while same.pop_if(|local| local.range.end <= at).is_some() {}
+        let mut same = same.iter_mut().rev();
+        same.find(|local| local.range.contains(&at))
+    }
+
+    /// Notes that the variable `name` is read from `slot`, as is known from `at` on.
+    fn hold(&mut self, name: Node<'a>, slot: Slot, at: usize) {
+        let name = text(name, self.source);
+        if let Some(local) = self.local(name, at) {
+            if !local.slots.contains(&slot) {
+                if local.slots.len() == MAX_SLOTS {
+                    local.slots.remove(0);
+                }
+                local.slots.push(slot);
+            }
+            return;
+        }
+        // A variable of the package.
+        self.locals.entry(name).or_default().push(Local {
+            range: at..usize::MAX,
+            slots: vec![slot],
+            is_function: false,
+        });
+    }
+
+    /// Records what the called variable holds: instead of the function of its name, or for a
+    /// variable of the package as further calls: it may be a function literal with that name.
+    fn record_held(&mut self, node: Node<'a>, func: Node<'a>) {
+        let (name, at) = (text(func, self.source), node.start_byte());
+        let Some(local) = self.local(name, at) else {
+            return;
+        };
+        let is_global = local.range.end == usize::MAX;
+        for slot in local.slots.clone() {
+            if is_global {
+                let call = self.call(node, func).map(|call| RawCall {
+                    slot: Some(Box::new(slot)),
+                    ..call
+                });
+                self.out.calls.extend(call);
+            } else {
+                let (name, range) = (name.to_string(), at..at + 1);
+                self.out.held.push(RawHeld { name, slot, range });
+            }
+        }
+    }
+
+    /// `c` for `a.b.c` and `a.b.c[key]`, and the name of a plain variable.
+    fn place_name(&self, node: Node<'a>) -> Option<&'a str> {
+        let place = unwrap_go_callee(node);
+        let name = match place.kind() {
+            "identifier" => place,
+            "selector_expression" => last_child(place)?,
+            _ => return None,
+        };
+        Some(text(name, self.source))
+    }
+
+    /// The field or table that the expression `node` reads: `c.run`, `table[key]`.
+    fn slot(&self, node: Node<'a>) -> Option<Slot> {
+        let slot = match node.kind() {
+            "selector_expression" => Slot::Field,
+            "index_expression" => Slot::Element,
+            _ => return None,
+        };
+        Some(slot(self.place_name(node)?.to_string()))
+    }
+
+    /// `for _, run := range table`: the second name is the element.
+    fn record_range(&mut self, node: Node<'a>) {
+        let Some(clause) = named_child_of_kind(node, "range_clause") else {
+            return;
+        };
+        let names = clause.child_by_field_name("left");
+        let names: Vec<_> = names.into_iter().flat_map(parts).collect();
+        for &name in &names {
+            self.declare(name, clause.end_byte(), false);
+        }
+        let table = clause.child_by_field_name("right");
+        let table = table.and_then(|table| self.place_name(table));
+        if let (Some(table), [_, element]) = (table, &names[..]) {
+            let table = Slot::Element(table.to_string());
+            self.hold(*element, table, clause.end_byte());
+        }
+    }
+
+    /// Whether `value` is a literal, `T{...}`, `&T{...}` or a bare `{...}` of type `elided`. If so,
+    /// it is noted to be for the variable or field `name`.
+    fn name_literal(&mut self, value: Node<'a>, name: &'a str, elided: Option<Node<'a>>) -> bool {
+        let literal = match value.kind() {
+            "unary_expression" => last_child(value).unwrap_or(value),
+            _ => value,
+        };
+        let is_literal = matches!(literal.kind(), "literal_value" | "composite_literal");
+        if is_literal {
+            self.literals.insert(literal.id(), (name, elided));
+        }
+        is_literal
+    }
+
+    /// The functions in the `{...}` of `Command{"exit", exit}`, `Command{run: exit}`,
+    /// `[]Command{{"exit", exit}}` and `map[string]func(){"exit": exit}`.
+    fn handle_literal(&mut self, node: Node<'a>) {
+        let (table, mut ty) = self.literals.remove(&node.id()).unwrap_or_default();
+        if let Some(pointer) = ty.filter(|ty| ty.kind() == "pointer_type") {
+            ty = pointer.named_child(0);
+        }
+        let named = ty.and_then(|ty| self.table_types.get(text(ty, self.source)));
+        let ty = named.copied().or(ty);
+        let kind = ty.map_or("", |ty| ty.kind());
+        let is_table = TABLE_TYPES.contains(&kind);
+        let element = ty.filter(|_| is_table).and_then(last_child);
+        // Generated tables are huge, so this goes straight to what is in the elements. Each of them
+        // has a node in it, but comments have none.
+        let items: Vec<_> = inner_children(node, &mut self.cursor).collect();
+        let base = self.stack.len();
+        for (at, item) in items.into_iter().enumerate() {
+            let (key, value) = match item.kind() {
+                "literal_element" => (None, item.child(0)),
+                "keyed_element" => {
+                    let mut parts = inner_children(item, &mut self.cursor);
+                    let mut part = || parts.next().and_then(|part| part.child(0));
+                    (part(), part())
+                }
+                _ => (None, Some(item)),
+            };
+            let is_inner = |n: &Node| n.child_count() > 0 && !n.kind().ends_with("string_literal");
+            self.stack.extend(key.filter(is_inner).map(Walk::Enter));
+            // Numbers have no children, and neither do most other values that are no names.
+            let Some(value) = value.filter(|v| is_inner(v) || v.kind() == "identifier") else {
+                continue;
+            };
+            self.stack.push(Walk::Enter(value));
+            let field = key
+                .filter(|key| !is_table && key.kind() == "identifier")
+                .map(|key| text(key, self.source));
+            let Some(function) = self.stored_function(value) else {
+                self.name_literal(value, field.unwrap_or(table), element);
+                continue;
+            };
+            let slot = match field {
+                Some(field) => Slot::Field(field.to_string()),
+                None if is_table || key.is_some() => Slot::Element(table.to_string()),
+                None => match (kind, ty) {
+                    ("struct_type", Some(ty)) => Slot::Position(ty.start_byte().to_string(), at),
+                    (_, Some(ty)) => {
+                        let name = go_type_name(ty, self.source, true).unwrap_or_default();
+                        Slot::Position(last_segment(&name).to_string(), at)
+                    }
+                    _ => continue,
+                },
+            };
+            self.out.stored.push((slot, function));
+        }
+        self.stack[base..].reverse();
+    }
+
+    /// What `value` names, `exit`, `s.exit` or `pkg.Exit`, as if it was called. The resolver finds
+    /// out whether it is a function.
+    fn stored_function(&mut self, value: Node<'a>) -> Option<RawCall> {
+        let is_name = matches!(value.kind(), "identifier" | "selector_expression");
+        if !is_name {
+            return None;
+        }
+        let local = self.local(text(value, self.source), value.start_byte());
+        if local.is_some_and(|local| !local.is_function) {
+            return None;
+        }
+        self.call(value, value)
     }
 
     /// `span_node` gives the def's position and signature start, `fn_node` its body and byte range.
@@ -361,13 +684,28 @@ impl<'a> ExtractCtx<'a> {
     }
 }
 
-/// The node itself, or the only element when it is an `expression_list`.
-fn single_expr(node: Node<'_>) -> Option<Node<'_>> {
-    if node.kind() != "expression_list" {
-        return Some(node);
-    }
-    node.named_child(0)
-        .filter(|_| node.named_child_count() == 1)
+fn table_types<'a>(root: Node<'a>, source: &'a str) -> HashMap<&'a str, Node<'a>> {
+    let types = named_children(root).into_iter();
+    let types = types.filter(|node| node.kind() == "type_declaration");
+    let types = types.flat_map(named_children).filter_map(|spec| {
+        let ty = last_child(spec).filter(|ty| TABLE_TYPES.contains(&ty.kind()))?;
+        Some((name_of(spec, source)?, ty))
+    });
+    types.collect()
+}
+
+/// `Command` for `pkg.Command`.
+fn last_segment(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+fn last_child(node: Node<'_>) -> Option<Node<'_>> {
+    node.child(node.child_count().checked_sub(1)?)
+}
+
+/// The named children of `node` without comments.
+fn parts(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    named_children(node).into_iter().filter(|n| !n.is_extra())
 }
 
 fn unwrap_go_callee(mut node: Node<'_>) -> Node<'_> {
@@ -399,7 +737,7 @@ fn extract_go_qualifier(root: Node<'_>, source: &str) -> Option<String> {
     for _ in 0..32 {
         match curr.kind() {
             "parenthesized_expression" => curr = curr.named_child(0)?,
-            "identifier" => {
+            "identifier" | "package_identifier" => {
                 segs.push(segment(curr)?);
                 break;
             }
@@ -469,6 +807,6 @@ fn default_go_import_name(path: &str) -> &str {
     }
 }
 
-fn is_go_exported(name: &str) -> bool {
+pub(crate) fn is_go_exported(name: &str) -> bool {
     name.chars().next().is_some_and(char::is_uppercase)
 }

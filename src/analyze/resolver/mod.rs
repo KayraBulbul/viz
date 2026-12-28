@@ -581,6 +581,7 @@ fn resolve_file_calls(
     let mut called: Vec<usize> = Vec::new();
     let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::default();
     let mut seen_external: HashMap<String, usize> = HashMap::default();
+    let mut found_at = None;
     for call in &file.calls {
         if call.slot.is_none() && ctx.is_odin_conversion(file, call) {
             continue;
@@ -593,6 +594,14 @@ fn resolve_file_calls(
         // `(c.long)(x)` and `f[int](x)` look the same as calls through a field or a table.
         if resolved.is_empty() && call.slot.is_some() {
             continue;
+        }
+        // Go records `table[key](x)` as both, the table first.
+        let place = Some((call.line, call.col));
+        if resolved.is_empty() && !known_external_import && found_at == place {
+            continue;
+        }
+        if call.slot.is_some() {
+            found_at = place;
         }
         let mut push = |callee_key: usize, callee_id: &str, confidence| {
             if seen_edges.insert((caller_key, callee_key, call.line, call.col)) {
@@ -702,6 +711,12 @@ pub fn resolve_graph(
         let types = file.type_fields.keys();
         types.map(move |ty| (file.language.family(), ty.as_str(), file_idx))
     }));
+    let go_files = files.iter().enumerate();
+    let go_files = go_files.filter(|(_, file)| file.language == Language::Go);
+    let by_go_field = name_index(go_files.flat_map(|(file_idx, file)| {
+        let fields = file.type_fields.values().flatten();
+        fields.map(move |field| (LanguageFamily::Go, field.as_str(), file_idx))
+    }));
     let stored = OnceLock::new();
     // One context per pool thread, so each thread's depth-0 memo cache lives across all its files.
     let make_ctx = || ResolverCtx {
@@ -737,6 +752,8 @@ pub fn resolve_graph(
         import_lookups: RefCell::default(),
         by_type_fields: &by_type_fields,
         fields_by_position: RefCell::default(),
+        by_go_field: &by_go_field,
+        go_visible_fields: RefCell::default(),
         stored: &stored,
     };
     let workers: Vec<Mutex<ResolverCtx>> = (0..rayon::current_num_threads().max(1))
@@ -755,8 +772,9 @@ pub fn resolve_graph(
     for (file_idx, found) in stored_by_file.into_iter().enumerate() {
         let places = functions.of_mut(files[file_idx].language.family());
         for (slot, target) in found {
+            let shared = worker().shared_key(file_idx, &slot);
             let functions = places.entry(slot).or_default();
-            functions.extend([(file_idx, target), (ANY_FILE, target)]);
+            functions.extend([(file_idx, target), (shared, target)]);
         }
     }
     let places = functions.0.iter_mut().flat_map(HashMap::values_mut);
@@ -800,7 +818,15 @@ pub fn resolve_graph(
         entry_points.push(nodes[idx].id.clone());
     }
     nodes.extend(external_nodes.into_values());
-    forget((defs, paths, enclosing, rust_memos, by_type_fields, stored));
+    forget((
+        defs,
+        paths,
+        enclosing,
+        rust_memos,
+        by_type_fields,
+        by_go_field,
+        stored,
+    ));
     (nodes, edges, entry_points)
 }
 
@@ -898,6 +924,10 @@ struct ResolverCtx<'a> {
     by_type_fields: &'a NameIndex<'a>,
     /// Memoizes what the field at a position of a type is called.
     fields_by_position: RefCell<HashMap<(LanguageFamily, String, usize), Vec<Slot>>>,
+    /// Files by the names of the struct fields they declare.
+    by_go_field: &'a NameIndex<'a>,
+    /// Memoizes whether a Go file may see a struct with a field of that name.
+    go_visible_fields: RefCell<HashMap<(usize, String), bool>>,
     /// Empty while the functions that belong in it are being resolved.
     stored: &'a OnceLock<StoredFunctions>,
 }

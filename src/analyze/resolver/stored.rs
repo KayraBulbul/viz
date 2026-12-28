@@ -6,11 +6,11 @@ use super::*;
 const MAX_STORED_TARGETS: usize = 64;
 
 /// The functions kept in each field and table of the project, whatever object or type it belongs
-/// to: `(file that puts it there, function)` in order, and once more for `ANY_FILE`.
+/// to: `(file that puts it there, function)` in order, and once more for the `shared_key`.
 pub(super) type StoredFunctions = ByFamily<HashMap<Slot, Vec<(usize, usize)>>>;
 
 /// Comes after every file index.
-pub(super) const ANY_FILE: usize = usize::MAX;
+const ANY_FILE: usize = usize::MAX;
 
 impl ResolverCtx<'_> {
     /// Where file `file_idx` stores which functions.
@@ -73,6 +73,16 @@ impl ResolverCtx<'_> {
         slots.clone()
     }
 
+    /// Under what the functions in `slot` are found from other files than `file_idx`: all of them,
+    /// or in Go only those of its package if the name is private.
+    pub(super) fn shared_key(&self, file_idx: usize, slot: &Slot) -> usize {
+        let package = match slot {
+            Slot::Field(name) | Slot::Element(name) => self.go_private_package(file_idx, name),
+            Slot::Position(..) => None,
+        };
+        package.map_or(ANY_FILE, |package| ANY_FILE - 1 - package)
+    }
+
     /// The functions that `slot` may hold. A table is looked for in this file first.
     fn functions_in(&self, site: &CallSite, slot: &Slot) -> Vec<usize> {
         let stored = self.stored.get().and_then(|s| s.of(site.family).get(slot));
@@ -84,7 +94,10 @@ impl ResolverCtx<'_> {
         };
         let is_table = matches!(slot, Slot::Element(_));
         let own = Some(from(site.file_idx)).filter(|own| is_table && !own.is_empty());
-        let functions = own.unwrap_or_else(|| from(ANY_FILE));
+        let functions = own.unwrap_or_else(|| from(self.shared_key(site.file_idx, slot)));
+        if functions.is_empty() || !self.go_may_use(site, slot) {
+            return Vec::new();
+        }
         distinct(functions.iter().map(|&(_, target)| target))
     }
 

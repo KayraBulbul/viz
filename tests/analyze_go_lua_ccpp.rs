@@ -1349,6 +1349,330 @@ func main() { cmd.Execute() }
     assert_eq!(graph.entry_points, [main.id.clone(), module.id.clone()]);
 }
 
+/// Writes the files of a Go module called `example.com/app` and scans it.
+fn scan_go(files: &[(&str, &str)]) -> Graph {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(dir.path().join("go.mod"), "module example.com/app\n").expect("write go.mod");
+    for (name, source) in files {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        fs::write(path, source).expect("write file");
+    }
+    scan_no_cache(&dir)
+}
+
+/// The project functions that `caller` calls: exact ones, and guesses as `~name`.
+fn go_callees(graph: &Graph, file: &str, caller: &str) -> Vec<String> {
+    let caller = &find_node(graph, file, caller).id;
+    let edges = graph.edges.iter().filter(|e| e.caller_id == *caller);
+    let edges = edges.filter(|e| e.confidence != Confidence::External);
+    edges
+        .map(|e| {
+            let callee = graph.nodes.iter().find(|n| n.id == e.callee_id);
+            let name = &callee.expect("callee").qualified_name;
+            match e.confidence {
+                Confidence::Exact => name.clone(),
+                _ => format!("~{name}"),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn go_calls_through_struct_fields_lead_to_the_functions_stored_in_them() {
+    let graph = scan_go(&[
+        (
+            "main.go",
+            r#"package main
+
+import "example.com/app/cmds"
+
+var builtins = []Command{
+	{"echo", echo}, // the first
+	{"exit", cmds.Exit},
+	{name: "type", run: typeOf},
+}
+var pointers = map[string]*Command{"help": {"help", help}, "cd": &Command{run: cd}}
+var embedded = Embedded{Shell{}, name}
+var other = Other{run: unrelated}
+
+func main() {
+	for _, command := range builtins {
+		command.run()
+	}
+	if command, ok := pointers["help"]; ok {
+		command.run()
+	}
+}
+
+func (s *Shell) assigned() {
+	h := &Hooks{}
+	h.OnExit = s.exit
+	(h.OnExit)()
+	start := h.OnExit
+	start()
+	cmds.Exit()
+}
+
+func locals(echo func()) {
+	type Command struct{ last func() }
+	x := Late{echo}
+	x.late()
+	embedded.after()
+}
+
+func echo()      {}
+func typeOf()    {}
+func help()      {}
+func cd()        {}
+func unrelated() {}
+func name()      {}
+"#,
+        ),
+        (
+            "command.go",
+            r#"package main
+
+type Command struct {
+	name string
+	run  func()
+}
+type Hooks struct{ OnStart, OnExit func() }
+type Late struct{ late func() }
+type Shell struct{}
+type Embedded struct {
+	Shell
+	after func()
+}
+
+func (s *Shell) exit() {}
+
+func TestShell(t *testing.T) { t.Run("", nil) }
+"#,
+        ),
+        (
+            "cmds/cmds.go",
+            r#"package cmds
+
+type Runner struct {
+	Run func()
+	run func()
+}
+
+var runner = Runner{Exit, private}
+
+func Exit()    { runner.run() }
+func private() {}
+"#,
+        ),
+    ]);
+    let from = |caller| go_callees(&graph, "main.go", caller);
+    let run = ["~Exit", "~cd", "~echo", "~help", "~typeOf", "~unrelated"];
+    assert_eq!(from("main"), [run, run].concat());
+    // `cmds.Exit` is known, whatever is stored in a field `Exit`.
+    assert_eq!(
+        from("Shell.assigned"),
+        ["~Shell.exit", "~Shell.exit", "Exit"]
+    );
+    assert_eq!(from("locals"), ["~name"]);
+    // This package has no field `Run`, and a lowercase one belongs to its package.
+    assert_eq!(go_callees(&graph, "command.go", "TestShell"), [""; 0]);
+    assert_eq!(go_callees(&graph, "cmds/cmds.go", "Exit"), ["~private"]);
+}
+
+#[test]
+fn go_stored_functions_follow_scopes_named_tables_and_imports() {
+    let graph = scan_go(&[
+        (
+            "main.go",
+            r#"package main
+
+import "slices"
+
+type commands []command
+type fns []func()
+
+var tbl = commands{{name: "y", run: a}, {"z", b}}
+var fs = fns{c}
+var Sort = []func(){a}
+
+func named() {
+	tbl[0].run()
+	fs[0]()
+}
+
+func param(x command) {
+	run := x.run
+	func(run func()) { run() }(nil)
+	for _, run := range fs {
+		run()
+	}
+	run()
+}
+
+func scopes(x command) {
+	run := x.run
+	{
+		run := func() {}
+		run()
+	}
+}
+
+func values(xs []int) {
+	slices.Sort[[]int](xs)
+	c := config{exit: c}
+	c.exit()
+}
+
+func (s *server) start() {
+	o := opts{cb: s.onDone}
+	o.cb()
+}
+
+var now = func() {}
+
+func replaced(x command) {
+	run := func() {}
+	if x.name != "" {
+		run = x.run
+	}
+	run()
+}
+
+func setNow(x command) {
+	now = x.run
+	now()
+}
+
+func copied(x command) {
+	run := x.run
+	var cb func(run int)
+	run()
+	{
+		run := run
+		run()
+	}
+}
+
+func a() {}
+func b() {}
+func c() {}
+"#,
+        ),
+        (
+            "types.go",
+            r#"package main
+
+type command struct {
+	name string
+	run  func()
+}
+type config struct{ exit func() }
+type opts struct{ cb func() }
+type server struct{ onDone func() }
+type other struct{}
+
+var more = Elsewhere{{exit: b}}
+
+func (o *other) onDone() {}
+"#,
+        ),
+    ]);
+    let from = |caller| go_callees(&graph, "main.go", caller);
+    assert_eq!(from("named"), ["~a", "~b", "~c"]);
+    assert_eq!(from("param"), ["~c", "~a", "~b"]);
+    assert_eq!(from("scopes"), ["scopes.run"]);
+    // `config{exit: c}` means the function `c`: the variable is only there after it.
+    assert_eq!(from("values"), ["~b", "~c"]);
+    // `s.onDone` is a field, not the method of another type.
+    assert_eq!(from("server.start"), [""; 0]);
+    // A closure that is replaced sometimes is still called.
+    assert_eq!(from("replaced"), ["~a", "~b", "replaced.run"]);
+    assert_eq!(from("setNow"), ["~a", "~b", "now"]);
+    // The parameter in the type of `cb` is no variable.
+    assert_eq!(from("copied"), ["~a", "~b", "~a", "~b"]);
+}
+
+#[test]
+fn go_calls_through_tables_and_variables_lead_to_the_functions_stored_in_them() {
+    let graph = scan_go(&[
+        (
+            "main.go",
+            r#"package main
+
+import "example.com/app/lib"
+
+var table = map[string]func(int){"a": a, /* last */ "b": b}
+
+type server struct{ handlers map[string]func(int) }
+
+func indexed(key string, s *server) {
+	table["a"](1)
+	table[key](1)
+	s.handlers["c"] = c
+	s.handlers[key](1)
+}
+
+func checked(key string) {
+	if f, ok := table[key]; ok {
+		f(1)
+	}
+	f(1)
+	var g func(int)
+	if key != "" {
+		g = table[key]
+	}
+	g(1)
+}
+
+func looped() {
+	list := []func(int){b, nil, c}
+	for i, f := range list {
+		f(i)
+	}
+	f(1)
+}
+
+func others(key string, hooks []func(int)) {
+	hooks[0](1)
+	Map[int](1)
+	Map[int, string](1, "x")
+	(lib.Number)(1)
+	x, y := lib.Two(), table[key]
+	x(1)
+	y(1)
+}
+
+func Map[T any](x ...any) {}
+func a(x int) {}
+func b(x int) {}
+func c(x int) {}
+func f(x int) {}
+"#,
+        ),
+        (
+            "lib/lib.go",
+            r#"package lib
+
+type Number int
+
+var hooks = []func(int){wrong}
+
+func Two() func(int) { return nil }
+func wrong(x int) {}
+"#,
+        ),
+    ]);
+    let from = |caller| go_callees(&graph, "main.go", caller);
+    assert_eq!(from("indexed"), ["~a", "~b", "~a", "~b", "~c"]);
+    assert!(graph.nodes.iter().all(|node| node.id != "ext::table"));
+    // Outside the `if` and the loop, `f` is the function again.
+    assert_eq!(from("checked"), ["~a", "~b", "f", "~a", "~b"]);
+    assert_eq!(from("looped"), ["~b", "~c", "f"]);
+    // The `hooks` of another package are others.
+    assert_eq!(from("others"), ["Map", "Map", "Two", "~a", "~b"]);
+}
+
 #[test]
 fn cpp_qualified_call_written_with_spaces_resolves() {
     let dir = TempDir::new().expect("temp dir");
