@@ -2315,3 +2315,194 @@ function screen:own() self:gsub() end
         ]
     );
 }
+
+#[test]
+fn lua_calls_through_fields_lead_to_the_functions_stored_in_them() {
+    let files = [
+        (
+            "main.lua",
+            r#"local cmds = require("cmds")
+local function echo() end
+local function run() end
+local function unrelated() end
+local commands = {
+  { name = "echo", run = echo }, -- the first
+  { name = "exit", run = cmds.exit },
+}
+local M = { other = unrelated }
+M.run = run
+function M.main(line)
+  for _, command in ipairs(commands) do
+    command.run(line)
+    command:run()
+    local go = command and command.run or echo
+    go(line)
+  end
+  commands[1].run()
+  M.run()
+  vim.fn.run()
+  line:other()
+  line:format()
+end
+function M.set(command)
+  command.stop = run
+  command.format = echo
+  command.stop()
+  command.start()
+end
+return M
+"#,
+        ),
+        (
+            "cmds.lua",
+            "local M = {}\nfunction M.exit() end\nreturn M\n",
+        ),
+    ];
+    let stored = [
+        heuristic("cmds.lua::M.exit:2"),
+        heuristic("main.lua::echo:2"),
+    ];
+    let mut expected = vec![external("ipairs")];
+    expected.extend(stored.iter().cycle().take(8).cloned());
+    expected.extend([
+        // What a module exports is not a field of anything else.
+        exact("main.lua::run:3"),
+        external("vim.fn.run"),
+        external(".other"),
+        // Mostly a string.
+        external(".format"),
+        heuristic("main.lua::run:3"),
+        external(".start"),
+    ]);
+    assert_eq!(lua_callees(&files, "main.lua"), expected);
+}
+
+#[test]
+fn lua_calls_through_tables_lead_to_the_functions_stored_in_them() {
+    let source = r#"local function exit() end
+local function echo() end
+local function run() end
+local commands = { exit = exit, ["echo"] = echo }
+local late = {}
+late.stop = function() end
+function late.start() end
+return function(name)
+  commands[name](1)
+  local f = commands[name]
+  if f then f(1) end
+  for _, --[[ each ]] g in pairs(commands) do g() end
+  late[name]()
+  local set = {}
+  set[name] = run
+  set[name]()
+  do
+    local run = commands[name]
+    run()
+  end
+  run()
+  local cb = name.cb
+  cb = function() end
+  cb()
+  g()
+  vim.fn[name]()
+  commands["echo"]()
+  local echo = name.echo or echo
+  echo()
+end
+"#;
+    let commands = [heuristic("main.lua::echo:2"), heuristic("main.lua::exit:1")];
+    let mut expected = [commands.clone(), commands.clone()].concat();
+    expected.push(external("pairs"));
+    expected.extend(commands.clone());
+    expected.extend([
+        heuristic("main.lua::late.start:7"),
+        heuristic("main.lua::late.stop:6"),
+        heuristic("main.lua::run:3"),
+    ]);
+    expected.extend(commands);
+    expected.extend([
+        // `run` and `g` only mean the element inside their blocks.
+        exact("main.lua::run:3"),
+        exact("main.lua::cb:23"),
+        external("g"),
+        // A constant key names one of them, and a variable may default to what it hides.
+        exact("main.lua::echo:2"),
+        exact("main.lua::echo:2"),
+    ]);
+    assert_eq!(lua_callees(&[("main.lua", source)], "main.lua"), expected);
+}
+
+#[test]
+fn lua_stored_functions_keep_to_the_names_and_values_that_hold_them() {
+    let main = r#"local function echo() end
+local fn = { echo = echo }
+local key = "x"
+return function(obj, name)
+  local map = { [key] = echo, ["quoted"] = echo }
+  obj.key()
+  obj.quoted()
+  local cb = name.quoted
+  cb = require("t").f
+  cb()
+  local ok, m = false, name.quoted
+  ok, m = pcall(require, "t")
+  m.f()
+  local g = name.quoted
+  obj, name[g()] = (function() local function g() end g() end)(), 1
+  g()
+  local cmd = fn[name]
+  cmd.meta = {}
+  cmd()
+  obj, name[cmd()] = cmd(), 1
+  for _, f in pairs(vim.fn) do f() end
+  local t = require("t")
+  t.f = wrap(t.f)
+  local command = { run = t.f }
+  t.f()
+end
+"#;
+    let files = [
+        ("main.lua", main),
+        ("t.lua", "local M = {}\nfunction M.f() end\nreturn M\n"),
+    ];
+    let echo = heuristic("main.lua::echo:1");
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            external(".key"),
+            echo.clone(),
+            heuristic("t.lua::M.f:2"),
+            heuristic("t.lua::M.f:2"),
+            echo.clone(),
+            exact("main.lua::g:15"),
+            echo.clone(),
+            echo.clone(),
+            echo.clone(),
+            echo,
+            external("pairs"),
+            external("f"),
+            external("wrap"),
+            heuristic("t.lua::M.f:2"),
+        ]
+    );
+}
+
+#[test]
+fn lua_stored_functions_do_not_stand_in_for_too_many_methods() {
+    let mut classes = String::new();
+    for i in 0..9 {
+        classes += &format!("local C{i} = {{}}\nfunction C{i}:new() end\n");
+    }
+    let main = r#"local function make() end
+return function(x)
+  x.factory = { new = make, build = make }
+  x:new()
+  x:build()
+end
+"#;
+    let files = [("classes.lua", classes.as_str()), ("main.lua", main)];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [external(".new"), heuristic("main.lua::make:1")]
+    );
+}

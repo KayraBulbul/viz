@@ -1,12 +1,28 @@
 use crate::analyze::odin::FILE_PRIVATE;
 use crate::analyze::{
     define_type, inner_children, named_child_of_kind, named_children, node_text, path_heads,
-    qualify, strip_quotes, text, ExtractedFile, LanguageExtractor, RawCall, RawDef, RawImport,
-    MAX_QUALIFIED_SCOPES,
+    qualify, strip_quotes, text, ExtractedFile, LanguageExtractor, RawCall, RawDef, RawHeld,
+    RawImport, Slot, MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use tree_sitter::{Node, Tree, TreeCursor};
+
+/// Lua and Neovim standard library tables, sorted.
+#[rustfmt::skip]
+pub(crate) const LUA_GLOBALS: &[&str] = &[
+    "_G", "bit", "bit32", "coroutine", "debug", "ffi", "io", "jit", "math", "os", "package",
+    "string", "table", "utf8", "vim",
+];
+
+/// The `string` library, sorted. Every Lua string has these as methods, and strings are by far
+/// their most common receiver, so when the `x` of `x:gsub()` is unknown the name says nothing
+/// about which project function is meant.
+#[rustfmt::skip]
+pub(crate) const LUA_STRING_METHODS: &[&str] = &[
+    "byte", "char", "dump", "find", "format", "gmatch", "gsub", "len", "lower", "match", "pack",
+    "packsize", "rep", "reverse", "sub", "unpack", "upper",
+];
 
 pub struct LuaExtractor;
 
@@ -31,6 +47,8 @@ impl LanguageExtractor for LuaExtractor {
             followable: HashSet::default(),
             opaque: HashMap::default(),
             factory: None,
+            tables: HashMap::default(),
+            held: HashMap::default(),
         };
         while let Some(event) = ctx.stack.pop() {
             match event {
@@ -61,6 +79,7 @@ impl LanguageExtractor for LuaExtractor {
             }
         }
         ctx.mark_uncertain();
+        ctx.hold_called();
         ctx.out
     }
 }
@@ -109,6 +128,12 @@ struct ExtractCtx<'a> {
     opaque: HashMap<(usize, String), bool>,
     /// Start of the function the file returns, whose own `return` is what `require("x")()` gives.
     factory: Option<usize>,
+    /// The name of the variable or field that each table constructor not visited yet is for, by
+    /// node id.
+    tables: HashMap<usize, &'a str>,
+    /// Where the bindings that hold what was read from a field or a table got it. `None` for those
+    /// that also hold something known, which calls are resolved to instead.
+    held: HashMap<usize, Option<Slot>>,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -142,6 +167,9 @@ impl<'a> ExtractCtx<'a> {
 
     fn set_opaque(&mut self, binding: usize, path: &str, is_unknown: bool) {
         *self.opaque.entry((binding, path.to_string())).or_default() |= is_unknown;
+        if !is_unknown && !path.contains('.') {
+            self.held.insert(binding, None);
+        }
     }
 
     /// Declares a parameter or loop variable, or, not `is_unknown`, a function.
@@ -185,7 +213,8 @@ impl<'a> ExtractCtx<'a> {
             let alias = imp.imported_name.as_deref().filter(|_| is_alias);
             imp.uncertain |= alias.is_some_and(|path| is_unknown(&self.opaque, imp.target, path));
         }
-        for call in &mut self.out.calls {
+        let stored = self.out.stored.iter_mut().map(|(_, function)| function);
+        for call in self.out.calls.iter_mut().chain(stored) {
             let table = call.qualifier.as_ref();
             if let Some(table) = table.filter(|_| self.followable.contains(&call.binding)) {
                 let path = format!("{table}.{}", call.callee_name);
@@ -219,6 +248,7 @@ impl<'a> ExtractCtx<'a> {
             self.field_owners
                 .insert(field.id(), (owner.clone(), binding));
         }
+        self.record_table(table, !owner.contains('.'));
         self.open_frame();
         self.scopes.push(scope);
         self.push_children(table);
@@ -232,10 +262,15 @@ impl<'a> ExtractCtx<'a> {
             "return_statement" if self.handle_return_statement(node) => return,
             "variable_declaration" if is_local(node) => return self.handle_locals(node),
             "block" | "for_statement" => self.open_frame(),
+            "table_constructor" => self.record_table(node, false),
             "for_generic_clause" | "for_numeric_clause" => {
-                for var in variables(node) {
+                let table = self.looped_table(node);
+                for (i, var) in variables(node).into_iter().enumerate() {
                     let (name, binding) = (text(var, self.source), self.new_binding());
                     self.set_opaque(binding, name, true);
+                    if let (1, Some(table)) = (i, table) {
+                        self.held.insert(binding, Some(Slot::Element(table.into())));
+                    }
                     self.stack.push(Walk::Declare(name, binding));
                 }
             }
@@ -397,11 +432,19 @@ impl<'a> ExtractCtx<'a> {
         declares: Option<usize>,
     ) -> bool {
         let val = unwrap_lua_expr(raw_val);
+        self.record_stored(var, val);
 
         // `local mod = require("a.b")`, `local fn = require("a.b").fn` or `local fn = mod.fn`
         if var.kind() == "identifier" {
             if let Some(done) = self.record_binding(text(var, self.source), val, declares) {
                 return done;
+            }
+            // `local f = opts.f or f` is mostly still the `f` that is known.
+            let default = val.child_by_field_name("right");
+            let is_own = default.is_some_and(|f| text(f, self.source) == text(var, self.source));
+            if let Some(slot) = self.slot(val).filter(|_| !is_own) {
+                let binding = declares.unwrap_or_else(|| self.binding(text(var, self.source)));
+                self.held.entry(binding).or_insert(Some(slot));
             }
         }
 
@@ -596,6 +639,9 @@ impl<'a> ExtractCtx<'a> {
             Some(path) if source_hint.is_empty() => self.binding(path),
             _ => 0,
         };
+        if !local_name.contains('.') {
+            self.held.insert(binding, None);
+        }
         self.out.imports.push(RawImport {
             local_name: local_name.to_string(),
             imported_name: imported_name.map(str::to_string),
@@ -615,24 +661,34 @@ impl<'a> ExtractCtx<'a> {
         let Some(func) = node.child_by_field_name("name").map(unwrap_lua_expr) else {
             return;
         };
+        // The table may already have, or inherit, what this file defines on it later.
+        let args = call_args(node, self.source, "setmetatable");
+        if let Some(table) = args.and_then(|args| args.named_child(0)) {
+            self.mark_opaque(table, None, None);
+        }
+        if let Some(call) = self.call(node, func) {
+            self.out.calls.push(call);
+        } else if let Some(slot) = self.slot(func) {
+            let (byte, name) = (node.start_byte(), String::new());
+            let call = RawCall::new(func, byte, name.clone(), None, name, false);
+            let slot = Some(Box::new(slot));
+            self.out.calls.push(RawCall { slot, ..call });
+        }
+    }
+
+    /// The call `node` of `func`, if that is a name or a field: `f`, `t.f`, `t:f`.
+    fn call(&mut self, node: Node<'a>, func: Node<'a>) -> Option<RawCall> {
         let (name_node, separator) = match func.kind() {
-            "identifier" => {
-                let name = text(func, self.source).to_string();
-                // The table may already have, or inherit, what this file defines on it later.
-                let args = call_args(node, self.source, "setmetatable");
-                if let Some(table) = args.and_then(|args| args.named_child(0)) {
-                    self.mark_opaque(table, None, None);
-                }
-                return self.push_call(node, func, None, name, false);
-            }
-            "dot_index_expression" => (func.child_by_field_name("field"), '.'),
-            "method_index_expression" => (func.child_by_field_name("method"), ':'),
-            _ => return,
+            "identifier" => (func, ""),
+            "dot_index_expression" => (func.child_by_field_name("field")?, "."),
+            "method_index_expression" => (func.child_by_field_name("method")?, ":"),
+            "bracket_index_expression" => (constant_key(func)?, "."),
+            _ => return None,
         };
-        let Some(name_node) = name_node else {
-            return;
-        };
-        let name = text(name_node, self.source);
+        let name = strip_lua_quotes(text(name_node, self.source));
+        if name.is_empty() {
+            return None;
+        }
         let table = func.child_by_field_name("table").map(unwrap_lua_expr);
         let (qualifier, raw_target) =
             if let Some(spec) = table.and_then(|t| extract_lua_require(t, self.source)) {
@@ -648,37 +704,138 @@ impl<'a> ExtractCtx<'a> {
                 let raw_target = format!("{}{separator}{name}", qualifier.as_deref().unwrap_or(""));
                 (qualifier, raw_target)
             };
-        self.push_call(node, name_node, qualifier, raw_target, true);
-    }
-
-    /// `name_node` is the callee's name: it gives both `callee_name` and the call position.
-    fn push_call(
-        &mut self,
-        call: Node<'a>,
-        name_node: Node<'a>,
-        qualifier: Option<String>,
-        raw_target: String,
-        is_method_call: bool,
-    ) {
-        let callee_name = text(name_node, self.source);
-        if callee_name.is_empty() {
-            return;
-        }
+        let is_method_call = !separator.is_empty();
         let binding = match qualifier.as_deref() {
             Some(inline) if inline.starts_with("__req__:") => self.binding_of(inline),
             Some(path) => self.binding(path),
             None if is_method_call => 0,
-            None => self.binding(callee_name),
+            None => self.binding(name),
         };
-        let call = RawCall::new(
-            name_node,
-            call.start_byte(),
-            callee_name.to_string(),
-            qualifier,
-            raw_target,
-            is_method_call,
-        );
-        self.out.calls.push(RawCall { binding, ..call });
+        let (byte, name) = (node.start_byte(), name.to_string());
+        let call = RawCall::new(name_node, byte, name, qualifier, raw_target, is_method_call);
+        Some(RawCall { binding, ..call })
+    }
+
+    /// The field or table that the expression `node` reads: `c.run`, `commands[name]`, or either
+    /// in `c and c.run or help`.
+    fn slot(&self, mut node: Node<'a>) -> Option<Slot> {
+        while node.kind() == "binary_expression" {
+            let operator = node.children(&mut node.walk()).find(|c| !c.is_named());
+            let read = match operator?.kind() {
+                "or" => "left",
+                "and" => "right",
+                _ => return None,
+            };
+            node = unwrap_lua_expr(node.child_by_field_name(read)?);
+        }
+        match node.kind() {
+            "dot_index_expression" => Some(Slot::Field(self.place_name(node)?.to_string())),
+            "bracket_index_expression" if constant_key(node).is_some() => {
+                let key = strip_lua_quotes(text(constant_key(node)?, self.source));
+                Some(Slot::Field(key.to_string()))
+            }
+            "bracket_index_expression" => self.element_of(node.child_by_field_name("table")?),
+            _ => None,
+        }
+    }
+
+    fn element_of(&self, table: Node<'a>) -> Option<Slot> {
+        let name = self.place_name(unwrap_lua_expr(table))?;
+        Some(Slot::Element(name.to_string()))
+    }
+
+    /// `c` for `a.b.c`, and the name of a plain variable. Nothing in the standard library.
+    fn place_name(&self, node: Node<'a>) -> Option<&'a str> {
+        if is_in_stdlib(&extract_lua_path(node, self.source).unwrap_or_default()) {
+            return None;
+        }
+        let name = match node.kind() {
+            "dot_index_expression" => node.child_by_field_name("field")?,
+            _ => node,
+        };
+        (name.kind() == "identifier").then(|| text(name, self.source))
+    }
+
+    /// `c.run = exit`, `commands[name] = exit`, and the tables that are given a name.
+    fn record_stored(&mut self, var: Node<'a>, val: Node<'a>) {
+        if val.kind() == "table_constructor" {
+            let name = self.place_name(var);
+            self.tables.extend(name.map(|name| (val.id(), name)));
+        } else if let Some(slot) = self.slot(var) {
+            // `M.get = fetch` exports a function of the module: `M` is not a command or the like.
+            let is_export = self.fn_ranges.is_empty();
+            let table = var.child_by_field_name("table");
+            let element = table.and_then(|table| self.element_of(table));
+            self.store([element, (!is_export).then_some(slot)], val);
+        }
+    }
+
+    /// The functions in a table constructor, `{ run = exit }` or `{ exit, echo }`.
+    fn record_table(&mut self, table: Node<'a>, is_export: bool) {
+        let element = self.tables.remove(&table.id());
+        let element = element.map(|name| Slot::Element(name.to_string()));
+        for field in named_children(table) {
+            let Some(val) = field.child_by_field_name("value").map(unwrap_lua_expr) else {
+                continue;
+            };
+            // Not the variable of `[key] = exit`.
+            let key = field.child_by_field_name("name");
+            let key = key.filter(|key| key.kind() == "string" || field.child(0) == Some(*key));
+            let key = key.map(|key| strip_lua_quotes(node_text(key, self.source)));
+            if val.kind() == "table_constructor" {
+                self.tables.extend(key.map(|key| (val.id(), key)));
+            } else {
+                let field = key.filter(|_| !is_export);
+                let field = field.map(|key| Slot::Field(key.to_string()));
+                self.store([element.clone(), field], val);
+            }
+        }
+    }
+
+    /// Records that `slots` hold `val` if that names something, `exit` or `m.exit`. The resolver
+    /// finds out whether it is a function.
+    fn store(&mut self, slots: [Option<Slot>; 2], val: Node<'a>) {
+        let Some(function) = self.call(val, val) else {
+            return;
+        };
+        // `x:format()` is mostly a call on a string.
+        let of_string = |field: &str| LUA_STRING_METHODS.binary_search(&field).is_ok();
+        for slot in slots.into_iter().flatten() {
+            if !matches!(&slot, Slot::Field(field) if of_string(field)) {
+                self.out.stored.push((slot, function.clone()));
+            }
+        }
+    }
+
+    /// The table that `for _, x in pairs(table)` or another iterator goes through.
+    fn looped_table(&self, clause: Node<'a>) -> Option<&'a str> {
+        let first = |list| named_children(list).into_iter().find(|n| !n.is_extra());
+        let iterator = first(named_child_of_kind(clause, "expression_list")?)?;
+        self.place_name(first(iterator.child_by_field_name("arguments")?)?)
+    }
+
+    /// Records the calls of variables that hold what was read from a field or a table.
+    fn hold_called(&mut self) {
+        // The binding that each name had in its last call, and where that is in `out.held`.
+        let mut last: HashMap<&str, (usize, usize)> = HashMap::default();
+        let calls = self.out.calls.iter();
+        let mut calls: Vec<&RawCall> = calls.filter(|c| c.raw_target == c.callee_name).collect();
+        calls.sort_unstable_by_key(|call| call.byte);
+        for call in calls {
+            let (name, held) = (&*call.callee_name, &mut self.out.held);
+            let range = call.byte..call.byte + 1;
+            match (last.get(name), self.held.get(&call.binding)) {
+                (Some(&(binding, at)), _) if binding == call.binding => {
+                    held[at].range.end = range.end;
+                }
+                (_, Some(Some(slot))) => {
+                    last.insert(name, (call.binding, held.len()));
+                    let (name, slot) = (name.to_string(), slot.clone());
+                    held.push(RawHeld { name, slot, range });
+                }
+                _ => _ = last.remove(name),
+            }
+        }
     }
 
     fn takes_self(&self, func: Node<'a>) -> bool {
@@ -699,6 +856,13 @@ impl<'a> ExtractCtx<'a> {
         is_exported: bool,
     ) {
         let qualified_name = qualify(&self.scopes, ".", name);
+        let owner = container.as_deref();
+        if let Some(owner) = owner.filter(|o| *o != "default" && !is_in_stdlib(o)) {
+            let table = owner.rsplit('.').next().unwrap_or(owner).to_string();
+            let (at, target) = (fn_node.start_byte(), format!("{owner}.{name}"));
+            let function = RawCall::new(fn_node, at, name.into(), container.clone(), target, true);
+            self.out.stored.push((Slot::Element(table), function));
+        }
 
         self.out.defs.push(RawDef {
             name: name.to_string(),
@@ -781,7 +945,7 @@ fn variables(node: Node<'_>) -> Vec<Node<'_>> {
         None if node.kind() == "for_numeric_clause" => node.named_child(0).into_iter().collect(),
         None => named_children(node),
     };
-    vars.retain(|var| var.kind() != "attribute");
+    vars.retain(|var| var.kind() != "attribute" && !var.is_extra());
     vars
 }
 
@@ -846,6 +1010,19 @@ fn strip_lua_quotes(raw: &str) -> &str {
         .strip_prefix("[[")
         .and_then(|s| s.strip_suffix("]]"));
     long.unwrap_or_else(|| strip_quotes(raw, &['"', '\'']))
+}
+
+/// The string `"b"` of `a["b"]`, which is `a.b`.
+fn constant_key(node: Node<'_>) -> Option<Node<'_>> {
+    let key = node.child_by_field_name("field")?;
+    (key.kind() == "string").then_some(key)
+}
+
+/// Whether the dotted `path` starts at a table of the standard library.
+fn is_in_stdlib(path: &str) -> bool {
+    LUA_GLOBALS
+        .binary_search(&path.split('.').next().unwrap_or(path))
+        .is_ok()
 }
 
 /// Whether `path` or a table on the way to it may hold a value from outside this file.

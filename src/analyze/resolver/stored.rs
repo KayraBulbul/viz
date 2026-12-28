@@ -120,6 +120,16 @@ impl ResolverCtx<'_> {
         site: &CallSite,
         mut hits: Vec<(usize, Confidence)>,
     ) -> Resolution {
+        // In Lua, when too many methods are called `f` to guess from, the few functions stored in
+        // such fields are not likelier.
+        let methods = self.named(site.family, &site.call.callee_name).iter();
+        let mut methods = methods.filter(|&&i| self.indexed[i].kind == SymbolKind::Method);
+        if site.family == LanguageFamily::Lua
+            && hits.is_empty()
+            && methods.nth(MAX_HEURISTIC_TARGETS).is_some()
+        {
+            return (hits, false);
+        }
         // In Rust `x.f()` only calls methods.
         if site.call.is_method_call && site.family != LanguageFamily::Rust {
             for i in self.functions_in(site, &Slot::Field(site.call.callee_name.clone())) {
