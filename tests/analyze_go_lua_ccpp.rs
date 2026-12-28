@@ -2830,3 +2830,237 @@ end
         [external(".new"), heuristic("main.lua::make:1")]
     );
 }
+
+#[test]
+fn c_calls_through_fields_and_tables_lead_to_the_functions_stored_in_them() {
+    let dir = TempDir::new().expect("temp dir");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).expect("write");
+    write(
+        "command.h",
+        "struct command { const char *name; /* what it does */ void (*run)(int), (*help)(int); };\n",
+    );
+    write(
+        "main.c",
+        r#"#include "command.h"
+typedef void (*Handler)(int);
+enum { LIMIT = 2 };
+int count = 1;
+static void cmd_exit(int x) {}
+static void cmd_echo(int x) {}
+static void cmd_type(int x) {}
+static void on_a(int x) {}
+static void on_b(int x) {}
+static void help(int x) {}
+static void run(int x) {}
+static void size(int x) {}
+static const struct command commands[] = {
+    // first
+    {"exit", /* why */ cmd_exit, help},
+    {"echo", (Handler)cmd_echo},
+    [LIMIT] = {.name = "type", .run = cmd_type},
+};
+static struct { int limit; Handler on; } hooks[] = {{count, on_a}, {LIMIT, on_b}};
+void (*handlers[])(int) = {on_a, count};
+
+int main(int argc, char **argv) {
+    const struct command *c = &commands[argc];
+    c->run(1);
+    (*c->run)(2);
+    c->help(3);
+    handlers[argc](4);
+    (*handlers[argc])(5);
+    hooks[0].on(6);
+    if (argc) {
+        void (*run)(int) = handlers[0];
+        run(7);
+        (*run)(8);
+    }
+    run(9);
+    (*argv)(10);
+}
+
+void init(struct command *c, int size) {
+    Handler g;
+    c->on_exit = on_b;
+    c->size = size;
+    g = c->on_exit;
+    g(1);
+    c->size(2);
+}
+"#,
+    );
+    let graph = scan_no_cache(&dir);
+    let to = |name, confidence| (find_node(&graph, "main.c", name).id.as_str(), confidence);
+    let guess = |name| to(name, Confidence::Heuristic);
+    let run = [guess("cmd_echo"), guess("cmd_exit"), guess("cmd_type")];
+    let mut expected = run.repeat(2);
+    expected.extend([guess("help"), guess("on_a"), guess("on_a")]);
+    expected.extend([guess("on_a"), guess("on_b"), guess("on_a"), guess("on_a")]);
+    // Outside the `if`, `run` is the function again.
+    expected.push(to("run", Confidence::Exact));
+    let edges = |name| edges_from(&graph, &find_node(&graph, "main.c", name).id);
+    assert_eq!(edges("main"), expected);
+    // The parameter `size` is not the function.
+    assert_eq!(
+        edges("init"),
+        [guess("on_b"), ("ext::.size", Confidence::External)]
+    );
+}
+
+#[test]
+fn cpp_calls_through_containers_lead_to_the_functions_stored_in_them() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.cpp"),
+        r#"#include <map>
+#include <vector>
+using Handler = void (*)(int);
+struct Command { std::string name; Handler run; };
+struct Shell {
+    int count;
+    int size() { return count; }
+    static void help(int) {}
+    void set(int size) { box.size = size; }
+};
+void a(int) {}
+void b(int) {}
+void c(int) {}
+void run(int) {}
+std::vector<Command> commands = {{"a", a}, {"b", b}};
+std::map<std::string, void (*)(int)> table{{"c", /* why */ &c}, {"help", Shell::help}};
+Command single{"c", c};
+void f(int) {}
+Command *made() { return new Command{"f", f}; }
+namespace app {
+void d(int) {}
+namespace detail { void e(int) {} }
+Handler handlers[] = {d, detail::e, a};
+void in_namespace(int i) { handlers[i](1); }
+}
+struct Clock { void second() {} };
+std::vector<Clock> clocks;
+void tick() { for (auto& clock : clocks) clock.second(); }
+auto value = (table["c"])(0);
+
+void in_loops() {
+    for (const auto& command : commands) command.run(1);
+    for (const auto& [name, run] : table) run(2);
+    run(3);
+}
+
+void looked_up() {
+    if (auto it = table.find("c"); it != table.end()) it->second(1);
+    if (auto run = table.at("c")) run(2);
+    table["b"](3);
+    run(4);
+}
+"#,
+    )
+    .expect("write");
+    let graph = scan_no_cache(&dir);
+    let to = |name, confidence| (find_node(&graph, "main.cpp", name).id.as_str(), confidence);
+    let guess = |name| to(name, Confidence::Heuristic);
+    let project = |name| {
+        let mut edges = edges_from(&graph, &find_node(&graph, "main.cpp", name).id);
+        edges.retain(|&(_, confidence)| confidence != Confidence::External);
+        edges
+    };
+    let table = [guess("Shell::help"), guess("c")];
+    let run = to("run", Confidence::Exact);
+    let in_commands = [guess("a"), guess("b"), guess("c"), guess("f")];
+    assert_eq!(
+        project("in_loops"),
+        [&in_commands[..], &table, &[run]].concat()
+    );
+    let mut looked_up = table.repeat(3);
+    // By its name alone, `it->second()` may be this method too.
+    looked_up.insert(2, guess("Clock::second"));
+    looked_up.push(run);
+    assert_eq!(project("looked_up"), looked_up);
+    let handlers = [guess("a"), guess("app::d"), guess("app::detail::e")];
+    assert_eq!(project("app::in_namespace"), handlers);
+    assert_eq!(project("tick"), [guess("Clock::second")]);
+    assert!(graph.nodes.iter().all(|node| node.name != "<module>"));
+}
+
+#[test]
+fn c_stored_functions_keep_to_their_scope_and_position() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.c"),
+        r#"typedef void (*Handler)(int);
+typedef struct device Device;
+struct device {
+    enum { ON, OFF };
+    union { int id; void *ptr; };
+    unsigned : 4;
+    void (__stdcall *open)(int);
+    Handler close;
+};
+static void on_open(int x) {}
+static void on_close(int x) {}
+static void flush(int x) {}
+static Device device = {{1}, on_open, on_close};
+
+void scoped(Device *d) {
+    while (1) {
+        void (*flush /* it */)(int);
+        flush = d->open;
+        flush(1);
+    }
+    flush(2);
+    (flush /* 2 * 3 */)(3);
+}
+
+void pointer(Device *d) {
+    Handler flush = d->unknown;
+    (*flush)(1);
+    flush = d->close;
+    ((*flush))(2);
+}
+
+void cast(void *flush) { (*(Handler *)flush)(1); }
+"#,
+    )
+    .expect("write");
+    let graph = scan_no_cache(&dir);
+    let to = |name, confidence| (find_node(&graph, "main.c", name).id.as_str(), confidence);
+    let edges = |name| edges_from(&graph, &find_node(&graph, "main.c", name).id);
+    let flush = to("flush", Confidence::Exact);
+    let on_open = to("on_open", Confidence::Heuristic);
+    assert_eq!(edges("scoped"), [on_open, flush, flush]);
+    // Nothing is known to be in the first, but it is not the function `flush`.
+    assert_eq!(edges("pointer"), [to("on_close", Confidence::Heuristic)]);
+    assert_eq!(edges("cast"), []);
+}
+
+#[test]
+fn c_tables_hold_functions_that_a_header_only_declares() {
+    let dir = TempDir::new().expect("temp dir");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).expect("write");
+    let header = "typedef struct { const char *name; void (*run)(int); } command;\n";
+    let declared = "void cmd_exit(int x);\nvoid cmd_echo(int x);\nextern int limit;\n";
+    write("builtins.h", &format!("{header}{declared}"));
+    write("exit.c", "void cmd_exit(int x) {}\nvoid twice(int x) {}\n");
+    write("echo.c", "void cmd_echo(int x) {}\nvoid twice(int x) {}\n");
+    write("other.c", "static void hidden(int x) {}\n");
+    write("inline.h", "inline void in_header(int x) {}\n");
+    write(
+        "main.c",
+        r#"#include "builtins.h"
+static command builtins[] = {
+    {"exit", cmd_exit}, {"echo", cmd_echo}, {"a", twice}, {"b", hidden}, {"c", in_header},
+};
+int main(void) { builtins[0].run(1); }
+"#,
+    );
+    let graph = scan_no_cache(&dir);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, id("main.c", "main")),
+        [
+            (id("echo.c", "cmd_echo"), Confidence::Heuristic),
+            (id("exit.c", "cmd_exit"), Confidence::Heuristic),
+        ]
+    );
+}

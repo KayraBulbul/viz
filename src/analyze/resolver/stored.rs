@@ -35,6 +35,10 @@ impl ResolverCtx<'_> {
                     confidence == Confidence::Exact || is_own
                 });
             }
+            if hits.is_empty() && site.family == LanguageFamily::CCpp {
+                // A header only declares what another `.c` file defines.
+                hits.extend(self.only_ccpp_function(&site));
+            }
             if hits.is_empty() {
                 continue;
             }
@@ -47,6 +51,21 @@ impl ResolverCtx<'_> {
             }
         }
         found
+    }
+
+    /// The function that `site` names, if a single one in the project is called that.
+    fn only_ccpp_function(&self, site: &CallSite) -> Option<(usize, Confidence)> {
+        let name = &site.call.callee_name;
+        let functions = self.named(site.family, name).iter().filter(|&&i| {
+            let info = &self.indexed[i];
+            let is_global = info.is_package_level() && info.module_scope.is_empty();
+            // What is in a header is found by including it.
+            let extension = info.file_path.rsplit('.').next().unwrap_or("");
+            is_global && info.is_exported && !extension.starts_with(['h', 'H'])
+        });
+        let mut functions = functions.filter(|_| site.call.qualifier.is_none());
+        let only = functions.next().filter(|_| functions.next().is_none());
+        only.map(|&i| (i, Confidence::Heuristic))
     }
 
     /// The field at position `at` of the type `ty`: of the one in this file, or else of any.
