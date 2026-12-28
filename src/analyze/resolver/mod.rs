@@ -731,6 +731,7 @@ pub fn resolve_graph(
         external_import_cache: RefCell::new(HashMap::default()),
         import_lookups: RefCell::default(),
         by_type_fields: &by_type_fields,
+        fields_by_position: RefCell::default(),
         stored: &stored,
     };
     let workers: Vec<Mutex<ResolverCtx>> = (0..rayon::current_num_threads().max(1))
@@ -890,6 +891,8 @@ struct ResolverCtx<'a> {
     csharp_overrides: RefCell<HashMap<usize, Vec<usize>>>,
     /// Files by the types whose fields they list.
     by_type_fields: &'a NameIndex<'a>,
+    /// Memoizes what the field at a position of a type is called.
+    fields_by_position: RefCell<HashMap<(LanguageFamily, String, usize), Vec<Slot>>>,
     /// Empty while the functions that belong in it are being resolved.
     stored: &'a OnceLock<StoredFunctions>,
 }

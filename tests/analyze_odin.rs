@@ -837,3 +837,59 @@ unrelated :: proc() {}
     );
     assert!(graph.nodes.iter().all(|node| node.name != "<module>"));
 }
+
+#[test]
+fn only_procedures_are_stored_and_only_in_fields() {
+    let (_dir, graph) = scan(&[
+        (
+            "main.odin",
+            r#"package main
+
+import "lib"
+
+Cmd :: struct { run: Handler, stop: Handler }
+Box :: struct($T: typeid) { load: Handler, save: Handler }
+BOX := Box(Cmd){a, /* why */ lib./* not */b}
+
+main :: proc() {
+	c: Cmd
+	c.run()
+	c.stop()
+	BOX.save()
+	(/* here */ BOX.load)()
+	(lib.load)(0)
+}
+
+set :: proc(c: ^Cmd, a: Handler, b := 1) {
+	c.run = a
+	for main in list() {
+		c.run = main
+	}
+	set := 1
+	c.stop = set
+}
+
+a :: proc() {}
+"#,
+        ),
+        ("lib/lib.odin", "package lib\n\nb :: proc() {}\n"),
+    ]);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, find_node(&graph, "main.odin", "main")),
+        [
+            ("ext::.run", Confidence::External),
+            ("ext::.stop", Confidence::External),
+            (id("lib/lib.odin", "b"), Confidence::Heuristic),
+            (id("main.odin", "a"), Confidence::Heuristic),
+        ]
+    );
+}
+
+#[test]
+fn deeply_nested_parentheses_do_not_overflow_the_stack() {
+    let (open, close) = ("(".repeat(50_000), ")".repeat(50_000));
+    let source = format!("package main\n\nmain :: proc() {{\n\tx := {open}1{close}\n}}\n");
+    let (_dir, graph) = scan(&[("main.odin", &source)]);
+    assert_eq!(graph.nodes.len(), 1);
+}

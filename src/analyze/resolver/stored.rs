@@ -40,14 +40,26 @@ impl ResolverCtx<'_> {
 
     /// The field at position `at` of the type `ty`: of the one in this file, or else of any.
     fn fields_at(&self, file_idx: usize, ty: &str, at: usize) -> Vec<Slot> {
-        let family = self.files[file_idx].language.family();
-        let declaring = self.by_type_fields.of(family).get(ty);
-        let declaring = declaring.map_or(&[][..], Vec::as_slice);
-        let own = declaring.contains(&file_idx);
-        let files = declaring.iter().filter(|&&f| !own || f == file_idx);
-        let fields = files.filter_map(|&f| self.files[f].type_fields[ty].get(at));
-        let fields: HashSet<&String> = fields.collect();
-        fields.into_iter().cloned().map(Slot::Field).collect()
+        let file = &self.files[file_idx];
+        if let Some(fields) = file.type_fields.get(ty) {
+            return fields
+                .get(at)
+                .cloned()
+                .map(Slot::Field)
+                .into_iter()
+                .collect();
+        }
+        let family = file.language.family();
+        let mut known = self.fields_by_position.borrow_mut();
+        let slots = known
+            .entry((family, ty.to_string(), at))
+            .or_insert_with(|| {
+                let declaring = self.by_type_fields.of(family).get(ty).into_iter().flatten();
+                let fields = declaring.filter_map(|&f| self.files[f].type_fields[ty].get(at));
+                let fields: HashSet<&String> = fields.collect();
+                fields.into_iter().cloned().map(Slot::Field).collect()
+            });
+        slots.clone()
     }
 
     /// The functions that `slot` may hold. A table is looked for in this file first.
@@ -73,8 +85,9 @@ impl ResolverCtx<'_> {
             self.functions_in(site, slot)
         } else if call.qualifier.is_none() && !call.is_method_call {
             let held = &self.file_indexes[site.file_idx].held;
-            let held = held.get(&*call.callee_name).into_iter().flatten();
+            let held = held.get(&*call.callee_name).into_iter().flatten().rev();
             let held = held.filter(|held| held.range.contains(&call.byte));
+            let held = held.take(MAX_STORED_TARGETS);
             // A variable is often read from the same place again and again.
             let slots: HashSet<&Slot> = held.map(|held| &held.slot).collect();
             distinct((slots.into_iter()).flat_map(|slot| self.functions_in(site, slot)))

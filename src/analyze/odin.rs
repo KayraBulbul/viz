@@ -30,6 +30,7 @@ impl LanguageExtractor for OdinExtractor {
             fn_ranges: Vec::new(),
             receivers: HashMap::default(),
             block_ends: Vec::new(),
+            locals: HashMap::default(),
             literals: HashMap::default(),
             private_tag: None,
             private_block: (0, 0, false),
@@ -69,6 +70,9 @@ struct ExtractCtx<'a> {
     receivers: HashMap<usize, Option<Node<'a>>>,
     /// Where the enclosing blocks end, and maybe some that have ended already.
     block_ends: Vec<usize>,
+    /// The parameters and variables seen in procedures, and where the last of each name goes out
+    /// of scope: until then the name does not mean a procedure.
+    locals: HashMap<&'a str, usize>,
     /// What is known from the outside of the `{...}` literals not visited yet, by node id: the name
     /// of the variable or field they are for, and their type.
     literals: HashMap<usize, (&'a str, Option<Node<'a>>)>,
@@ -123,6 +127,12 @@ impl<'a> ExtractCtx<'a> {
                 }
             }
             "struct" | "map" => self.record_literal(node),
+            "parameter" | "default_parameter" => {
+                if let Some(&(_, end)) = self.fn_ranges.last() {
+                    let names = parts(node).take_while(|n| n.kind() == "identifier");
+                    names.for_each(|name| self.declare_local(name, end));
+                }
+            }
             "for_statement" => {
                 self.enter_block(node);
                 self.record_loop(node);
@@ -390,22 +400,42 @@ impl<'a> ExtractCtx<'a> {
     }
 
     /// The field or table that the expression `node` reads: `c.run`, `TABLE[key]`.
-    fn slot(&self, node: Node<'a>) -> Option<Slot> {
-        match node.kind() {
-            "member_expression" => Some(Slot::Field(self.place_name(node)?.to_string())),
-            "index_expression" => {
-                let table = self.place_name(node.named_child(0)?)?;
-                Some(Slot::Element(table.to_string()))
-            }
-            "parenthesized_expression" => self.slot(node.named_child(0)?),
-            _ => None,
+    fn slot(&self, mut node: Node<'a>) -> Option<Slot> {
+        while node.kind() == "parenthesized_expression" {
+            node = parts(node).next()?;
         }
+        let is_field = node.kind() == "member_expression";
+        if !is_field && node.kind() != "index_expression" {
+            return None;
+        }
+        let of = parts(node).next()?;
+        if !is_field {
+            return Some(Slot::Element(self.place_name(of)?.to_string()));
+        }
+        // `pkg.f` is no field.
+        let name = self.place_name(node).filter(|_| !self.is_import(of))?;
+        Some(Slot::Field(name.to_string()))
+    }
+
+    fn is_import(&self, node: Node<'a>) -> bool {
+        let name = text(node, self.source);
+        self.out.imports.iter().any(|imp| imp.local_name == name) && !self.is_local(node)
+    }
+
+    fn is_local(&self, name: Node<'a>) -> bool {
+        let end = self.locals.get(text(name, self.source));
+        end.is_some_and(|&end| name.start_byte() < end)
+    }
+
+    fn declare_local(&mut self, name: Node<'a>, end: usize) {
+        let last = self.locals.entry(text(name, self.source)).or_default();
+        *last = end.max(*last);
     }
 
     /// `c` for `a.b.c`, and the name of a plain variable.
     fn place_name(&self, node: Node<'a>) -> Option<&'a str> {
         let name = match node.kind() {
-            "member_expression" => node.named_child(1)?,
+            "member_expression" => parts(node).nth(1)?,
             _ => node,
         };
         (name.kind() == "identifier").then(|| text(name, self.source))
@@ -438,6 +468,16 @@ impl<'a> ExtractCtx<'a> {
                 _ => targets.push(part),
             }
         }
+        let start = node.end_byte();
+        let block = self.block_ends.iter().rfind(|&&end| end >= start);
+        let scope = self.fn_ranges.last().map(|(_, end)| end);
+        let end = if is_new { block } else { scope };
+        let end = end.map_or(self.source.len(), |&end| end);
+        if is_new && scope.is_some() {
+            targets
+                .iter()
+                .for_each(|&name| self.declare_local(name, end));
+        }
         // One value for more names is `run, ok := TABLE[key]`.
         if values.len() != 1 && values.len() != targets.len() {
             return;
@@ -451,11 +491,6 @@ impl<'a> ExtractCtx<'a> {
             } else if let Some(slot) = self.slot(value) {
                 // `f :: pkg.f` is an alias, not a variable.
                 if !node.kind().starts_with("const") {
-                    let start = node.end_byte();
-                    let block = self.block_ends.iter().rfind(|&&end| end >= start);
-                    let scope = self.fn_ranges.last().map(|(_, end)| end);
-                    let end = if is_new { block } else { scope };
-                    let end = end.map_or(self.source.len(), |&end| end);
                     self.hold(target, slot, start..end);
                 }
             }
@@ -465,12 +500,13 @@ impl<'a> ExtractCtx<'a> {
     /// `for run in TABLE`: every name of the loop may be the element.
     fn record_loop(&mut self, node: Node<'a>) {
         let mut parts: Vec<_> = parts(node).filter(|part| part.kind() != "block").collect();
-        let Some(table) = parts.pop().and_then(|table| self.place_name(table)) else {
-            return;
-        };
+        let table = parts.pop().and_then(|table| self.place_name(table));
         for part in parts {
             let name = part.child_by_field_name("argument").unwrap_or(part);
-            self.hold(name, Slot::Element(table.to_string()), node.byte_range());
+            self.declare_local(name, node.end_byte());
+            if let Some(table) = table {
+                self.hold(name, Slot::Element(table.to_string()), node.byte_range());
+            }
         }
     }
 
@@ -494,7 +530,8 @@ impl<'a> ExtractCtx<'a> {
                     Some(item) if item.len() == 1 => item.push(part),
                     _ => items.push(vec![part]),
                 },
-                "identifier" => ty = Some(part),
+                // `Box(int){...}` has the type argument as a second one.
+                "identifier" => ty = ty.or(Some(part)),
                 _ => {}
             }
         }
@@ -532,10 +569,10 @@ impl<'a> ExtractCtx<'a> {
     /// resolver finds out whether it is a procedure.
     fn store(&mut self, slot: Slot, value: Node<'a>) {
         let (name, qualifier) = match value.kind() {
-            "identifier" => (value, None),
-            "member_expression" if value.named_child_count() == 2 => {
-                let (Some(package), Some(name)) = (value.named_child(0), value.named_child(1))
-                else {
+            "identifier" if !self.is_local(value) => (value, None),
+            "member_expression" => {
+                let mut parts = parts(value);
+                let (Some(package), Some(name)) = (parts.next(), parts.next()) else {
                     return;
                 };
                 (name, self.qualifier(package))
