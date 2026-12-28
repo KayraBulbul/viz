@@ -1,9 +1,10 @@
 use crate::analyze::{
-    define_type, inner_children, name_of, node_text, qualify, text, ExtractedFile, ImportKind,
-    LanguageExtractor, RawCall, RawDeclaredMod, RawDef, RawImport,
+    define_type, inner_children, name_of, named_children, node_text, qualify, text, ExtractedFile,
+    ImportKind, LanguageExtractor, RawCall, RawDeclaredMod, RawDef, RawHeld, RawImport, Slot,
 };
 use crate::schema::{Language, SymbolKind};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::ops::Range;
 use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct RustExtractor;
@@ -11,6 +12,10 @@ pub struct RustExtractor;
 /// Call targets longer than this are labeled by the callee name (see `format_external_label`), so long method chains
 /// do not copy their whole receiver into every call.
 const MAX_TARGET_LEN: usize = 256;
+
+/// Calls and accesses this far from the start of an expression are not followed to it: every call of
+/// a long method chain would walk the whole chain.
+const MAX_SLOT_DEPTH: usize = 16;
 
 const RUST_KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
@@ -27,6 +32,7 @@ impl LanguageExtractor for RustExtractor {
     fn extract(&self, path: &str, source: &str, tree: &Tree) -> ExtractedFile {
         let mut ctx = ExtractCtx {
             source,
+            path,
             ..Default::default()
         };
         ctx.walk(tree.root_node());
@@ -36,6 +42,8 @@ impl LanguageExtractor for RustExtractor {
             calls: ctx.calls,
             defined_types: ctx.defined_types,
             declared_mods: ctx.declared_mods,
+            stored: ctx.stored,
+            held: ctx.held,
             ..ExtractedFile::new(path, Language::Rust, source)
         }
     }
@@ -57,11 +65,18 @@ enum Scope {
 #[derive(Default)]
 struct ExtractCtx<'a> {
     source: &'a str,
+    path: &'a str,
     defs: Vec<RawDef>,
     imports: Vec<RawImport>,
     calls: Vec<RawCall>,
     defined_types: HashMap<String, HashSet<String>>,
     declared_mods: Vec<RawDeclaredMod>,
+    stored: Vec<(Slot, RawCall)>,
+    held: Vec<RawHeld>,
+    /// The variables of `held` that have not ended yet, by name.
+    held_now: HashMap<&'a str, Vec<usize>>,
+    /// Where the latest parameter or `let` of each name is visible.
+    locals: HashMap<&'a str, Range<usize>>,
     /// Names of every enclosing mod, impl, trait and fn.
     scopes: Vec<String>,
     /// Full `a::b` path of every enclosing inline mod.
@@ -69,6 +84,8 @@ struct ExtractCtx<'a> {
     /// Enclosing impl/trait names.
     containers: Vec<String>,
     fn_ranges: Vec<(usize, usize)>,
+    /// Where the enclosing blocks end, and some that have ended already.
+    block_ends: Vec<usize>,
     /// Furthest end byte of the well-formed `const`/`static` items seen so far; anything
     /// starting before it is inside an initializer.
     init_end: usize,
@@ -160,6 +177,13 @@ impl<'a> ExtractCtx<'a> {
                 }
             }
             "function_item" => {
+                let parameters = node.child_by_field_name("parameters");
+                for parameter in parameters.into_iter().flat_map(named_children) {
+                    if let Some(pattern) = parameter.child_by_field_name("pattern") {
+                        let name = text(pattern, source);
+                        self.locals.insert(name, node.byte_range());
+                    }
+                }
                 if let Some(name) = self.record_function(node, false) {
                     self.enter_scope(name, node, Scope::Function, stack);
                 }
@@ -177,9 +201,40 @@ impl<'a> ExtractCtx<'a> {
                 return;
             }
             "const_item" | "static_item" if !node.has_error() => {
-                self.init_end = self.init_end.max(node.end_byte())
+                self.init_end = self.init_end.max(node.end_byte());
+                if let Some(name) = node.child_by_field_name("name") {
+                    self.record_value(name, node.child_by_field_name("value"));
+                }
             }
-            "call_expression" => self.record_call(node),
+            "call_expression" => {
+                self.record_call(node);
+                self.record_arguments(node);
+            }
+            "field_initializer" => {
+                if let Some(field) = node.child_by_field_name("field") {
+                    let field = text(field, source).to_string();
+                    self.store(Slot::Field(field), node.child_by_field_name("value"));
+                }
+            }
+            // In a function, the value is almost always a local variable.
+            "shorthand_field_initializer" if self.fn_ranges.is_empty() => {
+                if let Some(name) = named_children(node).pop() {
+                    self.store(Slot::Field(text(name, source).to_string()), Some(name));
+                }
+            }
+            "block" => self.block_ends.push(node.end_byte()),
+            "assignment_expression" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    let right = node.child_by_field_name("right");
+                    self.record_value(left, right);
+                    if left.kind() == "identifier" {
+                        let end = self.fn_ranges.last().map_or(self.init_end, |&(_, end)| end);
+                        self.hold(left, right, node.end_byte()..end);
+                    }
+                }
+            }
+            "let_declaration" | "for_expression" | "if_expression" | "while_expression"
+            | "match_expression" => self.record_bindings(node),
             "macro_invocation" => return self.record_macro(node),
             _ => {}
         }
@@ -317,13 +372,47 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn record_call(&mut self, node: Node<'a>) {
-        let source = self.source;
         if self.is_unattributed() || self.outside_initializer(node) {
             return;
         }
         let Some(function) = node.child_by_field_name("function") else {
             return;
         };
+        let call = self.call(node, function);
+        // `TABLE[0].1(x)` calls no method.
+        let field = function.child_by_field_name("field");
+        let is_element = field.is_some_and(|field| field.kind() == "integer_literal");
+        let stored = (is_element || call.is_none()).then(|| self.slot_call(node, function));
+        if let Some(call) = stored.flatten().or(call) {
+            self.push_call(call);
+        }
+    }
+
+    fn push_call(&mut self, call: RawCall) {
+        // A function inside another one does not see the variables around it.
+        let held = &mut self.held;
+        let inner = self.fn_ranges.last().map_or(0, |&(start, _)| start);
+        if let Some(now) = self.held_now.get_mut(&*call.callee_name) {
+            now.retain(|&i| held[i].range.end > call.byte);
+            for i in now {
+                let from = held[*i].range.start;
+                if from < inner {
+                    let mut functions = self.fn_ranges.iter();
+                    let &(start, end) = functions.find(|(start, _)| *start > from).unwrap();
+                    let mut rest = held[*i].clone();
+                    held[*i].range.end = start;
+                    rest.range.start = end;
+                    *i = held.len();
+                    held.push(rest);
+                }
+            }
+        }
+        self.calls.push(call);
+    }
+
+    /// The call of `function` that the expression `node` makes.
+    fn call(&self, node: Node<'a>, function: Node<'a>) -> Option<RawCall> {
+        let source = self.source;
         let target = match function.kind() {
             "generic_function" => function.child_by_field_name("function").unwrap_or(function),
             _ => function,
@@ -331,28 +420,22 @@ impl<'a> ExtractCtx<'a> {
         let (qualifier, name_node, is_method_call) = match target.kind() {
             "identifier" => (None, target, false),
             "scoped_identifier" => {
-                let Some(name) = target.child_by_field_name("name") else {
-                    return;
-                };
                 let path = target
                     .child_by_field_name("path")
                     .and_then(|p| normalize_rust_path(p, source));
-                (path, name, false)
+                (path, target.child_by_field_name("name")?, false)
             }
             "field_expression" => {
-                let Some(field) = target.child_by_field_name("field") else {
-                    return;
-                };
                 let receiver = target
                     .child_by_field_name("value")
                     .and_then(|v| extract_receiver_name(v, source));
-                (receiver, field, true)
+                (receiver, target.child_by_field_name("field")?, true)
             }
-            _ => return,
+            _ => return None,
         };
         let callee_name = text(name_node, source);
         if callee_name.is_empty() {
-            return;
+            return None;
         }
         let raw_target = text(target, source);
         let raw_target = if raw_target.len() > MAX_TARGET_LEN {
@@ -360,14 +443,223 @@ impl<'a> ExtractCtx<'a> {
         } else {
             raw_target
         };
-        self.calls.push(RawCall::new(
+        Some(RawCall::new(
             name_node,
             node.start_byte(),
             callee_name.to_string(),
             qualifier,
             raw_target.to_string(),
             is_method_call,
-        ));
+        ))
+    }
+
+    /// `(c.run)(x)` and `TABLE[key](x)`.
+    fn slot_call(&self, node: Node<'a>, function: Node<'a>) -> Option<RawCall> {
+        let slot = self.slot(function)?;
+        let (Slot::Field(name) | Slot::Element(name) | Slot::Position(name, _)) = &slot;
+        let (name, target) = (name.clone(), name.clone());
+        let mut call = RawCall::new(function, node.start_byte(), name, None, target, false);
+        call.slot = Some(Box::new(slot));
+        Some(call)
+    }
+
+    /// Where the expression `node` reads from: the last field in `c.run` and
+    /// `c.table.get(key).unwrap()`, or else the variable in `TABLE[key].1`. A field and the
+    /// elements of the table in it are not told apart.
+    fn slot(&self, mut node: Node<'a>) -> Option<Slot> {
+        for _ in 0..MAX_SLOT_DEPTH {
+            node = match node.kind() {
+                "identifier" => {
+                    let name = text(node, self.source);
+                    if name.starts_with(char::is_uppercase) {
+                        return Some(Slot::Element(name.to_string()));
+                    }
+                    // Unlike a `const` or `static`, a variable means nothing in other functions.
+                    let function = self.fn_ranges.last().map_or(0, |&(start, _)| start);
+                    let path = self.path;
+                    return Some(Slot::Element(format!("{path}:{function}:{name}")));
+                }
+                "scoped_identifier" => node.child_by_field_name("name")?,
+                "reference_expression" => node.child_by_field_name("value")?,
+                "call_expression" => node
+                    .child_by_field_name("function")
+                    .filter(|function| function.kind() == "field_expression")?
+                    .child_by_field_name("value")?,
+                "field_expression" => {
+                    let field = node.child_by_field_name("field")?;
+                    if field.kind() == "field_identifier" {
+                        return Some(Slot::Field(text(field, self.source).to_string()));
+                    }
+                    node.child_by_field_name("value")?
+                }
+                "parenthesized_expression"
+                | "index_expression"
+                | "try_expression"
+                | "unary_expression" => parts(node).next()?,
+                _ => return None,
+            };
+        }
+        None
+    }
+
+    /// `const TABLE = [f]`, `c.run = f` and `TABLE[key] = f`.
+    fn record_value(&mut self, target: Node<'a>, value: Option<Node<'a>>) {
+        if let Some(slot) = self.slot(target) {
+            self.store(slot, value);
+        }
+    }
+
+    /// `table.insert(key, f)`, and the closure in `c.run.map(|run| run(x))`.
+    fn record_arguments(&mut self, node: Node<'a>) {
+        let (Some(function), Some(arguments)) = (
+            node.child_by_field_name("function"),
+            node.child_by_field_name("arguments"),
+        ) else {
+            return;
+        };
+        let (Some(receiver), Some(method)) = (
+            function.child_by_field_name("value"),
+            function.child_by_field_name("field"),
+        ) else {
+            return;
+        };
+        let arguments: Vec<_> = parts(arguments).collect();
+        if matches!(text(method, self.source), "insert" | "push") {
+            self.record_value(receiver, arguments.last().copied());
+        }
+        for closure in arguments {
+            if closure.kind() == "closure_expression" {
+                if let Some(parameters) = closure.child_by_field_name("parameters") {
+                    self.hold(parameters, Some(receiver), closure.byte_range());
+                }
+            }
+        }
+    }
+
+    /// The variables of `let run = c.run`, `for (name, run) in TABLE`,
+    /// `if let Some(run) = TABLE.get(key)` and `match`.
+    fn record_bindings(&mut self, node: Node<'a>) {
+        let mut value = node.child_by_field_name("value");
+        let bindings = match node.kind() {
+            "let_declaration" => {
+                let Some(pattern) = node.child_by_field_name("pattern") else {
+                    return;
+                };
+                self.record_value(pattern, value);
+                // `let run = exit` holds what was just stored under its own name.
+                if value.is_some_and(is_path) {
+                    value = Some(pattern);
+                }
+                let end = node.end_byte();
+                while self.block_ends.last().is_some_and(|&block| block < end) {
+                    self.block_ends.pop();
+                }
+                let block = self.block_ends.last().copied();
+                let block = block.unwrap_or(self.init_end);
+                let name = text(pattern, self.source);
+                self.locals.insert(name, end..block);
+                // The variable takes the place of an earlier one in the same block.
+                if let Some(&last) = self.held_now.get(name).and_then(|now| now.last()) {
+                    let last = &mut self.held[last].range;
+                    if last.end == block {
+                        last.end = end;
+                    }
+                }
+                vec![(node, value, end..block)]
+            }
+            "match_expression" => {
+                let arms = node.child_by_field_name("body").map(named_children);
+                let arms = arms.into_iter().flatten();
+                arms.map(|arm| (arm, value, arm.byte_range())).collect()
+            }
+            _ => {
+                let alternative = node.child_by_field_name("alternative");
+                let end = alternative.map_or(node.end_byte(), |a| a.start_byte());
+                let conditions = match node.child_by_field_name("condition") {
+                    Some(chain) if chain.kind() == "let_chain" => named_children(chain),
+                    Some(condition) => vec![condition],
+                    None => vec![node],
+                };
+                let bindings = conditions.into_iter().filter_map(|node| {
+                    let value = node.child_by_field_name("value")?;
+                    Some((node, Some(value), value.end_byte()..end))
+                });
+                bindings.collect()
+            }
+        };
+        for (node, value, range) in bindings {
+            if let Some(pattern) = node.child_by_field_name("pattern") {
+                self.hold(pattern, value, range);
+            }
+        }
+    }
+
+    /// The variables of `pattern` are read from `value`, or from a field in `Command { run, .. }`.
+    fn hold(&mut self, pattern: Node<'a>, value: Option<Node<'a>>, range: Range<usize>) {
+        let mut stack = vec![(pattern, value.and_then(|value| self.slot(value)))];
+        while let Some((node, slot)) = stack.pop() {
+            match node.kind() {
+                "identifier" | "shorthand_field_identifier" => {
+                    let name = text(node, self.source);
+                    // `None` is no variable.
+                    if let Some(slot) = slot.filter(|_| !name.starts_with(char::is_uppercase)) {
+                        let now = self.held_now.entry(name).or_default();
+                        now.push(self.held.len());
+                        let (name, range) = (name.to_string(), range.clone());
+                        self.held.push(RawHeld { name, slot, range });
+                    }
+                }
+                "field_pattern" => {
+                    if let Some(name) = node.child_by_field_name("name") {
+                        let field = Slot::Field(text(name, self.source).to_string());
+                        let pattern = node.child_by_field_name("pattern").unwrap_or(name);
+                        stack.push((pattern, Some(field)));
+                    }
+                }
+                // The rest is a condition.
+                "match_pattern" => stack.extend(parts(node).next().map(|n| (n, slot))),
+                "scoped_identifier" => {}
+                _ => stack.extend(named_children(node).into_iter().map(|n| (n, slot.clone()))),
+            }
+        }
+    }
+
+    /// Records that `slot` holds the function that `value` names, or those in the array it is:
+    /// `f`, `Some(Box::new(f))`, `HashMap::from([(key, f as fn())])`. The resolver finds out
+    /// whether they are functions.
+    fn store(&mut self, slot: Slot, value: Option<Node<'a>>) {
+        if self.is_unattributed() {
+            return;
+        }
+        let mut stack = Vec::from_iter(value);
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                _ if is_path(node) => {
+                    let local = self.locals.get(text(node, self.source));
+                    let is_local = local.is_some_and(|range| range.contains(&node.start_byte()));
+                    // Neither are constants and variants functions.
+                    let function = self.call(node, node).filter(|function| {
+                        !is_local && !function.callee_name.starts_with(char::is_uppercase)
+                    });
+                    self.stored.extend(function.map(|f| (slot.clone(), f)));
+                }
+                "array_expression" | "tuple_expression" => stack.extend(named_children(node)),
+                "reference_expression" | "type_cast_expression" => {
+                    stack.extend(node.child_by_field_name("value"));
+                }
+                "closure_expression" => stack.extend(node.child_by_field_name("body")),
+                "call_expression" => {
+                    let function = node.child_by_field_name("function");
+                    let name = function.map(|f| f.child_by_field_name("name").unwrap_or(f));
+                    if name.is_some_and(|n| matches!(text(n, self.source), "Some" | "new" | "from"))
+                    {
+                        let arguments = node.child_by_field_name("arguments");
+                        stack.extend(arguments.map(named_children).into_iter().flatten());
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn record_macro(&mut self, node: Node<'a>) {
@@ -450,10 +742,27 @@ impl<'a> ExtractCtx<'a> {
                     && children
                         .get(i + 2)
                         .is_some_and(|n| n.kind() == "token_tree");
+                let name = text(curr, source);
                 if !is_macro && !followed_by_call_parens(&children, i, source) {
+                    // `vec![Command { run: exit }]`
+                    if !matches!(token(Some(i + 1)), "," | "}" | "as") {
+                        continue;
+                    }
+                    let path = preceding_path(&children, i, source);
+                    let segments = path.iter().flat_map(|path| path.split("::")).count();
+                    let start = i - 2 * segments;
+                    if start >= 2
+                        && token(Some(start - 1)) == ":"
+                        && children[start - 2].kind() == "identifier"
+                        && !name.starts_with(char::is_uppercase)
+                    {
+                        let field = Slot::Field(token(Some(start - 2)).to_string());
+                        let (name, target) = (name.to_string(), name.to_string());
+                        let call = RawCall::new(curr, curr.start_byte(), name, path, target, false);
+                        self.stored.push((field, call));
+                    }
                     continue;
                 }
-                let name = text(curr, source);
                 if name.is_empty() || RUST_KEYWORDS.contains(&name) {
                     continue;
                 }
@@ -480,7 +789,7 @@ impl<'a> ExtractCtx<'a> {
                 } else {
                     (name.to_string(), raw_target)
                 };
-                self.calls.push(RawCall::new(
+                self.push_call(RawCall::new(
                     curr,
                     curr.start_byte(),
                     callee_name,
@@ -491,6 +800,19 @@ impl<'a> ExtractCtx<'a> {
             }
         }
     }
+}
+
+/// Whether `node` is just a name: `exit`, `cmds::exit` or `exit::<u8>`.
+fn is_path(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "identifier" | "scoped_identifier" | "generic_function"
+    )
+}
+
+/// The named children of `node` without comments.
+fn parts(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    named_children(node).into_iter().filter(|n| !n.is_extra())
 }
 
 /// True if the identifier at `ident_idx` is followed by `(..)`, optionally after a turbofish.

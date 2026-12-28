@@ -5032,3 +5032,193 @@ fn main() { static Z: u8 = inner(); }
     let entries: Vec<_> = graph.entry_points.iter().map(String::as_str).collect();
     assert_eq!(&entries[..2], [main.id.as_str(), module.id.as_str()]);
 }
+
+#[test]
+fn rust_calls_through_struct_fields_lead_to_the_functions_stored_in_them() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.rs"),
+        r#"mod cmds;
+mod command;
+use command::Command;
+
+const BUILTINS: &[Command] = &[
+    Command { name: "echo", run: echo },
+    Command { name: "exit", /* why */ run: cmds::exit as fn() },
+];
+static OPS: Ops = Ops { open, close: close::<u8> };
+static LATE: fn() = { let mut hook = echo; hook = OPS.open; hook };
+
+fn main() {
+    let more = vec![Command { name: "type", run: self::typ }];
+    for command in BUILTINS.iter().chain(&more) {
+        (command.run)();
+    }
+    let run = /* why */ BUILTINS[0].run;
+    run();
+    let Command { run: go, .. } = find("echo");
+    go();
+}
+
+fn assigned(command: &mut Command) {
+    command.hook = Some(Box::new(Command::hooked));
+    if let Some(hook) = &command.hook {
+        hook();
+    }
+    hook();
+    command.hook.as_ref().map(|f| f());
+    command.run();
+    (command.name)();
+    (OPS.open)();
+    (OPS.close)();
+    let echo = OPS.open;
+    fn nested() { echo(); }
+    echo();
+}
+
+fn set(command: &mut Command, name: fn(), close: fn()) {
+    command.name = name;
+    command.open = close;
+}
+
+fn find(name: &str) -> &Command { &BUILTINS[0] }
+fn echo() {}
+fn typ() {}
+fn hook() {}
+fn name() {}
+fn open() {}
+fn close<T>() {}
+"#,
+    )
+    .expect("write main.rs");
+    fs::write(
+        dir.path().join("command.rs"),
+        "pub struct Command { pub name: &'static str, pub run: fn(), pub hook: Option<Box<dyn Fn()>> }\nimpl Command {\n    pub fn hooked() {}\n    fn new(name: &'static str, run: fn()) -> Self { Self { name, run, hook: None } }\n}\nfn run() {}\n",
+    )
+    .expect("write command.rs");
+    fs::write(dir.path().join("cmds.rs"), "pub fn exit() {}\n").expect("write cmds.rs");
+
+    let graph = scan_no_cache(&dir);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    let from = |name| {
+        let mut edges = edges_from(&graph, id("main.rs", name));
+        edges.retain(|(_, confidence)| *confidence != Confidence::External);
+        edges
+    };
+    let run = [
+        (id("cmds.rs", "exit"), Confidence::Heuristic),
+        (id("main.rs", "echo"), Confidence::Heuristic),
+        (id("main.rs", "typ"), Confidence::Heuristic),
+    ];
+    let mut expected = run.repeat(2);
+    expected.push((id("main.rs", "find"), Confidence::Exact));
+    expected.extend(run);
+    assert_eq!(from("main"), expected);
+    let hooked = (id("command.rs", "Command::hooked"), Confidence::Heuristic);
+    // Outside the `if`, `hook` is the function again, and `command.run()` only calls methods.
+    let hook = (id("main.rs", "hook"), Confidence::Exact);
+    let open = (id("main.rs", "open"), Confidence::Heuristic);
+    let close = (id("main.rs", "close"), Confidence::Heuristic);
+    // The parameters of `set` are not the functions of the same names.
+    assert_eq!(from("assigned"), [hooked, hook, hooked, open, close, open]);
+    let echo = (id("main.rs", "echo"), Confidence::Exact);
+    assert_eq!(from("assigned::nested"), [echo]);
+}
+
+#[test]
+fn rust_calls_through_tables_and_variables_lead_to_the_functions_stored_in_them() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.rs"),
+        r#"mod other;
+static TABLE: &[(&str, fn(i32))] = &[("a", a), /* why */ ("b", b)];
+static MAP: LazyLock<HashMap<&str, fn(i32)>> = LazyLock::new(|| HashMap::from([("c", c as fn(i32))]));
+
+fn indexed() {
+    TABLE[0].1(1);
+    (TABLE[0].1)(1);
+    MAP["c"](1);
+    let run;
+    run = TABLE[0].1;
+    run(1);
+}
+
+fn looked_up(key: &str) {
+    for (_, run) in TABLE { run(1) }
+    if let Some(&run) = MAP.get(key) { Some(run(1)); } else { run(1) }
+    match MAP.get(key) { Some(run) if ready(1) => run(1), _ => {} }
+    let Some(run) = MAP.get(key) else { return };
+    run(1);
+}
+
+fn local() {
+    let mut table = HashMap::new();
+    table.insert("a", a);
+    table["a"](1);
+    {
+        let run = other::d;
+        run(1);
+        let run = |x| x;
+        run(1);
+    }
+    if let Some(run) = table.get(run(1)) {}
+    run(1);
+}
+
+fn unrelated(table: &[fn(i32)], x: i32) {
+    table[0](1);
+    (x)(1);
+}
+
+fn a(x: i32) {}
+fn b(x: i32) {}
+fn c(x: i32) {}
+fn run(x: i32) {}
+fn ready(x: i32) -> bool { true }
+"#,
+    )
+    .expect("write main.rs");
+    fs::write(
+        dir.path().join("other.rs"),
+        "pub fn d(x: i32) {}\npub fn elsewhere() { crate::MAP[\"c\"](1); }\n",
+    )
+    .expect("write other.rs");
+
+    let graph = scan_no_cache(&dir);
+    let from = |file, name| {
+        let edges = edges_from(&graph, &find_node(&graph, file, name).id);
+        let edges = edges.into_iter().filter(|e| e.1 != Confidence::External);
+        let name = |id| &*graph.nodes.iter().find(|n| n.id == id).unwrap().name;
+        edges.map(|(id, c)| (name(id), c)).collect::<Vec<_>>()
+    };
+    let guess = |name| (name, Confidence::Heuristic);
+    let exact = |name| (name, Confidence::Exact);
+    let tables = ["a", "b", "a", "b", "c", "a", "b"].map(guess);
+    assert_eq!(from("main.rs", "indexed"), tables);
+    assert_eq!(
+        from("main.rs", "looked_up"),
+        [
+            guess("a"),
+            guess("b"),
+            guess("c"),
+            exact("run"),
+            exact("ready"),
+            guess("c"),
+            guess("c"),
+        ]
+    );
+    assert_eq!(
+        from("main.rs", "local"),
+        // The closure is not `other::d`, and a variable means nothing in its own initializer.
+        [
+            guess("a"),
+            guess("d"),
+            exact("run"),
+            exact("run"),
+            exact("run"),
+        ]
+    );
+    assert_eq!(from("main.rs", "unrelated"), []);
+    assert_eq!(from("other.rs", "elsewhere"), [guess("c")]);
+    assert!(graph.nodes.iter().all(|n| n.qualified_name != "x"));
+}
