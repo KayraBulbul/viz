@@ -1854,3 +1854,301 @@ fn a_receiver_of_unknown_type_is_ignored_when_it_leaves_too_many_guesses() {
     ];
     assert_calls(&graph, "U.cs::U.M", &calls);
 }
+
+#[test]
+fn delegates_kept_in_fields_lead_to_the_methods_stored_in_them() {
+    let (_dir, graph) = scan(&[
+        (
+            "Program.cs",
+            r#"using System.Collections.Generic;
+public class Program
+{
+    static readonly List<Command>? Commands = [new("exit", Exit), new Command(/* name */ "echo", Echo)];
+    static readonly Command Help = new Command { Name = "help", Run = Program.Help2 };
+    static void Main(string[] args)
+    {
+        foreach (var command in Commands) { if (command.Name == args[0]) command.Run(args); }
+        Help.Run?.Invoke(args);
+        (Help.Run)(args);
+        var run = Help.Run;
+        run(args);
+    }
+    static void Other(System.Action run, Job job) { run(); job.Run(1); job.Run(); Framework.Run(); }
+    static void Exit(string[] args) { }
+    static void Echo(string[] args) { }
+    static void Echo(int code, bool loud = false) { }
+    static void Help2(string[] args) { }
+    static void Unrelated(string[] args) { }
+    static void Name() { }
+    static void Hook() { var button = new Button(size: 2, hover: Echo); button.Click += Exit; }
+}
+"#,
+        ),
+        (
+            "Command.cs",
+            r#"public record Command(string Name, Action<string[]> Run);
+public class Job { public void Run(int id) { } }
+public delegate void Handler(string[] args);
+public class Button
+{
+    public Button(Handler hover, int size = 1) { _hover = hover; }
+    public event Handler Click;
+    private readonly Handler _hover;
+    void Press() { Click?.Invoke(null); }
+    void Hover() => _hover(null);
+}
+"#,
+        ),
+    ]);
+    let exit = ("Program.cs::Program.Exit", Heuristic);
+    let echo = [
+        ("Program.cs::Program.Echo(string[] args)", Heuristic),
+        (
+            "Program.cs::Program.Echo(int code, bool loud = false)",
+            Heuristic,
+        ),
+    ];
+    let help = ("Program.cs::Program.Help2", Heuristic);
+    let run = [exit, echo[0], echo[1], help].repeat(4);
+    assert_calls(&graph, "Program.cs::Program.Main", &run);
+    // A parameter called `run` is not the field, and `Job` and the framework have no such field.
+    let job = ("Command.cs::Job.Run", Exact);
+    let external = ("ext::*", External);
+    let other = [external, job, external, external];
+    assert_calls(&graph, "Program.cs::Program.Other", &other);
+    assert_calls(&graph, "Command.cs::Button.Press", &[exit]);
+    assert_calls(&graph, "Command.cs::Button.Hover", &echo);
+    assert!(find_node(&graph, "Program.cs", "Unrelated").is_entry_point);
+}
+
+#[test]
+fn delegates_kept_in_tables_lead_to_the_methods_stored_in_them() {
+    let (_dir, graph) = scan(&[(
+        "Shell.cs",
+        r#"using System.Collections.Generic;
+public class Shell
+{
+    readonly Dictionary<string, Action> table = new() { ["a"] = A, { "b", /* second */ B } };
+    static readonly (string, Action)[] pairs = { ("b", B), ("c", C) };
+    void Fill() { this.table["c"] = C; hooks.Add(A); }
+    void Index(string name) { table[name](); table[name].Invoke(); }
+    void Lookup(string name) { if (table.TryGetValue(name, out var run)) run(); }
+    void Loop() { foreach (var (name, run) in pairs) run(); }
+    void Hooks() { foreach (var hook in hooks) hook(); }
+    void Outside() { System.Action run = null; run(); sizes[0](); table.Value(); }
+    void Sizes() { sizes[0] = Size; other.Value = A; }
+    int Size => 1;
+    void A() { }
+    void B() { }
+    void C() { }
+}
+"#,
+    )]);
+    let [a, b, c] = ["A", "B", "C"].map(|name| (format!("Shell.cs::Shell.{name}"), Heuristic));
+    let [a, b, c] = [&a, &b, &c].map(|(name, confidence)| (name.as_str(), *confidence));
+    let external = ("ext::*", External);
+    let calls = |name: &str, expected: &[(&str, Confidence)]| {
+        assert_calls(&graph, &format!("Shell.cs::Shell.{name}"), expected);
+    };
+    calls("Index", &[a, b, c, a, b, c]);
+    calls("Lookup", &[external, a, b, c]);
+    calls("Loop", &[b, c]);
+    calls("Hooks", &[a]);
+    // `run` is another variable here, what is stored in `sizes` is no method, and a dictionary has
+    // no field called `Value`.
+    calls("Outside", &[external, external]);
+}
+
+#[test]
+fn an_event_only_leads_to_the_handlers_of_its_own_type() {
+    let (_dir, graph) = scan(&[(
+        "App.cs",
+        r#"public class Clock { public event Action Tick; void Raise() { Tick?.Invoke(); } }
+public class Game { public event Action Tick; public void Raise() => Tick(); }
+public class Chess : Game { }
+public class Alarm
+{
+    readonly Action Tick;
+    Alarm(Action Tick) { this.Tick = Tick ?? OnAlarm; }
+    void Raise() => Tick();
+    void OnAlarm() { }
+}
+public class App
+{
+    void Hook(Clock clock, Chess chess, Framework.Timer timer)
+    {
+        clock.Tick += OnClock;
+        chess.Tick += OnGame;
+        timer.Tick += OnTimer;
+        var alarm = new Alarm { Tick = OnPreset };
+    }
+    void OnClock() { }
+    void OnGame() { }
+    void OnTimer() { }
+    void OnPreset() { }
+}
+"#,
+    )]);
+    let clock = ("App.cs::App.OnClock", Heuristic);
+    assert_calls(&graph, "App.cs::Clock.Raise", &[clock]);
+    let game = ("App.cs::App.OnGame", Heuristic);
+    assert_calls(&graph, "App.cs::Game.Raise", &[game]);
+    let alarm = [
+        ("App.cs::Alarm.OnAlarm", Heuristic),
+        ("App.cs::App.OnPreset", Heuristic),
+    ];
+    assert_calls(&graph, "App.cs::Alarm.Raise", &alarm);
+}
+
+#[test]
+fn a_delegate_read_from_an_object_belongs_to_the_type_of_the_object() {
+    let (_dir, graph) = scan(&[(
+        "App.cs",
+        r#"public class Clock { public event Action Tick; public Action Execute; }
+public class Game
+{
+    public event Action Tick;
+    bool Execute() => true;
+    void Invoke(Clock clock) { clock.Tick?.Invoke(); clock?.Tick?.Invoke(); }
+    void Paren(Clock clock) { (clock.Tick)(); clock.Tick.Invoke(); }
+    void Local(Clock clock) { var tick = clock?.Tick; tick(); tick?.Invoke(); }
+    void Method(Clock clock) { clock.Execute?.Invoke(); }
+}
+public class Settings { public Clock Clock { get; set; } }
+public class App
+{
+    Action Execute, Tick;
+    void Hook(Clock clock, Game game) { clock.Tick += OnClock; game.Tick += OnGame; }
+    void With(Clock clock) { var other = clock with { Execute = OnExecute }; }
+    void Nested() { var settings = new Settings { Clock = { Execute = OnNested } }; }
+    void Own() { Tick(); Execute(); }
+    void OnClock() { }
+    void OnGame() { }
+    void OnExecute() { }
+    void OnNested() { }
+}
+"#,
+    )]);
+    let clock = ("App.cs::App.OnClock", Heuristic);
+    for name in ["Invoke", "Paren", "Local"] {
+        assert_calls(&graph, &format!("App.cs::Game.{name}"), &[clock, clock]);
+    }
+    let execute = ["App.cs::App.OnExecute", "App.cs::App.OnNested"];
+    assert_calls(
+        &graph,
+        "App.cs::Game.Method",
+        &execute.map(|id| (id, Heuristic)),
+    );
+    let external = ("ext::*", External);
+    assert_calls(&graph, "App.cs::App.Own", &[external, external]);
+}
+
+#[test]
+fn types_of_one_name_keep_the_arguments_of_their_constructors_apart() {
+    let relay = "class Relay { readonly Action run; public Relay(Action run) { this.run = run; } \
+                 public void Execute() => run(); }";
+    let sources = [
+        format!("namespace Ui; {relay}"),
+        format!(
+            "namespace Ui; {}",
+            relay.replace("class Relay", "class Relay<T>")
+        ),
+        format!("namespace Net; {relay}"),
+        format!("namespace Net; class Outer {{ {relay} }}"),
+    ];
+    let app = r#"using Ui;
+class None { public None(Action run) { } }
+class App
+{
+    Action run;
+    Relay plain = new(Plain);
+    void Make()
+    {
+        var generic = new Relay<int>(run: Generic);
+        var net = new Net.Relay(Net);
+        var nested = new Net.Outer.Relay(Nested);
+        var none = new None(Lost);
+        run();
+    }
+    static void Plain() { }
+    static void Generic() { }
+    static void Net() { }
+    static void Nested() { }
+    static void Lost() { }
+}
+"#;
+    let [plain, generic, net, nested] = sources.each_ref().map(String::as_str);
+    let (_dir, graph) = scan(&[
+        ("Plain.cs", plain),
+        ("Generic.cs", generic),
+        ("Net.cs", net),
+        ("Nested.cs", nested),
+        ("App.cs", app),
+    ]);
+    let caller = "Relay.Execute";
+    assert_calls(
+        &graph,
+        &format!("Plain.cs::{caller}"),
+        &[("App.cs::App.Plain", Heuristic)],
+    );
+    assert_calls(
+        &graph,
+        &format!("Generic.cs::{caller}"),
+        &[("App.cs::App.Generic", Heuristic)],
+    );
+    assert_calls(
+        &graph,
+        &format!("Net.cs::{caller}"),
+        &[("App.cs::App.Net", Heuristic)],
+    );
+    assert_calls(
+        &graph,
+        &format!("Nested.cs::Outer.{caller}"),
+        &[("App.cs::App.Nested", Heuristic)],
+    );
+    // Its constructor has no field for it, and least of all is it kept in the caller's own.
+    assert!(find_node(&graph, "App.cs", "Lost").is_entry_point);
+}
+
+#[test]
+fn a_primary_constructor_parameter_keeps_a_delegate_but_is_no_member() {
+    let (_dir, graph) = scan(&[(
+        "App.cs",
+        r#"public class Foo { public void Go() { } }
+public class Bar { public void Go() { } }
+public class Base { protected Bar dep = new Bar(); }
+public class Derived(Foo dep) : Base { void Call() { this.dep.Go(); } }
+public class Session(Foo? foo)
+{
+    private readonly Foo foo = foo ?? new Foo();
+    void Start() { this.foo.Go(); }
+}
+public class Job(Action run) { void Execute() => run(); }
+public record Step(Action Run, Action Undo);
+public class App
+{
+    void Make() { new Job(OnRun); }
+    void Chain(Step step) { var other = step with { Run = OnRun } with { Undo = OnUndo }; }
+    void Undo(Step step) { step.Undo(); }
+    void OnRun() { }
+    void OnUndo() { }
+}
+"#,
+    )]);
+    assert_calls(&graph, "App.cs::Derived.Call", &[("App.cs::Bar.Go", Exact)]);
+    assert_calls(
+        &graph,
+        "App.cs::Session.Start",
+        &[("App.cs::Foo.Go", Exact)],
+    );
+    assert_calls(
+        &graph,
+        "App.cs::Job.Execute",
+        &[("App.cs::App.OnRun", Heuristic)],
+    );
+    assert_calls(
+        &graph,
+        "App.cs::App.Undo",
+        &[("App.cs::App.OnUndo", Heuristic)],
+    );
+}

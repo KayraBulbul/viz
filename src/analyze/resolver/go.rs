@@ -1,4 +1,5 @@
 use super::*;
+use crate::analyze::go::is_go_exported;
 
 /// Top-level standard library packages, sorted. They have no dot in their first path element.
 #[rustfmt::skip]
@@ -35,6 +36,38 @@ impl<'a> ResolverCtx<'a> {
                     && !declares_file_private(&self.files[info.file_idx], callee_name)
             })
             .collect()
+    }
+
+    /// A number for the package of the Go file `file_idx`, if only that can use a field or
+    /// variable `name`.
+    pub(super) fn go_private_package(&self, file_idx: usize, name: &str) -> Option<usize> {
+        let file = &self.files[file_idx];
+        let is_private = file.language == Language::Go && !is_go_exported(name);
+        let package = self.go_package_files(file);
+        package.first().copied().filter(|_| is_private)
+    }
+
+    /// Whether the call at `site` may lead to `slot`: a field that a struct in its package or an
+    /// imported one has, unlike `t.Run()` and `err.Error()`, or a table, unlike the function in
+    /// `slices.Sort[[]int](x)`.
+    pub(super) fn go_may_use(&self, site: &CallSite, slot: &Slot) -> bool {
+        let name = match slot {
+            _ if site.family != LanguageFamily::Go => return true,
+            Slot::Field(name) => name,
+            _ => return !matches!(self.resolve_go_imports(site), ImportLookup::ExternalImport),
+        };
+        let mut visible = self.go_visible_fields.borrow_mut();
+        let visible = visible.entry((site.file_idx, name.clone()));
+        *visible.or_insert_with(|| {
+            let declaring = self.by_go_field.of(LanguageFamily::Go).get(&**name);
+            let declares = |files: &[usize]| {
+                let mut declaring = declaring.into_iter().flatten();
+                declaring.any(|file_idx| files.binary_search(file_idx).is_ok())
+            };
+            let mut imports = site.file.imports.iter();
+            declares(self.go_package_files(site.file))
+                || imports.any(|imp| declares(self.go_files_for_import(&imp.source_hint)))
+        })
     }
 
     pub(super) fn go_files_for_import(&self, import_path: &str) -> &'a [usize] {

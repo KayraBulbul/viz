@@ -90,7 +90,32 @@ pub struct RawCall {
     pub binding: usize,
     /// Lua: the callee may be something else than what it is bound to.
     pub uncertain: bool,
+    /// Where the function is kept, for `TABLE[key](x)` and `(c.run)(x)`, which name no function.
+    pub slot: Option<Box<Slot>>,
     pub csharp: Option<Box<csharp::CsharpCall>>,
+}
+
+/// A place that keeps functions as values. Only its name is known, not the object it is in.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Slot {
+    /// A field called this, of anything: `x.run`.
+    Field(String),
+    /// Any element of the array or map called this: `COMMANDS[key]`.
+    Element(String),
+    /// The field at this position of a type, for `Command{"exit", exit}`.
+    Position(String, usize),
+}
+
+/// A local variable that was read from a field or a table: `run := COMMANDS[key]`.
+#[derive(Debug, Clone)]
+pub struct RawHeld {
+    pub name: String,
+    pub slot: Slot,
+    /// The bytes in which the name means this variable.
+    pub range: Range<usize>,
+    /// Assigned, not declared, so it may also be the function of its name:
+    /// `let run = () => {}; if (c.run) run = c.run;`
+    pub is_assigned: bool,
 }
 
 impl RawDef {
@@ -133,6 +158,7 @@ impl RawCall {
             is_constructor_call: false,
             binding: 0,
             uncertain: false,
+            slot: None,
             csharp: None,
         }
     }
@@ -167,6 +193,11 @@ pub struct ExtractedFile {
     pub is_script: bool,
     /// C#: the types of the fields, properties and methods of each type, as written.
     pub member_types: HashMap<String, HashMap<String, String>>,
+    /// The functions this file keeps as values (as if it called them there), and where.
+    pub stored: Vec<(Slot, RawCall)>,
+    pub held: Vec<RawHeld>,
+    /// The fields of each type in order, for `Slot::Position`.
+    pub type_fields: HashMap<String, Vec<String>>,
     pub line_count: usize,
 }
 
@@ -189,6 +220,9 @@ impl ExtractedFile {
                 LanguageFamily::Python | LanguageFamily::JsTs | LanguageFamily::Lua
             ),
             member_types: HashMap::default(),
+            stored: Vec::new(),
+            held: Vec::new(),
+            type_fields: HashMap::default(),
             line_count: source.lines().count().max(1),
         }
     }

@@ -458,12 +458,13 @@ export function run(): void {
             ("ext::useState", Confidence::External),
             ("ext::Client", Confidence::External),
             (get_obj.id.as_str(), Confidence::Exact),
-            ("ext::.parse", Confidence::External),
+            // `getObj` returns `{ parse }`.
+            (free_parse.id.as_str(), Confidence::Heuristic),
         ]
     );
     assert!(!run_edges
         .iter()
-        .any(|(id, _)| *id == local_fs.id || *id == local_pg.id || *id == free_parse.id));
+        .any(|(id, _)| *id == local_fs.id || *id == local_pg.id));
     assert!(graph.nodes.iter().any(|n| n.name == "deep"));
 }
 
@@ -2071,4 +2072,252 @@ export function t() { new Foo(); }
         edges_from(&graph, &t.id),
         vec![(foo.id.as_str(), Confidence::Exact)]
     );
+}
+
+fn scan_files(files: &[(&str, &str)]) -> Graph {
+    let dir = TempDir::new().expect("temp dir");
+    for (path, source) in files {
+        fs::write(dir.path().join(path), source).expect("write file");
+    }
+    scan_no_cache(&dir)
+}
+
+/// The names of the project functions that `caller` calls, best guesses only.
+fn guesses<'a>(graph: &'a Graph, file: &str, caller: &str) -> Vec<&'a str> {
+    let edges = edges_from(graph, &find_node(graph, file, caller).id);
+    let guesses = edges.iter().filter(|e| e.1 == Confidence::Heuristic);
+    let nodes = guesses.map(|&(id, _)| graph.nodes.iter().find(|n| n.id == id));
+    nodes.map(|n| &*n.expect("node").qualified_name).collect()
+}
+
+#[test]
+fn calls_through_fields_lead_to_the_functions_stored_in_them() {
+    let graph = scan_files(&[
+        (
+            "main.tsx",
+            r#"
+import { echo, exit } from './fns';
+import * as fns from './fns';
+import { Command, Job } from './command';
+
+const commands = [
+  { name: "exit", run: exit },
+  // A comment is no command.
+  { name: "help", run: fns.help },
+];
+function loop() { for (const command of commands) command.run(1); }
+function destructured() { for (const { run } of commands) run(1); }
+function positional() { new Command("echo", /* the function */ echo).start(); }
+function untyped() { new Job("echo", echo).callback(); }
+function assigned(job) { job.done = exit; job.done(); }
+
+function Page() {
+  const close = () => {};
+  return <Dialog onClose={close} />;
+}
+function Dialog({ onClose }) { onClose(); }
+"#,
+        ),
+        (
+            "command.ts",
+            r#"
+export class Command { constructor(public name: string, public start: () => void) {} }
+export class Job {
+  constructor(name: string, callback = () => {}) { this.callback = callback; }
+}
+function local() { class Command { constructor(public other: string, public wrong: string) {} } }
+"#,
+        ),
+        (
+            "fns.js",
+            "function exit() {}\nfunction echo() {}\nfunction help() {}\nmodule.exports = { exit, echo, help };\n",
+        ),
+    ]);
+    let from = |caller| guesses(&graph, "main.tsx", caller);
+    assert_eq!(from("loop"), ["exit", "help"]);
+    assert_eq!(from("destructured"), ["exit", "help"]);
+    let constructors = ["Command.constructor", "local.Command.constructor"];
+    assert_eq!(from("positional")[..2], constructors);
+    assert_eq!(from("positional")[2..], ["echo"]);
+    assert_eq!(from("untyped"), ["echo"]);
+    assert_eq!(from("assigned"), ["exit"]);
+    assert_eq!(from("Dialog"), ["Page.close"]);
+}
+
+#[test]
+fn calls_through_tables_lead_to_the_functions_stored_in_them() {
+    let graph = scan_files(&[(
+        "main.js",
+        r#"
+function a() {}
+function b() {}
+function c() {}
+const TABLE = { a, /* two */ bee: b, own() {}, arrow: () => {} };
+const LIST = Object.freeze([b, c]);
+const MAP = new Map([["a", a], ["b", b]]);
+MAP.set("c", c);
+const added = {};
+added["a"] = a;
+added["b"] = b;
+
+function indexed(name) { TABLE[name]?.(1); }
+function field() { TABLE.bee(); }
+function checked(name) { const run = TABLE[name] || a; if (run) run(1); }
+function mapped(name) { MAP.get(name)(1); }
+function entries() { for (const [name, run] of Object.entries(added)) run(name); }
+function each() { LIST.forEach((run) => run(1)); }
+"#,
+    )]);
+    let from = |caller| guesses(&graph, "main.js", caller);
+    let table = ["TABLE.arrow", "TABLE.own", "a", "b"];
+    assert_eq!(from("indexed"), table);
+    assert_eq!(from("field"), ["b"]);
+    assert_eq!(from("checked"), table);
+    assert_eq!(from("mapped"), ["a", "b", "c"]);
+    assert_eq!(from("entries"), ["a", "b"]);
+    assert_eq!(from("each"), ["b", "c"]);
+}
+
+#[test]
+fn stored_functions_do_not_replace_real_ones_or_built_in_methods() {
+    let graph = scan_files(&[(
+        "main.js",
+        r#"
+function run() {}
+function other() {}
+function get() {}
+function map() {}
+export const api = { get, map };
+export default { exported: other };
+const config = { run: other };
+
+function scoped(x) {
+  if (x) { const run = config.run; run(); }
+  for (const { run } of [config]) run();
+  try {} catch ({ run }) {}
+  run();
+}
+function hidden() {
+  const run = config.run;
+  return () => { const run = () => {}; run(); };
+}
+function builtin(cache) { cache.get("x"); cache.map((x) => x); }
+class Shape { get other() {} toOptions() { return { size: this.other, length: this.length }; } }
+class Text { length() {} }
+function unrelated(x) { x.size(); x.exported(); x[0](1); }
+"#,
+    )]);
+    let from = |caller| guesses(&graph, "main.js", caller);
+    let scoped = find_node(&graph, "main.js", "scoped");
+    let id = |name| find_node(&graph, "main.js", name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, &scoped.id),
+        [
+            (id("other"), Confidence::Heuristic),
+            (id("other"), Confidence::Heuristic),
+            (id("run"), Confidence::Exact),
+        ]
+    );
+    let hidden = find_node(&graph, "main.js", "hidden");
+    assert_eq!(
+        edges_from(&graph, &hidden.id),
+        [(id("hidden.run"), Confidence::Exact)]
+    );
+    assert!(from("builtin").is_empty());
+    assert!(from("unrelated").is_empty());
+}
+
+#[test]
+fn destructured_names_of_types_and_modules_are_no_stored_functions() {
+    let graph = scan_files(&[
+        (
+            "main.ts",
+            r#"
+import { format } from './lib';
+function other() {}
+export const helpers = { format: other, exportPdf: other };
+interface Renderer {
+  ({ format }: Options): string;
+  new ({ format }: Options): Renderer;
+  render({ format }: Options): void;
+}
+type Make = abstract new ({ format }: Options) => Renderer;
+type Render = ({ format }: Options) => string;
+abstract class Base { abstract render({ format }: Options): void; }
+declare function render({ format }: Options): void;
+
+function show(x: string) { format(x); }
+async function load() { const { exportPdf } = await import('./lib'); exportPdf(); }
+function chained() { import('./lib').then(({ exportPdf }) => exportPdf()); }
+function fallback(key) { const run = helpers[key] || show || load; run(); }
+"#,
+        ),
+        (
+            "lib.ts",
+            "export function format(x: string) {}\nexport function exportPdf() {}\n",
+        ),
+    ]);
+    let show = find_node(&graph, "main.ts", "show");
+    let format = find_node(&graph, "lib.ts", "format");
+    assert_eq!(
+        edges_from(&graph, &show.id),
+        [(format.id.as_str(), Confidence::Exact)]
+    );
+    let from = |caller| guesses(&graph, "main.ts", caller);
+    assert_eq!(from("load"), ["exportPdf"]);
+    assert_eq!(from("chained"), ["exportPdf"]);
+    assert_eq!(from("fallback"), ["other"]);
+}
+
+#[test]
+fn long_chains_of_calls_through_tables_stay_small() {
+    let chain = format!("x{};\n", ".t[1](2)".repeat(40_000));
+    let graph = scan_files(&[("main.js", &chain)]);
+    assert!(graph.edges.is_empty());
+}
+
+#[test]
+fn a_local_function_replaced_by_a_stored_one_may_still_be_called() {
+    let graph = scan_files(&[(
+        "main.js",
+        r#"
+function trim(b) {}
+function payload(opts) {
+  let modify = (b) => b;
+  if (opts.modify) modify = opts.modify;
+  modify(1);
+}
+payload({ modify: trim });
+"#,
+    )]);
+    let payload = find_node(&graph, "main.js", "payload");
+    let id = |name| find_node(&graph, "main.js", name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, &payload.id),
+        [
+            (id("payload.modify"), Confidence::Exact),
+            (id("trim"), Confidence::Heuristic),
+        ]
+    );
+}
+
+#[test]
+fn a_function_of_the_file_replaced_by_a_stored_one_may_still_be_called() {
+    let graph = scan_files(&[(
+        "main.js",
+        r#"
+let log = () => {};
+function configure(opts) { if (opts.log) log = opts.log; log(); }
+function unpack(opts) { ({ log } = opts); log(); }
+function shadow(opts) { const { log } = opts; log(); }
+function other() {}
+configure({ log: other });
+"#,
+    )]);
+    let id = |name| find_node(&graph, "main.js", name).id.as_str();
+    let other = (id("other"), Confidence::Heuristic);
+    let log = (id("log"), Confidence::Exact);
+    assert_eq!(edges_from(&graph, id("configure")), [log, other]);
+    assert_eq!(edges_from(&graph, id("unpack")), [log, other]);
+    assert_eq!(edges_from(&graph, id("shadow")), [other]);
 }

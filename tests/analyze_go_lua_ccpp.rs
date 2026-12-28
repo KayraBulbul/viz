@@ -1349,6 +1349,330 @@ func main() { cmd.Execute() }
     assert_eq!(graph.entry_points, [main.id.clone(), module.id.clone()]);
 }
 
+/// Writes the files of a Go module called `example.com/app` and scans it.
+fn scan_go(files: &[(&str, &str)]) -> Graph {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(dir.path().join("go.mod"), "module example.com/app\n").expect("write go.mod");
+    for (name, source) in files {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        fs::write(path, source).expect("write file");
+    }
+    scan_no_cache(&dir)
+}
+
+/// The project functions that `caller` calls: exact ones, and guesses as `~name`.
+fn go_callees(graph: &Graph, file: &str, caller: &str) -> Vec<String> {
+    let caller = &find_node(graph, file, caller).id;
+    let edges = graph.edges.iter().filter(|e| e.caller_id == *caller);
+    let edges = edges.filter(|e| e.confidence != Confidence::External);
+    edges
+        .map(|e| {
+            let callee = graph.nodes.iter().find(|n| n.id == e.callee_id);
+            let name = &callee.expect("callee").qualified_name;
+            match e.confidence {
+                Confidence::Exact => name.clone(),
+                _ => format!("~{name}"),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn go_calls_through_struct_fields_lead_to_the_functions_stored_in_them() {
+    let graph = scan_go(&[
+        (
+            "main.go",
+            r#"package main
+
+import "example.com/app/cmds"
+
+var builtins = []Command{
+	{"echo", echo}, // the first
+	{"exit", cmds.Exit},
+	{name: "type", run: typeOf},
+}
+var pointers = map[string]*Command{"help": {"help", help}, "cd": &Command{run: cd}}
+var embedded = Embedded{Shell{}, name}
+var other = Other{run: unrelated}
+
+func main() {
+	for _, command := range builtins {
+		command.run()
+	}
+	if command, ok := pointers["help"]; ok {
+		command.run()
+	}
+}
+
+func (s *Shell) assigned() {
+	h := &Hooks{}
+	h.OnExit = s.exit
+	(h.OnExit)()
+	start := h.OnExit
+	start()
+	cmds.Exit()
+}
+
+func locals(echo func()) {
+	type Command struct{ last func() }
+	x := Late{echo}
+	x.late()
+	embedded.after()
+}
+
+func echo()      {}
+func typeOf()    {}
+func help()      {}
+func cd()        {}
+func unrelated() {}
+func name()      {}
+"#,
+        ),
+        (
+            "command.go",
+            r#"package main
+
+type Command struct {
+	name string
+	run  func()
+}
+type Hooks struct{ OnStart, OnExit func() }
+type Late struct{ late func() }
+type Shell struct{}
+type Embedded struct {
+	Shell
+	after func()
+}
+
+func (s *Shell) exit() {}
+
+func TestShell(t *testing.T) { t.Run("", nil) }
+"#,
+        ),
+        (
+            "cmds/cmds.go",
+            r#"package cmds
+
+type Runner struct {
+	Run func()
+	run func()
+}
+
+var runner = Runner{Exit, private}
+
+func Exit()    { runner.run() }
+func private() {}
+"#,
+        ),
+    ]);
+    let from = |caller| go_callees(&graph, "main.go", caller);
+    let run = ["~Exit", "~cd", "~echo", "~help", "~typeOf", "~unrelated"];
+    assert_eq!(from("main"), [run, run].concat());
+    // `cmds.Exit` is known, whatever is stored in a field `Exit`.
+    assert_eq!(
+        from("Shell.assigned"),
+        ["~Shell.exit", "~Shell.exit", "Exit"]
+    );
+    assert_eq!(from("locals"), ["~name"]);
+    // This package has no field `Run`, and a lowercase one belongs to its package.
+    assert_eq!(go_callees(&graph, "command.go", "TestShell"), [""; 0]);
+    assert_eq!(go_callees(&graph, "cmds/cmds.go", "Exit"), ["~private"]);
+}
+
+#[test]
+fn go_stored_functions_follow_scopes_named_tables_and_imports() {
+    let graph = scan_go(&[
+        (
+            "main.go",
+            r#"package main
+
+import "slices"
+
+type commands []command
+type fns []func()
+
+var tbl = commands{{name: "y", run: a}, {"z", b}}
+var fs = fns{c}
+var Sort = []func(){a}
+
+func named() {
+	tbl[0].run()
+	fs[0]()
+}
+
+func param(x command) {
+	run := x.run
+	func(run func()) { run() }(nil)
+	for _, run := range fs {
+		run()
+	}
+	run()
+}
+
+func scopes(x command) {
+	run := x.run
+	{
+		run := func() {}
+		run()
+	}
+}
+
+func values(xs []int) {
+	slices.Sort[[]int](xs)
+	c := config{exit: c}
+	c.exit()
+}
+
+func (s *server) start() {
+	o := opts{cb: s.onDone}
+	o.cb()
+}
+
+var now = func() {}
+
+func replaced(x command) {
+	run := func() {}
+	if x.name != "" {
+		run = x.run
+	}
+	run()
+}
+
+func setNow(x command) {
+	now = x.run
+	now()
+}
+
+func copied(x command) {
+	run := x.run
+	var cb func(run int)
+	run()
+	{
+		run := run
+		run()
+	}
+}
+
+func a() {}
+func b() {}
+func c() {}
+"#,
+        ),
+        (
+            "types.go",
+            r#"package main
+
+type command struct {
+	name string
+	run  func()
+}
+type config struct{ exit func() }
+type opts struct{ cb func() }
+type server struct{ onDone func() }
+type other struct{}
+
+var more = Elsewhere{{exit: b}}
+
+func (o *other) onDone() {}
+"#,
+        ),
+    ]);
+    let from = |caller| go_callees(&graph, "main.go", caller);
+    assert_eq!(from("named"), ["~a", "~b", "~c"]);
+    assert_eq!(from("param"), ["~c", "~a", "~b"]);
+    assert_eq!(from("scopes"), ["scopes.run"]);
+    // `config{exit: c}` means the function `c`: the variable is only there after it.
+    assert_eq!(from("values"), ["~b", "~c"]);
+    // `s.onDone` is a field, not the method of another type.
+    assert_eq!(from("server.start"), [""; 0]);
+    // A closure that is replaced sometimes is still called.
+    assert_eq!(from("replaced"), ["~a", "~b", "replaced.run"]);
+    assert_eq!(from("setNow"), ["~a", "~b", "now"]);
+    // The parameter in the type of `cb` is no variable.
+    assert_eq!(from("copied"), ["~a", "~b", "~a", "~b"]);
+}
+
+#[test]
+fn go_calls_through_tables_and_variables_lead_to_the_functions_stored_in_them() {
+    let graph = scan_go(&[
+        (
+            "main.go",
+            r#"package main
+
+import "example.com/app/lib"
+
+var table = map[string]func(int){"a": a, /* last */ "b": b}
+
+type server struct{ handlers map[string]func(int) }
+
+func indexed(key string, s *server) {
+	table["a"](1)
+	table[key](1)
+	s.handlers["c"] = c
+	s.handlers[key](1)
+}
+
+func checked(key string) {
+	if f, ok := table[key]; ok {
+		f(1)
+	}
+	f(1)
+	var g func(int)
+	if key != "" {
+		g = table[key]
+	}
+	g(1)
+}
+
+func looped() {
+	list := []func(int){b, nil, c}
+	for i, f := range list {
+		f(i)
+	}
+	f(1)
+}
+
+func others(key string, hooks []func(int)) {
+	hooks[0](1)
+	Map[int](1)
+	Map[int, string](1, "x")
+	(lib.Number)(1)
+	x, y := lib.Two(), table[key]
+	x(1)
+	y(1)
+}
+
+func Map[T any](x ...any) {}
+func a(x int) {}
+func b(x int) {}
+func c(x int) {}
+func f(x int) {}
+"#,
+        ),
+        (
+            "lib/lib.go",
+            r#"package lib
+
+type Number int
+
+var hooks = []func(int){wrong}
+
+func Two() func(int) { return nil }
+func wrong(x int) {}
+"#,
+        ),
+    ]);
+    let from = |caller| go_callees(&graph, "main.go", caller);
+    assert_eq!(from("indexed"), ["~a", "~b", "~a", "~b", "~c"]);
+    assert!(graph.nodes.iter().all(|node| node.id != "ext::table"));
+    // Outside the `if` and the loop, `f` is the function again.
+    assert_eq!(from("checked"), ["~a", "~b", "f", "~a", "~b"]);
+    assert_eq!(from("looped"), ["~b", "~c", "f"]);
+    // The `hooks` of another package are others.
+    assert_eq!(from("others"), ["Map", "Map", "Two", "~a", "~b"]);
+}
+
 #[test]
 fn cpp_qualified_call_written_with_spaces_resolves() {
     let dir = TempDir::new().expect("temp dir");
@@ -2312,6 +2636,431 @@ function screen:own() self:gsub() end
             heuristic("defs.lua::M.find:11"),
             // `self` is an object, so this may be inherited.
             heuristic("defs.lua::M.gsub:3"),
+        ]
+    );
+}
+
+#[test]
+fn lua_calls_through_fields_lead_to_the_functions_stored_in_them() {
+    let files = [
+        (
+            "main.lua",
+            r#"local cmds = require("cmds")
+local function echo() end
+local function run() end
+local function unrelated() end
+local commands = {
+  { name = "echo", run = echo }, -- the first
+  { name = "exit", run = cmds.exit },
+}
+local M = { other = unrelated }
+M.run = run
+function M.main(line)
+  for _, command in ipairs(commands) do
+    command.run(line)
+    command:run()
+    local go = command and command.run or echo
+    go(line)
+  end
+  commands[1].run()
+  M.run()
+  vim.fn.run()
+  line:other()
+  line:format()
+end
+function M.set(command)
+  command.stop = run
+  command.format = echo
+  command.stop()
+  command.start()
+end
+return M
+"#,
+        ),
+        (
+            "cmds.lua",
+            "local M = {}\nfunction M.exit() end\nreturn M\n",
+        ),
+    ];
+    let stored = [
+        heuristic("cmds.lua::M.exit:2"),
+        heuristic("main.lua::echo:2"),
+    ];
+    let mut expected = vec![external("ipairs")];
+    expected.extend(stored.iter().cycle().take(8).cloned());
+    expected.extend([
+        // What a module exports is not a field of anything else.
+        exact("main.lua::run:3"),
+        external("vim.fn.run"),
+        external(".other"),
+        // Mostly a string.
+        external(".format"),
+        heuristic("main.lua::run:3"),
+        external(".start"),
+    ]);
+    assert_eq!(lua_callees(&files, "main.lua"), expected);
+}
+
+#[test]
+fn lua_calls_through_tables_lead_to_the_functions_stored_in_them() {
+    let source = r#"local function exit() end
+local function echo() end
+local function run() end
+local commands = { exit = exit, ["echo"] = echo }
+local late = {}
+late.stop = function() end
+function late.start() end
+return function(name)
+  commands[name](1)
+  local f = commands[name]
+  if f then f(1) end
+  for _, --[[ each ]] g in pairs(commands) do g() end
+  late[name]()
+  local set = {}
+  set[name] = run
+  set[name]()
+  do
+    local run = commands[name]
+    run()
+  end
+  run()
+  local cb = name.cb
+  cb = function() end
+  cb()
+  g()
+  vim.fn[name]()
+  commands["echo"]()
+  local echo = name.echo or echo
+  echo()
+end
+"#;
+    let commands = [heuristic("main.lua::echo:2"), heuristic("main.lua::exit:1")];
+    let mut expected = [commands.clone(), commands.clone()].concat();
+    expected.push(external("pairs"));
+    expected.extend(commands.clone());
+    expected.extend([
+        heuristic("main.lua::late.start:7"),
+        heuristic("main.lua::late.stop:6"),
+        heuristic("main.lua::run:3"),
+    ]);
+    expected.extend(commands);
+    expected.extend([
+        // `run` and `g` only mean the element inside their blocks.
+        exact("main.lua::run:3"),
+        exact("main.lua::cb:23"),
+        external("g"),
+        // A constant key names one of them, and a variable may default to what it hides.
+        exact("main.lua::echo:2"),
+        exact("main.lua::echo:2"),
+    ]);
+    assert_eq!(lua_callees(&[("main.lua", source)], "main.lua"), expected);
+}
+
+#[test]
+fn lua_stored_functions_keep_to_the_names_and_values_that_hold_them() {
+    let main = r#"local function echo() end
+local fn = { echo = echo }
+local key = "x"
+return function(obj, name)
+  local map = { [key] = echo, ["quoted"] = echo }
+  obj.key()
+  obj.quoted()
+  local cb = name.quoted
+  cb = require("t").f
+  cb()
+  local ok, m = false, name.quoted
+  ok, m = pcall(require, "t")
+  m.f()
+  local g = name.quoted
+  obj, name[g()] = (function() local function g() end g() end)(), 1
+  g()
+  local cmd = fn[name]
+  cmd.meta = {}
+  cmd()
+  obj, name[cmd()] = cmd(), 1
+  for _, f in pairs(vim.fn) do f() end
+  local t = require("t")
+  t.f = wrap(t.f)
+  local command = { run = t.f }
+  t.f()
+end
+"#;
+    let files = [
+        ("main.lua", main),
+        ("t.lua", "local M = {}\nfunction M.f() end\nreturn M\n"),
+    ];
+    let echo = heuristic("main.lua::echo:1");
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [
+            external(".key"),
+            echo.clone(),
+            heuristic("t.lua::M.f:2"),
+            heuristic("t.lua::M.f:2"),
+            echo.clone(),
+            exact("main.lua::g:15"),
+            echo.clone(),
+            echo.clone(),
+            echo.clone(),
+            echo,
+            external("pairs"),
+            external("f"),
+            external("wrap"),
+            heuristic("t.lua::M.f:2"),
+        ]
+    );
+}
+
+#[test]
+fn lua_stored_functions_do_not_stand_in_for_too_many_methods() {
+    let mut classes = String::new();
+    for i in 0..9 {
+        classes += &format!("local C{i} = {{}}\nfunction C{i}:new() end\n");
+    }
+    let main = r#"local function make() end
+return function(x)
+  x.factory = { new = make, build = make }
+  x:new()
+  x:build()
+end
+"#;
+    let files = [("classes.lua", classes.as_str()), ("main.lua", main)];
+    assert_eq!(
+        lua_callees(&files, "main.lua"),
+        [external(".new"), heuristic("main.lua::make:1")]
+    );
+}
+
+#[test]
+fn c_calls_through_fields_and_tables_lead_to_the_functions_stored_in_them() {
+    let dir = TempDir::new().expect("temp dir");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).expect("write");
+    write(
+        "command.h",
+        "struct command { const char *name; /* what it does */ void (*run)(int), (*help)(int); };\n",
+    );
+    write(
+        "main.c",
+        r#"#include "command.h"
+typedef void (*Handler)(int);
+enum { LIMIT = 2 };
+int count = 1;
+static void cmd_exit(int x) {}
+static void cmd_echo(int x) {}
+static void cmd_type(int x) {}
+static void on_a(int x) {}
+static void on_b(int x) {}
+static void help(int x) {}
+static void run(int x) {}
+static void size(int x) {}
+static const struct command commands[] = {
+    // first
+    {"exit", /* why */ cmd_exit, help},
+    {"echo", (Handler)cmd_echo},
+    [LIMIT] = {.name = "type", .run = cmd_type},
+};
+static struct { int limit; Handler on; } hooks[] = {{count, on_a}, {LIMIT, on_b}};
+void (*handlers[])(int) = {on_a, count};
+
+int main(int argc, char **argv) {
+    const struct command *c = &commands[argc];
+    c->run(1);
+    (*c->run)(2);
+    c->help(3);
+    handlers[argc](4);
+    (*handlers[argc])(5);
+    hooks[0].on(6);
+    if (argc) {
+        void (*run)(int) = handlers[0];
+        run(7);
+        (*run)(8);
+    }
+    run(9);
+    (*argv)(10);
+}
+
+void init(struct command *c, int size) {
+    Handler g;
+    c->on_exit = on_b;
+    c->size = size;
+    g = c->on_exit;
+    g(1);
+    c->size(2);
+}
+"#,
+    );
+    let graph = scan_no_cache(&dir);
+    let to = |name, confidence| (find_node(&graph, "main.c", name).id.as_str(), confidence);
+    let guess = |name| to(name, Confidence::Heuristic);
+    let run = [guess("cmd_echo"), guess("cmd_exit"), guess("cmd_type")];
+    let mut expected = run.repeat(2);
+    expected.extend([guess("help"), guess("on_a"), guess("on_a")]);
+    expected.extend([guess("on_a"), guess("on_b"), guess("on_a"), guess("on_a")]);
+    // Outside the `if`, `run` is the function again.
+    expected.push(to("run", Confidence::Exact));
+    let edges = |name| edges_from(&graph, &find_node(&graph, "main.c", name).id);
+    assert_eq!(edges("main"), expected);
+    // The parameter `size` is not the function.
+    assert_eq!(
+        edges("init"),
+        [guess("on_b"), ("ext::.size", Confidence::External)]
+    );
+}
+
+#[test]
+fn cpp_calls_through_containers_lead_to_the_functions_stored_in_them() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.cpp"),
+        r#"#include <map>
+#include <vector>
+using Handler = void (*)(int);
+struct Command { std::string name; Handler run; };
+struct Shell {
+    int count;
+    int size() { return count; }
+    static void help(int) {}
+    void set(int size) { box.size = size; }
+};
+void a(int) {}
+void b(int) {}
+void c(int) {}
+void run(int) {}
+std::vector<Command> commands = {{"a", a}, {"b", b}};
+std::map<std::string, void (*)(int)> table{{"c", /* why */ &c}, {"help", Shell::help}};
+Command single{"c", c};
+void f(int) {}
+Command *made() { return new Command{"f", f}; }
+namespace app {
+void d(int) {}
+namespace detail { void e(int) {} }
+Handler handlers[] = {d, detail::e, a};
+void in_namespace(int i) { handlers[i](1); }
+}
+struct Clock { void second() {} };
+std::vector<Clock> clocks;
+void tick() { for (auto& clock : clocks) clock.second(); }
+auto value = (table["c"])(0);
+
+void in_loops() {
+    for (const auto& command : commands) command.run(1);
+    for (const auto& [name, run] : table) run(2);
+    run(3);
+}
+
+void looked_up() {
+    if (auto it = table.find("c"); it != table.end()) it->second(1);
+    if (auto run = table.at("c")) run(2);
+    table["b"](3);
+    run(4);
+}
+"#,
+    )
+    .expect("write");
+    let graph = scan_no_cache(&dir);
+    let to = |name, confidence| (find_node(&graph, "main.cpp", name).id.as_str(), confidence);
+    let guess = |name| to(name, Confidence::Heuristic);
+    let project = |name| {
+        let mut edges = edges_from(&graph, &find_node(&graph, "main.cpp", name).id);
+        edges.retain(|&(_, confidence)| confidence != Confidence::External);
+        edges
+    };
+    let table = [guess("Shell::help"), guess("c")];
+    let run = to("run", Confidence::Exact);
+    let in_commands = [guess("a"), guess("b"), guess("c"), guess("f")];
+    assert_eq!(
+        project("in_loops"),
+        [&in_commands[..], &table, &[run]].concat()
+    );
+    let mut looked_up = table.repeat(3);
+    // By its name alone, `it->second()` may be this method too.
+    looked_up.insert(2, guess("Clock::second"));
+    looked_up.push(run);
+    assert_eq!(project("looked_up"), looked_up);
+    let handlers = [guess("a"), guess("app::d"), guess("app::detail::e")];
+    assert_eq!(project("app::in_namespace"), handlers);
+    assert_eq!(project("tick"), [guess("Clock::second")]);
+    assert!(graph.nodes.iter().all(|node| node.name != "<module>"));
+}
+
+#[test]
+fn c_stored_functions_keep_to_their_scope_and_position() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.c"),
+        r#"typedef void (*Handler)(int);
+typedef struct device Device;
+struct device {
+    enum { ON, OFF };
+    union { int id; void *ptr; };
+    unsigned : 4;
+    void (__stdcall *open)(int);
+    Handler close;
+};
+static void on_open(int x) {}
+static void on_close(int x) {}
+static void flush(int x) {}
+static Device device = {{1}, on_open, on_close};
+
+void scoped(Device *d) {
+    while (1) {
+        void (*flush /* it */)(int);
+        flush = d->open;
+        flush(1);
+    }
+    flush(2);
+    (flush /* 2 * 3 */)(3);
+}
+
+void pointer(Device *d) {
+    Handler flush = d->unknown;
+    (*flush)(1);
+    flush = d->close;
+    ((*flush))(2);
+}
+
+void cast(void *flush) { (*(Handler *)flush)(1); }
+"#,
+    )
+    .expect("write");
+    let graph = scan_no_cache(&dir);
+    let to = |name, confidence| (find_node(&graph, "main.c", name).id.as_str(), confidence);
+    let edges = |name| edges_from(&graph, &find_node(&graph, "main.c", name).id);
+    let flush = to("flush", Confidence::Exact);
+    let on_open = to("on_open", Confidence::Heuristic);
+    assert_eq!(edges("scoped"), [on_open, flush, flush]);
+    // Nothing is known to be in the first, but it is not the function `flush`.
+    assert_eq!(edges("pointer"), [to("on_close", Confidence::Heuristic)]);
+    assert_eq!(edges("cast"), []);
+}
+
+#[test]
+fn c_tables_hold_functions_that_a_header_only_declares() {
+    let dir = TempDir::new().expect("temp dir");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).expect("write");
+    let header = "typedef struct { const char *name; void (*run)(int); } command;\n";
+    let declared = "void cmd_exit(int x);\nvoid cmd_echo(int x);\nextern int limit;\n";
+    write("builtins.h", &format!("{header}{declared}"));
+    write("exit.c", "void cmd_exit(int x) {}\nvoid twice(int x) {}\n");
+    write("echo.c", "void cmd_echo(int x) {}\nvoid twice(int x) {}\n");
+    write("other.c", "static void hidden(int x) {}\n");
+    write("inline.h", "inline void in_header(int x) {}\n");
+    write(
+        "main.c",
+        r#"#include "builtins.h"
+static command builtins[] = {
+    {"exit", cmd_exit}, {"echo", cmd_echo}, {"a", twice}, {"b", hidden}, {"c", in_header},
+};
+int main(void) { builtins[0].run(1); }
+"#,
+    );
+    let graph = scan_no_cache(&dir);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, id("main.c", "main")),
+        [
+            (id("echo.c", "cmd_echo"), Confidence::Heuristic),
+            (id("exit.c", "cmd_exit"), Confidence::Heuristic),
         ]
     );
 }

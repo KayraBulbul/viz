@@ -1,12 +1,6 @@
 use super::*;
+use crate::analyze::lua::{LUA_GLOBALS, LUA_STRING_METHODS};
 use crate::analyze::{join_dot, path_heads};
-
-/// Lua and Neovim standard library tables, sorted.
-#[rustfmt::skip]
-const LUA_GLOBALS: &[&str] = &[
-    "_G", "bit", "bit32", "coroutine", "debug", "ffi", "io", "jit", "math", "os", "package",
-    "string", "table", "utf8", "vim",
-];
 
 /// Bounds how many bindings and `require`s are followed to resolve one name.
 const MAX_LUA_STEPS: usize = 64;
@@ -21,15 +15,6 @@ const LUA_BUILTINS: &[&str] = &[
     "loadfile", "loadstring", "next", "pairs", "pcall", "print", "rawequal", "rawget", "rawlen",
     "rawset", "require", "select", "setfenv", "setmetatable", "tonumber", "tostring", "type",
     "unpack", "xpcall",
-];
-
-/// The `string` library, sorted. Every Lua string has these as methods, and strings are by far
-/// their most common receiver, so when the `x` of `x:gsub()` is unknown the name says nothing
-/// about which project function is meant.
-#[rustfmt::skip]
-const LUA_STRING_METHODS: &[&str] = &[
-    "byte", "char", "dump", "find", "format", "gmatch", "gsub", "len", "lower", "match", "pack",
-    "packsize", "rep", "reverse", "sub", "unpack", "upper",
 ];
 
 /// The search for what one name leads to.

@@ -1,8 +1,8 @@
 use crate::analyze::csharp::CsharpDef;
 use crate::analyze::odin::{BUILTIN, FILE_PRIVATE};
 use crate::analyze::{
-    rust_crate_context, ExtractedFile, ImportKind, RawCall, RawDef, RawImport, RustCrateContext,
-    RustWorkspaceInfo,
+    rust_crate_context, ExtractedFile, ImportKind, RawCall, RawDef, RawHeld, RawImport,
+    RustCrateContext, RustWorkspaceInfo, Slot,
 };
 use crate::schema::{Confidence, Edge, Language, LanguageFamily, Node, SymbolKind};
 use rayon::prelude::*;
@@ -24,8 +24,9 @@ mod odin;
 mod python;
 mod rust;
 mod rust_paths;
+mod stored;
 
-use {ccpp::*, csharp::*, go::*, jsts::*, lua::*, rust::*, rust_paths::*};
+use {ccpp::*, csharp::*, go::*, jsts::*, lua::*, rust::*, rust_paths::*, stored::*};
 
 const MAX_HEURISTIC_TARGETS: usize = 8;
 const MAX_REEXPORT_DEPTH: usize = 4;
@@ -111,6 +112,9 @@ struct FileIndex<'a> {
     containers: HashSet<&'a str>,
     /// What a Lua file binds by reference: binding and path -> imports.
     lua_bindings: HashMap<(usize, &'a str), Vec<&'a RawImport>>,
+    /// The variables that hold what was read from a field or a table, by name and in order. Each
+    /// comes with where the last one up to it goes out of scope.
+    held: HashMap<&'a str, Vec<(usize, &'a RawHeld)>>,
 }
 
 impl<'a> FileIndex<'a> {
@@ -133,11 +137,20 @@ impl<'a> FileIndex<'a> {
                 }
             }
         }
+        let mut held: HashMap<&str, Vec<(usize, &RawHeld)>> = HashMap::default();
+        let mut variables: Vec<&RawHeld> = file.held.iter().collect();
+        variables.sort_by_key(|variable| variable.range.start);
+        for variable in variables {
+            let same = held.entry(&*variable.name).or_default();
+            let last_end = same.last().map_or(0, |&(end, _)| end);
+            same.push((last_end.max(variable.range.end), variable));
+        }
         FileIndex {
             names,
             self_named,
             containers,
             lua_bindings,
+            held,
         }
     }
 }
@@ -389,8 +402,11 @@ impl<'a> DefIndexes<'a> {
         let mut module_nodes = vec![None; files.len()];
         for (file_idx, file) in files.iter().enumerate() {
             let family = file.language.family();
-            let enclosed =
-                |call: &RawCall| find_enclosing_def(&enclosing[file_idx], call.byte).is_some();
+            // An initializer like `(c.long)(0)` need not be a call at all.
+            let enclosed = |call: &RawCall| {
+                find_enclosing_def(&enclosing[file_idx], call.byte).is_some()
+                    || call.slot.is_some() && !file.is_script
+            };
             if !file.allow_module_entry || file.calls.iter().all(enclosed) {
                 continue;
             }
@@ -559,30 +575,34 @@ fn resolve_file_calls(
     module_node: Option<usize>,
 ) -> FileResult {
     let file = &ctx.files[file_idx];
-    let family = file.language.family();
     let indexed = ctx.indexed;
     let mut edges: Vec<Edge> = Vec::new();
     let mut externals: Vec<Node> = Vec::new();
     let mut called: Vec<usize> = Vec::new();
     let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::default();
     let mut seen_external: HashMap<String, usize> = HashMap::default();
+    let mut found_at = None;
     for call in &file.calls {
-        if ctx.is_odin_conversion(file, call) {
+        if call.slot.is_none() && ctx.is_odin_conversion(file, call) {
             continue;
         }
         let Some(caller_key) = find_enclosing_def(enclosing, call.byte).or(module_node) else {
             continue;
         };
-        let caller = &indexed[caller_key];
-        let site = CallSite {
-            file_idx,
-            file,
-            family,
-            call,
-            container: caller.container,
-            mod_scope: caller.module_scope,
-        };
+        let site = ctx.call_site(file_idx, call, Some(caller_key));
         let (resolved, known_external_import) = ctx.resolve_call(&site);
+        // `(c.long)(x)` and `f[int](x)` look the same as calls through a field or a table.
+        if resolved.is_empty() && call.slot.is_some() {
+            continue;
+        }
+        // Go records `table[key](x)` as both, the table first.
+        let place = Some((call.line, call.col));
+        if resolved.is_empty() && !known_external_import && found_at == place {
+            continue;
+        }
+        if call.slot.is_some() {
+            found_at = place;
+        }
         let mut push = |callee_key: usize, callee_id: &str, confidence| {
             if seen_edges.insert((caller_key, callee_key, call.line, call.col)) {
                 if callee_key != caller_key && callee_key < indexed.len() {
@@ -687,6 +707,17 @@ pub fn resolve_graph(
 
     let rust_memos = RustMemos::default();
     let csharp = CsharpTypes::build(files, defs.by_class_name.of(LanguageFamily::CSharp));
+    let by_type_fields = name_index(files.iter().enumerate().flat_map(|(file_idx, file)| {
+        let types = file.type_fields.keys();
+        types.map(move |ty| (file.language.family(), ty.as_str(), file_idx))
+    }));
+    let go_files = files.iter().enumerate();
+    let go_files = go_files.filter(|(_, file)| file.language == Language::Go);
+    let by_go_field = name_index(go_files.flat_map(|(file_idx, file)| {
+        let fields = file.type_fields.values().flatten();
+        fields.map(move |field| (LanguageFamily::Go, field.as_str(), file_idx))
+    }));
+    let stored = OnceLock::new();
     // One context per pool thread, so each thread's depth-0 memo cache lives across all its files.
     let make_ctx = || ResolverCtx {
         files,
@@ -719,16 +750,43 @@ pub fn resolve_graph(
         csharp_overrides: RefCell::default(),
         external_import_cache: RefCell::new(HashMap::default()),
         import_lookups: RefCell::default(),
+        by_type_fields: &by_type_fields,
+        fields_by_position: RefCell::default(),
+        by_go_field: &by_go_field,
+        go_visible_fields: RefCell::default(),
+        stored: &stored,
     };
     let workers: Vec<Mutex<ResolverCtx>> = (0..rayon::current_num_threads().max(1))
         .map(|_| Mutex::new(make_ctx()))
         .collect();
+    // A thread only ever locks its own slot, so this never blocks.
+    let worker = || {
+        let slot = rayon::current_thread_index().unwrap_or(0) % workers.len();
+        workers[slot].lock().unwrap()
+    };
+    let stored_by_file: Vec<Vec<(Slot, usize)>> = (0..files.len())
+        .into_par_iter()
+        .map(|file_idx| worker().functions_stored_by(file_idx, &enclosing[file_idx]))
+        .collect();
+    let mut functions = StoredFunctions::default();
+    for (file_idx, found) in stored_by_file.into_iter().enumerate() {
+        let places = functions.of_mut(files[file_idx].language.family());
+        for (slot, target) in found {
+            let shared = worker().shared_key(file_idx, &slot);
+            let functions = places.entry(slot).or_default();
+            functions.extend([(file_idx, target), (shared, target)]);
+        }
+    }
+    let places = functions.0.iter_mut().flat_map(HashMap::values_mut);
+    places.for_each(|functions| {
+        functions.sort_unstable();
+        functions.dedup();
+    });
+    let _ = stored.set(functions);
     let per_file: Vec<FileResult> = (0..files.len())
         .into_par_iter()
         .map(|file_idx| {
-            // A thread only ever locks its own slot, so this never blocks.
-            let slot = rayon::current_thread_index().unwrap_or(0) % workers.len();
-            let ctx = workers[slot].lock().unwrap();
+            let ctx = worker();
             resolve_file_calls(&ctx, file_idx, &enclosing[file_idx], module_nodes[file_idx])
         })
         .collect();
@@ -760,7 +818,15 @@ pub fn resolve_graph(
         entry_points.push(nodes[idx].id.clone());
     }
     nodes.extend(external_nodes.into_values());
-    forget((defs, paths, enclosing, rust_memos));
+    forget((
+        defs,
+        paths,
+        enclosing,
+        rust_memos,
+        by_type_fields,
+        by_go_field,
+        stored,
+    ));
     (nodes, edges, entry_points)
 }
 
@@ -854,9 +920,33 @@ struct ResolverCtx<'a> {
     csharp: &'a CsharpTypes<'a>,
     /// Memoizes what implements or overrides a C# method.
     csharp_overrides: RefCell<HashMap<usize, Vec<usize>>>,
+    /// Files by the types whose fields they list.
+    by_type_fields: &'a NameIndex<'a>,
+    /// Memoizes what the field at a position of a type is called.
+    fields_by_position: RefCell<HashMap<(LanguageFamily, String, usize), Vec<Slot>>>,
+    /// Files by the names of the struct fields they declare.
+    by_go_field: &'a NameIndex<'a>,
+    /// Memoizes whether a Go file may see a struct with a field of that name.
+    go_visible_fields: RefCell<HashMap<(usize, String), bool>>,
+    /// Empty while the functions that belong in it are being resolved.
+    stored: &'a OnceLock<StoredFunctions>,
 }
 
 impl<'a> ResolverCtx<'a> {
+    /// `call` in file `file_idx`, made by the definition `caller` if it is inside one.
+    fn call_site(&self, file_idx: usize, call: &'a RawCall, caller: Option<usize>) -> CallSite<'a> {
+        let file = &self.files[file_idx];
+        let caller = caller.map(|i| &self.indexed[i]);
+        CallSite {
+            file_idx,
+            file,
+            family: file.language.family(),
+            call,
+            container: caller.and_then(|c| c.container),
+            mod_scope: caller.map_or("", |c| c.module_scope),
+        }
+    }
+
     /// Project-wide definitions called `name`.
     fn named(&self, family: LanguageFamily, name: &str) -> &'a [usize] {
         let found = self.by_name.of(family).get(name);
@@ -964,11 +1054,35 @@ impl<'a> ResolverCtx<'a> {
             }
     }
 
-    /// Resolves one call through the language-independent ladder: receiver rules, explicit
-    /// paths, same-file scope, imports, builtins, then project-wide guesses.
-    fn resolve_call(&self, site: &CallSite) -> Resolution {
+    /// Resolves one call: through where its function is stored, what is known of its name, or
+    /// project-wide guesses.
+    fn resolve_call(&self, site: &CallSite<'a>) -> Resolution {
         if let Some(call) = &site.call.csharp {
-            return self.resolve_csharp_call(site, call);
+            let found = self.resolve_csharp_call(site, call);
+            return self.or_stored_in_csharp(site, call, found);
+        }
+        if let Some(found) = self.resolve_stored_call(site) {
+            return found;
+        }
+        // `self.f()` may have been guessed from the methods of other classes.
+        let qual = site.call.qualifier.as_deref();
+        let is_self = matches!(qual, Some("self" | "cls" | "this"));
+        let is_guess = |hits: &[(usize, Confidence)]| {
+            hits.is_empty() || is_self && hits.iter().all(|&(_, c)| c == Confidence::Heuristic)
+        };
+        let found = match self.resolve_known(site) {
+            Some((hits, external)) if external || !is_guess(&hits) => return (hits, external),
+            Some(found) => found,
+            None => self.resolve_project_wide(site),
+        };
+        self.or_stored_in_field(site, found.0)
+    }
+
+    /// The language-independent ladder: receiver rules, explicit paths, same-file scope, imports
+    /// and builtins.
+    fn resolve_known(&self, site: &CallSite<'a>) -> Option<Resolution> {
+        if let Some(call) = &site.call.csharp {
+            return Some(self.resolve_csharp_call(site, call));
         }
         self.resolve_receiver_call(site)
             .or_else(|| self.resolve_explicit_path(site))
@@ -976,7 +1090,6 @@ impl<'a> ResolverCtx<'a> {
             .or_else(|| import_resolution(self.resolve_via_imports(site)))
             .or_else(|| is_builtin_call(site).then(external_import))
             .or_else(|| self.resolve_rust_unimported_path(site))
-            .unwrap_or_else(|| self.resolve_project_wide(site))
     }
 
     /// `self.f()` / `Self::f()` / `super.f()`, and every Rust `.method()` call.
@@ -1609,23 +1722,24 @@ impl<'a> ResolverCtx<'a> {
 
     fn resolve_via_imports(&self, site: &CallSite) -> ImportLookup {
         match site.family {
-            LanguageFamily::Rust | LanguageFamily::Python => {
+            LanguageFamily::Rust | LanguageFamily::Python | LanguageFamily::JsTs => {
                 let call = site.call;
                 let qualifier = call.qualifier.as_deref().unwrap_or("-");
                 let path = [site.mod_scope, qualifier, &call.callee_name].join(" ");
-                let key = (site.file_idx, usize::from(call.is_method_call), path);
+                let kind = usize::from(call.is_method_call);
+                let kind = kind + 2 * usize::from(call.is_constructor_call);
+                let key = (site.file_idx, kind, path);
                 if let Some(lookup) = self.import_lookups.borrow().get(&key) {
                     return lookup.clone();
                 }
-                let lookup = if site.family == LanguageFamily::Python {
-                    self.resolve_python_imports(site)
-                } else {
-                    self.resolve_rust_imports_in_scope(site.file_idx, call, site.mod_scope)
+                let lookup = match site.family {
+                    LanguageFamily::Python => self.resolve_python_imports(site),
+                    LanguageFamily::JsTs => self.resolve_jsts_imports(site),
+                    _ => self.resolve_rust_imports_in_scope(site.file_idx, call, site.mod_scope),
                 };
                 self.import_lookups.borrow_mut().insert(key, lookup.clone());
                 lookup
             }
-            LanguageFamily::JsTs => self.resolve_jsts_imports(site),
             LanguageFamily::Go => self.resolve_go_imports(site),
             LanguageFamily::Lua => self.resolve_lua_imports(site),
             LanguageFamily::CCpp => self.resolve_ccpp_imports(site),

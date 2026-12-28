@@ -5032,3 +5032,511 @@ fn main() { static Z: u8 = inner(); }
     let entries: Vec<_> = graph.entry_points.iter().map(String::as_str).collect();
     assert_eq!(&entries[..2], [main.id.as_str(), module.id.as_str()]);
 }
+
+#[test]
+fn rust_calls_through_struct_fields_lead_to_the_functions_stored_in_them() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.rs"),
+        r#"mod cmds;
+mod command;
+use command::Command;
+
+const BUILTINS: &[Command] = &[
+    Command { name: "echo", run: echo },
+    Command { name: "exit", /* why */ run: cmds::exit as fn() },
+];
+static OPS: Ops = Ops { open, close: close::<u8> };
+static LATE: fn() = { let mut hook = echo; hook = OPS.open; hook };
+
+fn main() {
+    let more = vec![Command { name: "type", run: self::typ }];
+    for command in BUILTINS.iter().chain(&more) {
+        (command.run)();
+    }
+    let run = /* why */ BUILTINS[0].run;
+    run();
+    let Command { run: go, .. } = find("echo");
+    go();
+}
+
+fn assigned(command: &mut Command) {
+    command.hook = Some(Box::new(Command::hooked));
+    if let Some(hook) = &command.hook {
+        hook();
+    }
+    hook();
+    command.hook.as_ref().map(|f| f());
+    command.run();
+    (command.name)();
+    (OPS.open)();
+    (OPS.close)();
+    let echo = OPS.open;
+    fn nested() { echo(); }
+    echo();
+}
+
+fn set(command: &mut Command, name: fn(), close: fn()) {
+    command.name = name;
+    command.open = close;
+}
+
+fn find(name: &str) -> &Command { &BUILTINS[0] }
+fn echo() {}
+fn typ() {}
+fn hook() {}
+fn name() {}
+fn open() {}
+fn close<T>() {}
+"#,
+    )
+    .expect("write main.rs");
+    fs::write(
+        dir.path().join("command.rs"),
+        "pub struct Command { pub name: &'static str, pub run: fn(), pub hook: Option<Box<dyn Fn()>> }\nimpl Command {\n    pub fn hooked() {}\n    fn new(name: &'static str, run: fn()) -> Self { Self { name, run, hook: None } }\n}\nfn run() {}\n",
+    )
+    .expect("write command.rs");
+    fs::write(dir.path().join("cmds.rs"), "pub fn exit() {}\n").expect("write cmds.rs");
+
+    let graph = scan_no_cache(&dir);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    let from = |name| {
+        let mut edges = edges_from(&graph, id("main.rs", name));
+        edges.retain(|(_, confidence)| *confidence != Confidence::External);
+        edges
+    };
+    let run = [
+        (id("cmds.rs", "exit"), Confidence::Heuristic),
+        (id("main.rs", "echo"), Confidence::Heuristic),
+        (id("main.rs", "typ"), Confidence::Heuristic),
+    ];
+    let mut expected = run.repeat(2);
+    expected.push((id("main.rs", "find"), Confidence::Exact));
+    expected.extend(run);
+    assert_eq!(from("main"), expected);
+    let hooked = (id("command.rs", "Command::hooked"), Confidence::Heuristic);
+    // Outside the `if`, `hook` is the function again, and `command.run()` only calls methods.
+    let hook = (id("main.rs", "hook"), Confidence::Exact);
+    let open = (id("main.rs", "open"), Confidence::Heuristic);
+    let close = (id("main.rs", "close"), Confidence::Heuristic);
+    // The parameters of `set` are not the functions of the same names.
+    assert_eq!(from("assigned"), [hooked, hook, hooked, open, close, open]);
+    let echo = (id("main.rs", "echo"), Confidence::Exact);
+    assert_eq!(from("assigned::nested"), [echo]);
+}
+
+#[test]
+fn rust_calls_through_tables_and_variables_lead_to_the_functions_stored_in_them() {
+    let dir = TempDir::new().expect("temp dir");
+    fs::write(
+        dir.path().join("main.rs"),
+        r#"mod other;
+static TABLE: &[(&str, fn(i32))] = &[("a", a), /* why */ ("b", b)];
+static MAP: LazyLock<HashMap<&str, fn(i32)>> = LazyLock::new(|| HashMap::from([("c", c as fn(i32))]));
+
+fn indexed() {
+    TABLE[0].1(1);
+    (TABLE[0].1)(1);
+    MAP["c"](1);
+    let run;
+    run = TABLE[0].1;
+    run(1);
+}
+
+fn looked_up(key: &str) {
+    for (_, run) in TABLE { run(1) }
+    if let Some(&run) = MAP.get(key) { Some(run(1)); } else { run(1) }
+    match MAP.get(key) { Some(run) if ready(1) => run(1), _ => {} }
+    let Some(run) = MAP.get(key) else { return };
+    run(1);
+}
+
+fn local() {
+    let mut table = HashMap::new();
+    table.insert("a", a);
+    table["a"](1);
+    {
+        let run = other::d;
+        run(1);
+        let run = |x| x;
+        run(1);
+    }
+    if let Some(run) = table.get(run(1)) {}
+    run(1);
+}
+
+fn unrelated(table: &[fn(i32)], x: i32) {
+    table[0](1);
+    (x)(1);
+}
+
+fn a(x: i32) {}
+fn b(x: i32) {}
+fn c(x: i32) {}
+fn run(x: i32) {}
+fn ready(x: i32) -> bool { true }
+"#,
+    )
+    .expect("write main.rs");
+    fs::write(
+        dir.path().join("other.rs"),
+        "pub fn d(x: i32) {}\npub fn elsewhere() { crate::MAP[\"c\"](1); }\n",
+    )
+    .expect("write other.rs");
+
+    let graph = scan_no_cache(&dir);
+    let from = |file, name| {
+        let edges = edges_from(&graph, &find_node(&graph, file, name).id);
+        let edges = edges.into_iter().filter(|e| e.1 != Confidence::External);
+        let name = |id| &*graph.nodes.iter().find(|n| n.id == id).unwrap().name;
+        edges.map(|(id, c)| (name(id), c)).collect::<Vec<_>>()
+    };
+    let guess = |name| (name, Confidence::Heuristic);
+    let exact = |name| (name, Confidence::Exact);
+    let tables = ["a", "b", "a", "b", "c", "a", "b"].map(guess);
+    assert_eq!(from("main.rs", "indexed"), tables);
+    assert_eq!(
+        from("main.rs", "looked_up"),
+        [
+            guess("a"),
+            guess("b"),
+            guess("c"),
+            exact("run"),
+            exact("ready"),
+            guess("c"),
+            guess("c"),
+        ]
+    );
+    assert_eq!(
+        from("main.rs", "local"),
+        // The closure is not `other::d`, and a variable means nothing in its own initializer.
+        [
+            guess("a"),
+            guess("d"),
+            exact("run"),
+            exact("run"),
+            exact("run"),
+        ]
+    );
+    assert_eq!(from("main.rs", "unrelated"), []);
+    assert_eq!(from("other.rs", "elsewhere"), [guess("c")]);
+    assert!(graph.nodes.iter().all(|n| n.qualified_name != "x"));
+}
+
+/// Each line of the Python function `caller` in `main.py` that calls functions of the project as
+/// best guesses, and their names.
+fn python_guesses(files: &[(&str, &str)], caller: &str) -> Vec<(String, String)> {
+    let dir = TempDir::new().expect("temp dir");
+    for (path, source) in files {
+        fs::write(dir.path().join(path), source).expect("write file");
+    }
+    let graph = scan_no_cache(&dir);
+    let caller = find_node(&graph, "main.py", caller);
+    let source: Vec<&str> = files[0].1.lines().collect();
+    let mut guesses: Vec<(String, String)> = Vec::new();
+    for edge in graph.edges.iter().filter(|e| e.caller_id == caller.id) {
+        if edge.confidence == Confidence::Heuristic {
+            let line = source[edge.line - 1].trim();
+            let callee = graph.nodes.iter().find(|n| n.id == edge.callee_id);
+            let name = &callee.expect("callee").name;
+            match guesses.last_mut() {
+                Some((last, names)) if last == line => *names += &format!(" {name}"),
+                _ => guesses.push((line.to_string(), name.to_string())),
+            }
+        }
+    }
+    guesses
+}
+
+#[test]
+fn python_calls_through_fields_lead_to_the_functions_stored_in_them() {
+    let main = r#"from command import Command, Other
+import cmds
+
+COMMANDS = [Command("echo", echo), Command(  # why
+    "exit", cmds.leave), Command(name="type", run=type_of)]
+other = Other(unrelated, name)
+sorted([], key=unrelated)
+
+class Shell:
+    on_exit = leave_shell
+
+    def __init__(self, name, parser):
+        self.hook, self.other = self.on_hook, 1
+        self.name = name
+        self.missing = self.nowhere
+        self.text = self.full_url
+        parser.set_defaults(func=self.on_func)
+
+    def on_hook(self): pass
+    def on_func(self): pass
+    @cached_property(ttl=3)  # why
+    def full_url(self): pass
+
+def main(args, shell):
+    class Command:
+        run: int
+        name: str
+    for command in COMMANDS:
+        command.run(args)
+    (command.run)(1)
+    run = command.run
+    run(2)
+    shell.hook()
+    shell.on_exit()
+    args.func(args)
+    shell.name()
+    shell.missing()
+    shell.text()
+    args.get("x")
+    args.key()
+
+def echo(args): pass
+def type_of(args): pass
+def leave_shell(): pass
+def unrelated(): pass
+def name(): pass
+"#;
+    let command = r#"from dataclasses import dataclass
+
+@dataclass
+class Command:
+    count: ClassVar[int] = 0
+    name: str
+    # what it does
+    run: object = None
+
+class Other:
+    def __init__(self, get, title: str = "", *rest): pass
+"#;
+    let files = [
+        ("main.py", main),
+        ("command.py", command),
+        ("cmds.py", "def leave(args): pass\n"),
+        ("far.py", "class Far:\n    def nowhere(self): pass\n"),
+    ];
+    let expected = [
+        ("command.run(args)", "leave echo type_of"),
+        ("(command.run)(1)", "leave echo type_of"),
+        ("run(2)", "leave echo type_of"),
+        ("shell.hook()", "on_hook"),
+        ("shell.on_exit()", "leave_shell"),
+        ("args.func(args)", "on_func"),
+    ];
+    let expected = expected.map(|(line, names)| (line.to_string(), names.to_string()));
+    assert_eq!(python_guesses(&files, "main"), expected);
+}
+
+#[test]
+fn python_calls_through_tables_lead_to_the_functions_stored_in_them() {
+    let main = r#"COMMANDS = {
+    # first
+    "a": a,  # last
+    "b": (b, "help"),
+}
+COMMANDS["c"] = c
+ENTRIES = [{"name": "a", "run": a}]
+HOOKS = []
+HOOKS.append(hook)
+
+def main(name, entries, steps, c):
+    COMMANDS[name](1)
+    COMMANDS["a"](2)
+    COMMANDS.get(name, b)(3)
+    if run := COMMANDS.get("b"):
+        run(4)
+    handler, _ = COMMANDS[name] or None
+    handler(5)
+    for key, g in COMMANDS.items():
+        g(6)
+    x = [h(7) for h in reversed(HOOKS)]
+    for entry in ENTRIES:
+        entry["run"](8)
+    for step in (a, b):
+        step(9)
+    table = {"a": a, "c": c}
+    table[name](10)
+    # No function was put in `steps` here, and the others are not in scope.
+    for step in steps:
+        step(11)
+    h(12)
+    g, *others = COMMANDS, a, b
+    run = 1
+    int(a)
+
+def a(x): pass
+def b(x): pass
+def c(x): pass
+def h(x): pass
+def hook(x): pass
+"#;
+    let other = "steps = COMMANDS = {'q': far}\nsteps = [far]\ndef far(): pass\n";
+    let expected = [
+        ("COMMANDS[name](1)", "a b c"),
+        ("COMMANDS[\"a\"](2)", "a"),
+        ("COMMANDS.get(name, b)(3)", "a b c"),
+        ("run(4)", "b"),
+        ("handler(5)", "a b c"),
+        ("g(6)", "a b c"),
+        ("x = [h(7) for h in reversed(HOOKS)]", "hook"),
+        ("entry[\"run\"](8)", "a"),
+        ("step(9)", "a b"),
+        ("table[name](10)", "a"),
+    ];
+    let expected = expected.map(|(line, names)| (line.to_string(), names.to_string()));
+    let files = [("main.py", main), ("other.py", other)];
+    assert_eq!(python_guesses(&files, "main"), expected);
+}
+
+#[test]
+fn python_module_attributes_and_generic_types_are_not_stored_functions() {
+    let main = r#"import helpers
+import pkg.tools
+
+run = helpers.run
+walk = pkg.tools.walk
+boxes = Box[int](1)
+
+def main(c):
+    run()
+    walk()
+    helpers.Box[int](1)
+
+def other(): pass
+
+class Box:
+    def __init__(self, x):
+        self.run = other
+        self.walk = other
+        self.items = {"Box": other}
+"#;
+    let files = [
+        ("main.py", main),
+        ("helpers.py", "def run(): pass\ndef walk(): pass\n"),
+    ];
+    let expected = [("run()", "run"), ("walk()", "walk")];
+    let expected = expected.map(|(line, names)| (line.to_string(), names.to_string()));
+    assert_eq!(python_guesses(&files, "main"), expected);
+}
+
+#[test]
+fn python_variables_hold_functions_only_in_their_scope() {
+    let main = r#"COMMANDS = {"a": a, "b": b}
+run = COMMANDS["a"]
+
+def setup():
+    steps = [a]
+    return {"entry": (b, "help")}
+
+class Shell:
+    def __init__(self, *hooks: int):
+        self.first, self.second = (
+            a,  # why
+            b,
+        )
+
+def main(c, steps, items, *hooks, **others):
+    run(1)
+    for step in steps:
+        step(2)
+    for hook in hooks:
+        hook(3)
+    x = [echo for echo in items]
+    c.echo = echo
+    c.echo(4)
+    for key in COMMANDS[key()]:
+        key(5)
+    c.first(6)
+    c.second(7)
+    handler, _ = c["entry"]
+    handler(8)
+    def inner(run):
+        run(9)
+    def run(): pass
+    run(10)
+    for step in (a, echo): step(11)
+    for i, (name, fn) in enumerate(COMMANDS): fn(12)
+    *others, c.last = a, b, echo
+    c.last(13)
+
+def helper(run):
+    run(14)
+    for step in [b, int]: step(15)
+
+def a(x): pass
+def b(x): pass
+def echo(x): pass
+def key(): pass
+"#;
+    let far = "def far(): pass\nhooks = [far]\n";
+    let files = [("main.py", main), ("far.py", far)];
+    let expected = [
+        ("run(1)", "a"),
+        ("c.echo(4)", "echo"),
+        ("key(5)", "a b"),
+        ("c.first(6)", "a"),
+        ("c.second(7)", "b"),
+        ("handler(8)", "b"),
+        ("for step in (a, echo): step(11)", "a echo"),
+        ("for i, (name, fn) in enumerate(COMMANDS): fn(12)", "a b"),
+    ];
+    let expected = expected.map(|(line, names)| (line.to_string(), names.to_string()));
+    assert_eq!(python_guesses(&files, "main"), expected);
+    assert_eq!(python_guesses(&files, "main.inner"), []);
+    let own = ("for step in [b, int]: step(15)", "b");
+    let own = (own.0.to_string(), own.1.to_string());
+    assert_eq!(python_guesses(&files, "helper"), [own]);
+}
+
+#[test]
+fn a_python_function_replaced_by_a_stored_one_may_still_be_called() {
+    let dir = TempDir::new().expect("temp dir");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).expect("write");
+    write("lib.py", "def send(): pass\n");
+    write("more.py", "def fetch(): pass\n");
+    write(
+        "main.py",
+        r#"
+from lib import send
+from more import *
+
+def log(): pass
+def other(): pass
+
+class Client:
+    def __init__(self): pass
+
+if settings.log:
+    Client = settings.log
+    fetch = settings.log
+
+def make():
+    Client()
+    fetch()
+
+def configure(opts):
+    global log, send
+    log, send = opts.log, opts.log
+    log()
+    send()
+
+def shadow(opts):
+    log = opts.log
+    log()
+
+configure(Options(log=other))
+"#,
+    );
+    let graph = scan_no_cache(&dir);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    let other = (id("main.py", "other"), Confidence::Heuristic);
+    let log = (id("main.py", "log"), Confidence::Exact);
+    let send = (id("lib.py", "send"), Confidence::Exact);
+    let configure = edges_from(&graph, id("main.py", "configure"));
+    assert_eq!(configure, [log, other, send, other]);
+    assert_eq!(edges_from(&graph, id("main.py", "shadow")), [other]);
+    let client = (id("main.py", "Client.__init__"), Confidence::Exact);
+    let fetch = (id("more.py", "fetch"), Confidence::Exact);
+    let make = edges_from(&graph, id("main.py", "make"));
+    assert_eq!(make, [client, other, other, fetch]);
+}
