@@ -70,9 +70,9 @@ struct ExtractCtx<'a> {
     receivers: HashMap<usize, Option<Node<'a>>>,
     /// Where the enclosing blocks end, and maybe some that have ended already.
     block_ends: Vec<usize>,
-    /// The parameters and variables seen in procedures, and where the last of each name goes out
-    /// of scope: until then the name does not mean a procedure.
-    locals: HashMap<&'a str, usize>,
+    /// The parameters and variables seen in procedures, and where the last of each name is in
+    /// scope: there the name does not mean a procedure.
+    locals: HashMap<&'a str, Range<usize>>,
     /// What is known from the outside of the `{...}` literals not visited yet, by node id: the name
     /// of the variable or field they are for, and their type.
     literals: HashMap<usize, (&'a str, Option<Node<'a>>)>,
@@ -99,6 +99,11 @@ impl<'a> ExtractCtx<'a> {
         });
         self.fn_ranges
             .push((proc_node.start_byte(), proc_node.end_byte()));
+        let parameters = named_child_of_kind(proc_node, "parameters");
+        for parameter in parameters.into_iter().flat_map(parts) {
+            let names = parts(parameter).take_while(|n| n.kind() == "identifier");
+            names.for_each(|name| self.declare_local(name, proc_node.byte_range()));
+        }
         self.push_children(proc_node);
     }
 
@@ -127,12 +132,6 @@ impl<'a> ExtractCtx<'a> {
                 }
             }
             "struct" | "map" => self.record_literal(node),
-            "parameter" | "default_parameter" => {
-                if let Some(&(_, end)) = self.fn_ranges.last() {
-                    let names = parts(node).take_while(|n| n.kind() == "identifier");
-                    names.for_each(|name| self.declare_local(name, end));
-                }
-            }
             "for_statement" => {
                 self.enter_block(node);
                 self.record_loop(node);
@@ -419,17 +418,21 @@ impl<'a> ExtractCtx<'a> {
 
     fn is_import(&self, node: Node<'a>) -> bool {
         let name = text(node, self.source);
-        self.out.imports.iter().any(|imp| imp.local_name == name) && !self.is_local(node)
+        let mut packages = (self.out.imports.iter()).filter(|imp| imp.kind == ImportKind::Module);
+        packages.any(|imp| imp.local_name == name) && !self.is_local(node)
     }
 
     fn is_local(&self, name: Node<'a>) -> bool {
-        let end = self.locals.get(text(name, self.source));
-        end.is_some_and(|&end| name.start_byte() < end)
+        let scope = self.locals.get(text(name, self.source));
+        scope.is_some_and(|scope| scope.contains(&name.start_byte()))
     }
 
-    fn declare_local(&mut self, name: Node<'a>, end: usize) {
+    fn declare_local(&mut self, name: Node<'a>, scope: Range<usize>) {
         let last = self.locals.entry(text(name, self.source)).or_default();
-        *last = end.max(*last);
+        if last.end <= scope.start {
+            last.start = scope.start;
+        }
+        last.end = last.end.max(scope.end);
     }
 
     /// `c` for `a.b.c`, and the name of a plain variable.
@@ -476,7 +479,7 @@ impl<'a> ExtractCtx<'a> {
         if is_new && scope.is_some() {
             targets
                 .iter()
-                .for_each(|&name| self.declare_local(name, end));
+                .for_each(|&name| self.declare_local(name, start..end));
         }
         // One value for more names is `run, ok := TABLE[key]`.
         if values.len() != 1 && values.len() != targets.len() {
@@ -503,7 +506,7 @@ impl<'a> ExtractCtx<'a> {
         let table = parts.pop().and_then(|table| self.place_name(table));
         for part in parts {
             let name = part.child_by_field_name("argument").unwrap_or(part);
-            self.declare_local(name, node.end_byte());
+            self.declare_local(name, node.byte_range());
             if let Some(table) = table {
                 self.hold(name, Slot::Element(table.to_string()), node.byte_range());
             }

@@ -858,6 +858,15 @@ main :: proc() {
 	BOX.save()
 	(/* here */ BOX.load)()
 	(lib.load)(0)
+	run := OPS.run
+	run()
+	echo := Cmd{stop = echo}
+}
+
+OPS :: lib.TABLE
+
+wrap :: proc(c: ^Cmd, f: proc(d: Handler)) {
+	c.run = d
 }
 
 set :: proc(c: ^Cmd, a: Handler, b := 1) {
@@ -870,6 +879,8 @@ set :: proc(c: ^Cmd, a: Handler, b := 1) {
 }
 
 a :: proc() {}
+d :: proc() {}
+echo :: proc() {}
 "#,
         ),
         ("lib/lib.odin", "package lib\n\nb :: proc() {}\n"),
@@ -878,10 +889,11 @@ a :: proc() {}
     assert_eq!(
         edges_from(&graph, find_node(&graph, "main.odin", "main")),
         [
-            ("ext::.run", Confidence::External),
-            ("ext::.stop", Confidence::External),
+            (id("main.odin", "d"), Confidence::Heuristic),
+            (id("main.odin", "echo"), Confidence::Heuristic),
             (id("lib/lib.odin", "b"), Confidence::Heuristic),
             (id("main.odin", "a"), Confidence::Heuristic),
+            (id("main.odin", "d"), Confidence::Heuristic),
         ]
     );
 }
