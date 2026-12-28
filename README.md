@@ -215,11 +215,11 @@ The graph is printed on stdout as one JSON object:
 
 viz reads syntax and does not run a compiler or type checker. Calls made through dynamic dispatch, function pointers or reflection can be missed, matched as a best guess (`~`), or left unresolved and shown as external.
 
-A call through a function kept as a value (`command.run()`, `COMMANDS[name]()`, or a variable read from either) shows every function that the project stores in a field or table of that name as a best guess. This currently works for Odin. The name is all that is compared, not the type, and a place with more than 64 functions is left out. The `lsp` option, on by default, fills in some of these when a language server is attached.
+A call through a function kept as a value (`command.run()`, `COMMANDS[name]()`, or a variable read from either) shows every function that the project stores in a field or table of that name as a best guess. Only the name is compared, not the type, so unrelated fields that share a name are mixed up; C# also uses the type where it is known. A place with more than 64 functions is left out, and functions passed to other functions as arguments are not followed. The `lsp` option, on by default, fills in some of these when a language server is attached.
 
 Odin packages are directories: a call resolves within its file, then its package, then through `import` paths. Relative imports and the `core:`, `vendor:` and `base:` collections resolve when those directories are inside the scanned tree, so scan an Odin installation root to link `core:fmt` and friends (a `core/` directory of your own takes its place); other imports are external. `when`-conditional or OS-suffixed duplicates are best guesses.
 
-C# types are read from the source, across files, `partial` declarations and `global using`s. A call through an interface or abstract method also shows what implements it as best guesses, and so do overloads that the argument types do not tell apart. Reading a property, using an operator and invoking a delegate are not shown as calls.
+C# types are read from the source, across files, `partial` declarations and `global using`s. A call through an interface or abstract method also shows what implements it as best guesses, and so do overloads that the argument types do not tell apart. Reading a property and using an operator are not shown as calls, and a delegate that was passed as a parameter is shown as external.
 
 ## Contributing
 
