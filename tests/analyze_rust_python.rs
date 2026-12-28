@@ -5222,3 +5222,268 @@ fn ready(x: i32) -> bool { true }
     assert_eq!(from("other.rs", "elsewhere"), [guess("c")]);
     assert!(graph.nodes.iter().all(|n| n.qualified_name != "x"));
 }
+
+/// Each line of the Python function `caller` in `main.py` that calls functions of the project as
+/// best guesses, and their names.
+fn python_guesses(files: &[(&str, &str)], caller: &str) -> Vec<(String, String)> {
+    let dir = TempDir::new().expect("temp dir");
+    for (path, source) in files {
+        fs::write(dir.path().join(path), source).expect("write file");
+    }
+    let graph = scan_no_cache(&dir);
+    let caller = find_node(&graph, "main.py", caller);
+    let source: Vec<&str> = files[0].1.lines().collect();
+    let mut guesses: Vec<(String, String)> = Vec::new();
+    for edge in graph.edges.iter().filter(|e| e.caller_id == caller.id) {
+        if edge.confidence == Confidence::Heuristic {
+            let line = source[edge.line - 1].trim();
+            let callee = graph.nodes.iter().find(|n| n.id == edge.callee_id);
+            let name = &callee.expect("callee").name;
+            match guesses.last_mut() {
+                Some((last, names)) if last == line => *names += &format!(" {name}"),
+                _ => guesses.push((line.to_string(), name.to_string())),
+            }
+        }
+    }
+    guesses
+}
+
+#[test]
+fn python_calls_through_fields_lead_to_the_functions_stored_in_them() {
+    let main = r#"from command import Command, Other
+import cmds
+
+COMMANDS = [Command("echo", echo), Command(  # why
+    "exit", cmds.leave), Command(name="type", run=type_of)]
+other = Other(unrelated, name)
+sorted([], key=unrelated)
+
+class Shell:
+    on_exit = leave_shell
+
+    def __init__(self, name, parser):
+        self.hook, self.other = self.on_hook, 1
+        self.name = name
+        self.missing = self.nowhere
+        self.text = self.full_url
+        parser.set_defaults(func=self.on_func)
+
+    def on_hook(self): pass
+    def on_func(self): pass
+    @cached_property(ttl=3)  # why
+    def full_url(self): pass
+
+def main(args, shell):
+    class Command:
+        run: int
+        name: str
+    for command in COMMANDS:
+        command.run(args)
+    (command.run)(1)
+    run = command.run
+    run(2)
+    shell.hook()
+    shell.on_exit()
+    args.func(args)
+    shell.name()
+    shell.missing()
+    shell.text()
+    args.get("x")
+    args.key()
+
+def echo(args): pass
+def type_of(args): pass
+def leave_shell(): pass
+def unrelated(): pass
+def name(): pass
+"#;
+    let command = r#"from dataclasses import dataclass
+
+@dataclass
+class Command:
+    count: ClassVar[int] = 0
+    name: str
+    # what it does
+    run: object = None
+
+class Other:
+    def __init__(self, get, title: str = "", *rest): pass
+"#;
+    let files = [
+        ("main.py", main),
+        ("command.py", command),
+        ("cmds.py", "def leave(args): pass\n"),
+        ("far.py", "class Far:\n    def nowhere(self): pass\n"),
+    ];
+    let expected = [
+        ("command.run(args)", "leave echo type_of"),
+        ("(command.run)(1)", "leave echo type_of"),
+        ("run(2)", "leave echo type_of"),
+        ("shell.hook()", "on_hook"),
+        ("shell.on_exit()", "leave_shell"),
+        ("args.func(args)", "on_func"),
+    ];
+    let expected = expected.map(|(line, names)| (line.to_string(), names.to_string()));
+    assert_eq!(python_guesses(&files, "main"), expected);
+}
+
+#[test]
+fn python_calls_through_tables_lead_to_the_functions_stored_in_them() {
+    let main = r#"COMMANDS = {
+    # first
+    "a": a,  # last
+    "b": (b, "help"),
+}
+COMMANDS["c"] = c
+ENTRIES = [{"name": "a", "run": a}]
+HOOKS = []
+HOOKS.append(hook)
+
+def main(name, entries, steps, c):
+    COMMANDS[name](1)
+    COMMANDS["a"](2)
+    COMMANDS.get(name, b)(3)
+    if run := COMMANDS.get("b"):
+        run(4)
+    handler, _ = COMMANDS[name] or None
+    handler(5)
+    for key, g in COMMANDS.items():
+        g(6)
+    x = [h(7) for h in reversed(HOOKS)]
+    for entry in ENTRIES:
+        entry["run"](8)
+    for step in (a, b):
+        step(9)
+    table = {"a": a, "c": c}
+    table[name](10)
+    # No function was put in `steps` here, and the others are not in scope.
+    for step in steps:
+        step(11)
+    h(12)
+    g, *others = COMMANDS, a, b
+    run = 1
+    int(a)
+
+def a(x): pass
+def b(x): pass
+def c(x): pass
+def h(x): pass
+def hook(x): pass
+"#;
+    let other = "steps = COMMANDS = {'q': far}\nsteps = [far]\ndef far(): pass\n";
+    let expected = [
+        ("COMMANDS[name](1)", "a b c"),
+        ("COMMANDS[\"a\"](2)", "a"),
+        ("COMMANDS.get(name, b)(3)", "a b c"),
+        ("run(4)", "b"),
+        ("handler(5)", "a b c"),
+        ("g(6)", "a b c"),
+        ("x = [h(7) for h in reversed(HOOKS)]", "hook"),
+        ("entry[\"run\"](8)", "a"),
+        ("step(9)", "a b"),
+        ("table[name](10)", "a"),
+    ];
+    let expected = expected.map(|(line, names)| (line.to_string(), names.to_string()));
+    let files = [("main.py", main), ("other.py", other)];
+    assert_eq!(python_guesses(&files, "main"), expected);
+}
+
+#[test]
+fn python_module_attributes_and_generic_types_are_not_stored_functions() {
+    let main = r#"import helpers
+import pkg.tools
+
+run = helpers.run
+walk = pkg.tools.walk
+boxes = Box[int](1)
+
+def main(c):
+    run()
+    walk()
+    helpers.Box[int](1)
+
+def other(): pass
+
+class Box:
+    def __init__(self, x):
+        self.run = other
+        self.walk = other
+        self.items = {"Box": other}
+"#;
+    let files = [
+        ("main.py", main),
+        ("helpers.py", "def run(): pass\ndef walk(): pass\n"),
+    ];
+    let expected = [("run()", "run"), ("walk()", "walk")];
+    let expected = expected.map(|(line, names)| (line.to_string(), names.to_string()));
+    assert_eq!(python_guesses(&files, "main"), expected);
+}
+
+#[test]
+fn python_variables_hold_functions_only_in_their_scope() {
+    let main = r#"COMMANDS = {"a": a, "b": b}
+run = COMMANDS["a"]
+
+def setup():
+    steps = [a]
+    return {"entry": (b, "help")}
+
+class Shell:
+    def __init__(self, *hooks: int):
+        self.first, self.second = (
+            a,  # why
+            b,
+        )
+
+def main(c, steps, items, *hooks, **others):
+    run(1)
+    for step in steps:
+        step(2)
+    for hook in hooks:
+        hook(3)
+    x = [echo for echo in items]
+    c.echo = echo
+    c.echo(4)
+    for key in COMMANDS[key()]:
+        key(5)
+    c.first(6)
+    c.second(7)
+    handler, _ = c["entry"]
+    handler(8)
+    def inner(run):
+        run(9)
+    def run(): pass
+    run(10)
+    for step in (a, echo): step(11)
+    for i, (name, fn) in enumerate(COMMANDS): fn(12)
+    *others, c.last = a, b, echo
+    c.last(13)
+
+def helper(run):
+    run(14)
+    for step in [b, int]: step(15)
+
+def a(x): pass
+def b(x): pass
+def echo(x): pass
+def key(): pass
+"#;
+    let far = "def far(): pass\nhooks = [far]\n";
+    let files = [("main.py", main), ("far.py", far)];
+    let expected = [
+        ("run(1)", "a"),
+        ("c.echo(4)", "echo"),
+        ("key(5)", "a b"),
+        ("c.first(6)", "a"),
+        ("c.second(7)", "b"),
+        ("handler(8)", "b"),
+        ("for step in (a, echo): step(11)", "a echo"),
+        ("for i, (name, fn) in enumerate(COMMANDS): fn(12)", "a b"),
+    ];
+    let expected = expected.map(|(line, names)| (line.to_string(), names.to_string()));
+    assert_eq!(python_guesses(&files, "main"), expected);
+    assert_eq!(python_guesses(&files, "main.inner"), []);
+    let own = ("for step in [b, int]: step(15)", "b");
+    let own = (own.0.to_string(), own.1.to_string());
+    assert_eq!(python_guesses(&files, "helper"), [own]);
+}
