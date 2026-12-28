@@ -5493,13 +5493,26 @@ fn a_python_function_replaced_by_a_stored_one_may_still_be_called() {
     let dir = TempDir::new().expect("temp dir");
     let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).expect("write");
     write("lib.py", "def send(): pass\n");
+    write("more.py", "def fetch(): pass\n");
     write(
         "main.py",
         r#"
 from lib import send
+from more import *
 
 def log(): pass
 def other(): pass
+
+class Client:
+    def __init__(self): pass
+
+if settings.log:
+    Client = settings.log
+    fetch = settings.log
+
+def make():
+    Client()
+    fetch()
 
 def configure(opts):
     global log, send
@@ -5522,4 +5535,8 @@ configure(Options(log=other))
     let configure = edges_from(&graph, id("main.py", "configure"));
     assert_eq!(configure, [log, other, send, other]);
     assert_eq!(edges_from(&graph, id("main.py", "shadow")), [other]);
+    let client = (id("main.py", "Client.__init__"), Confidence::Exact);
+    let fetch = (id("more.py", "fetch"), Confidence::Exact);
+    let make = edges_from(&graph, id("main.py", "make"));
+    assert_eq!(make, [client, other, other, fetch]);
 }

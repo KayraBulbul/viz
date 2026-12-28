@@ -137,6 +137,8 @@ struct ExtractCtx<'a> {
     held: Vec<RawHeld>,
     /// The bytes of the latest pattern that takes names out of an `import('./x')`.
     module_names: Range<usize>,
+    /// The bytes of the latest pattern that assigns to names: `({ run } = c)`.
+    assigned_names: Range<usize>,
     type_fields: HashMap<String, Vec<String>>,
     /// Pending walk events; an explicit stack keeps deeply nested files from overflowing the call stack.
     stack: Vec<WalkEvent<'a>>,
@@ -587,6 +589,9 @@ impl<'a> ExtractCtx<'a> {
         if !is_fn_value(val) {
             let end = self.fn_ranges.last().map_or(self.source.len(), |r| r.1);
             self.record_assignment(node, left, val, end);
+            if left.kind() == "object_pattern" {
+                self.assigned_names = left.byte_range();
+            }
             return false;
         }
         let source = self.source;
@@ -1037,6 +1042,10 @@ impl<'a> ExtractCtx<'a> {
                         let end = self.scope_end(node);
                         let slot = Slot::Field(field.to_string());
                         self.hold(local, slot, node.start_byte()..end);
+                        let is_assigned = self.assigned_names.contains(&node.start_byte());
+                        if let Some(held) = self.held.last_mut() {
+                            held.is_assigned = is_assigned;
+                        }
                     }
                 }
             }

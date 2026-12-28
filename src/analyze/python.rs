@@ -127,7 +127,11 @@ impl<'a> ExtractCtx<'a> {
             "global_statement" | "nonlocal_statement" => {
                 for name in parts(node) {
                     let name = text(name, self.source);
-                    let known = self.name(name).cloned().flatten();
+                    let known = match node.kind() {
+                        "global_statement" => self.names[0].get(name),
+                        _ => self.name(name),
+                    };
+                    let known = known.cloned().flatten();
                     self.scope().insert(name, known);
                 }
             }
@@ -397,7 +401,10 @@ impl<'a> ExtractCtx<'a> {
     /// that is only of interest inside functions, where it hides other names.
     fn note(&mut self, name: &'a str, from: usize, slot: Option<Slot>) {
         if slot.is_some() || self.names.len() > 1 {
-            let held = self.scope().entry(name).or_insert(Some(Held::default()));
+            // In the file it may be a class or something from `import *`.
+            let is_local = self.names.len() > 1;
+            let held = self.scope().entry(name);
+            let held = held.or_insert(is_local.then(Held::default));
             if let Some(slot) = slot {
                 let is_assigned = held.is_none();
                 let held = held.get_or_insert_default();
