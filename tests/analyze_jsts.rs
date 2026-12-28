@@ -2275,3 +2275,28 @@ fn long_chains_of_calls_through_tables_stay_small() {
     let graph = scan_files(&[("main.js", &chain)]);
     assert!(graph.edges.is_empty());
 }
+
+#[test]
+fn a_local_function_replaced_by_a_stored_one_may_still_be_called() {
+    let graph = scan_files(&[(
+        "main.js",
+        r#"
+function trim(b) {}
+function payload(opts) {
+  let modify = (b) => b;
+  if (opts.modify) modify = opts.modify;
+  modify(1);
+}
+payload({ modify: trim });
+"#,
+    )]);
+    let payload = find_node(&graph, "main.js", "payload");
+    let id = |name| find_node(&graph, "main.js", name).id.as_str();
+    assert_eq!(
+        edges_from(&graph, &payload.id),
+        [
+            (id("payload.modify"), Confidence::Exact),
+            (id("trim"), Confidence::Heuristic),
+        ]
+    );
+}

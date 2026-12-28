@@ -111,9 +111,22 @@ impl ResolverCtx<'_> {
         } else {
             Vec::new()
         };
-        let known = !hits.is_empty() || call.slot.is_some();
-        let guesses = hits.into_iter().map(|i| (i, Confidence::Heuristic));
-        known.then(|| (guesses.collect(), false))
+        if hits.is_empty() && call.slot.is_none() {
+            return None;
+        }
+        // `let run = () => {}; if (c.run) run = c.run; run()` may still call the first one.
+        let mut defaults = match call.slot {
+            None => self.resolve_known(site).unwrap_or_default().0,
+            Some(_) => Vec::new(),
+        };
+        defaults.retain(|&(i, confidence)| {
+            confidence == Confidence::Exact && self.indexed[i].lexical_parent_range.is_some()
+        });
+        let is_new = |i: &usize| defaults.iter().all(|(known, _)| known != i);
+        let guesses = hits.into_iter().filter(is_new);
+        let guesses: Vec<_> = guesses.map(|i| (i, Confidence::Heuristic)).collect();
+        defaults.extend(guesses);
+        Some((defaults, false))
     }
 
     /// Adds the functions kept in fields called `f` to the guesses for `x.f()`.
