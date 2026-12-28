@@ -392,8 +392,8 @@ impl<'a> ExtractCtx<'a> {
             return;
         };
         let (Slot::Field(name) | Slot::Element(name) | Slot::Position(name, _)) = &slot;
-        let (name, target) = (name.clone(), text(func, self.source).to_string());
-        let mut call = RawCall::new(func, node.start_byte(), name, None, target, false);
+        let (byte, name) = (node.start_byte(), name.clone());
+        let mut call = RawCall::new(func, byte, name.clone(), None, name, false);
         call.slot = Some(Box::new(slot));
         self.out.calls.push(call);
     }

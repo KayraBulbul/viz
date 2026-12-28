@@ -112,8 +112,9 @@ struct FileIndex<'a> {
     containers: HashSet<&'a str>,
     /// What a Lua file binds by reference: binding and path -> imports.
     lua_bindings: HashMap<(usize, &'a str), Vec<&'a RawImport>>,
-    /// The variables that hold what was read from a field or a table, by name.
-    held: HashMap<&'a str, Vec<&'a RawHeld>>,
+    /// The variables that hold what was read from a field or a table, by name and in order. Each
+    /// comes with where the last one up to it goes out of scope.
+    held: HashMap<&'a str, Vec<(usize, &'a RawHeld)>>,
 }
 
 impl<'a> FileIndex<'a> {
@@ -136,9 +137,13 @@ impl<'a> FileIndex<'a> {
                 }
             }
         }
-        let mut held: HashMap<&str, Vec<&RawHeld>> = HashMap::default();
-        for variable in &file.held {
-            held.entry(&*variable.name).or_default().push(variable);
+        let mut held: HashMap<&str, Vec<(usize, &RawHeld)>> = HashMap::default();
+        let mut variables: Vec<&RawHeld> = file.held.iter().collect();
+        variables.sort_by_key(|variable| variable.range.start);
+        for variable in variables {
+            let same = held.entry(&*variable.name).or_default();
+            let last_end = same.last().map_or(0, |&(end, _)| end);
+            same.push((last_end.max(variable.range.end), variable));
         }
         FileIndex {
             names,

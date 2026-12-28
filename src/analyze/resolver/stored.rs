@@ -23,10 +23,19 @@ impl ResolverCtx<'_> {
         for (slot, function) in &self.files[file_idx].stored {
             let caller = find_enclosing_def(enclosing, function.byte);
             // Never a guess by name alone: most of these are plain values, not functions.
-            let known = self.resolve_known(&self.call_site(file_idx, function, caller));
-            let Some((hits, _)) = known.filter(|(hits, _)| !hits.is_empty()) else {
+            let site = self.call_site(file_idx, function, caller);
+            let mut hits = self
+                .resolve_known(&site)
+                .map_or(Vec::new(), |(hits, _)| hits);
+            if matches!(function.qualifier.as_deref(), Some("self" | "cls" | "this")) {
+                // What the class does not have was guessed from the methods of others.
+                hits.retain(|&(i, confidence)| {
+                    confidence == Confidence::Exact || self.indexed[i].container == site.container
+                });
+            }
+            if hits.is_empty() {
                 continue;
-            };
+            }
             let slots = match slot {
                 Slot::Position(ty, at) => self.fields_at(file_idx, ty, *at),
                 _ => vec![slot.clone()],
@@ -84,8 +93,14 @@ impl ResolverCtx<'_> {
         let hits = if let Some(slot) = &call.slot {
             self.functions_in(site, slot)
         } else if call.qualifier.is_none() && !call.is_method_call {
-            let held = &self.file_indexes[site.file_idx].held;
-            let held = held.get(&*call.callee_name).into_iter().flatten().rev();
+            let held = self.file_indexes[site.file_idx]
+                .held
+                .get(&*call.callee_name);
+            let held = held.map_or(&[][..], Vec::as_slice);
+            let before = held.partition_point(|(_, held)| held.range.start <= call.byte);
+            let held = held[..before].iter().rev();
+            let held = held.take_while(|&&(last_end, _)| last_end > call.byte);
+            let held = held.map(|&(_, held)| held);
             let held = held.filter(|held| held.range.contains(&call.byte));
             let held = held.take(MAX_STORED_TARGETS);
             // A variable is often read from the same place again and again.
