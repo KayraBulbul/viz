@@ -30,7 +30,9 @@ impl ResolverCtx<'_> {
             if matches!(function.qualifier.as_deref(), Some("self" | "cls" | "this")) {
                 // What the class does not have was guessed from the methods of others.
                 hits.retain(|&(i, confidence)| {
-                    confidence == Confidence::Exact || self.indexed[i].container == site.container
+                    let info = &self.indexed[i];
+                    let is_own = info.file_idx == file_idx && info.container == site.container;
+                    confidence == Confidence::Exact || is_own
                 });
             }
             if hits.is_empty() {
