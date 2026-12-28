@@ -57,8 +57,13 @@ enum Walk<'a> {
     LeaveNames,
 }
 
-/// What a variable was read from, each from some byte on.
-type Held = Vec<(usize, Slot)>;
+#[derive(Clone, Default, PartialEq)]
+struct Held {
+    /// What a variable was read from, each from some byte on.
+    reads: Vec<(usize, Slot)>,
+    /// It was a function or an import before.
+    is_assigned: bool,
+}
 
 #[derive(Default)]
 struct ExtractCtx<'a> {
@@ -116,6 +121,14 @@ impl<'a> ExtractCtx<'a> {
                     self.scopes.push(name.to_string());
                     self.class_stack.push(name.to_string());
                     stack.push(Walk::Leave { is_class: true });
+                }
+            }
+            // From here on, the name means the function or variable of the file.
+            "global_statement" | "nonlocal_statement" => {
+                for name in parts(node) {
+                    let name = text(name, self.source);
+                    let known = self.name(name).cloned().flatten();
+                    self.scope().insert(name, known);
                 }
             }
             "decorated_definition" => {
@@ -248,9 +261,13 @@ impl<'a> ExtractCtx<'a> {
         let (byte, name) = (node.start_byte(), text(function, self.source));
         let variable = (function.kind() == "identifier").then(|| self.variable(name));
         let held = variable.flatten().cloned().unwrap_or_default();
-        for (_, slot) in held.into_iter().filter(|(from, _)| *from <= byte) {
-            let (name, range) = (name.to_string(), byte..byte + 1);
-            self.held.push(RawHeld { name, slot, range });
+        for (_, slot) in held.reads.into_iter().filter(|(from, _)| *from <= byte) {
+            self.held.push(RawHeld {
+                name: name.to_string(),
+                slot,
+                range: byte..byte + 1,
+                is_assigned: held.is_assigned,
+            });
         }
         let call = self.call(node, function).or_else(|| {
             // `TABLE[key](x)` and `(c.run)(x)`: they name no function.
@@ -331,7 +348,10 @@ impl<'a> ExtractCtx<'a> {
             let (of, key) = match node.kind() {
                 "identifier" => {
                     let name = text(node, self.source);
-                    let is_empty = is_read && self.variable(name).is_some_and(Vec::is_empty);
+                    let is_empty = is_read
+                        && self
+                            .variable(name)
+                            .is_some_and(|held| held.reads.is_empty());
                     return (!is_empty).then_some(name);
                 }
                 "attribute" => return Some(text(child(node, "attribute")?, self.source)),
@@ -377,12 +397,14 @@ impl<'a> ExtractCtx<'a> {
     /// that is only of interest inside functions, where it hides other names.
     fn note(&mut self, name: &'a str, from: usize, slot: Option<Slot>) {
         if slot.is_some() || self.names.len() > 1 {
-            let held = self.scope().entry(name).or_insert(Some(Held::new()));
+            let held = self.scope().entry(name).or_insert(Some(Held::default()));
             if let Some(slot) = slot {
+                let is_assigned = held.is_none();
                 let held = held.get_or_insert_default();
-                held.push((from, slot));
+                held.is_assigned |= is_assigned;
+                held.reads.push((from, slot));
                 // More would take longer to look up than they are worth.
-                held.drain(..held.len().saturating_sub(8));
+                held.reads.drain(..held.reads.len().saturating_sub(8));
             }
         }
     }
@@ -400,7 +422,7 @@ impl<'a> ExtractCtx<'a> {
         if name == "__init__" {
             *self.fields() = names.iter().skip(1).map(|name| field_name(name)).collect();
         }
-        let variables = names.into_iter().map(|name| (name, Some(Vec::new())));
+        let variables = names.into_iter().map(|name| (name, Some(Held::default())));
         self.names.push(variables.collect());
     }
 

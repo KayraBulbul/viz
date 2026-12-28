@@ -831,7 +831,12 @@ impl<'a> ExtractCtx<'a> {
                 (_, Some(Some(slot))) => {
                     last.insert(name, (call.binding, held.len()));
                     let (name, slot) = (name.to_string(), slot.clone());
-                    held.push(RawHeld { name, slot, range });
+                    held.push(RawHeld {
+                        name,
+                        slot,
+                        range,
+                        is_assigned: false,
+                    });
                 }
                 _ => _ = last.remove(name),
             }

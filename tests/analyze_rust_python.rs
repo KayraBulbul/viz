@@ -5487,3 +5487,39 @@ def key(): pass
     let own = (own.0.to_string(), own.1.to_string());
     assert_eq!(python_guesses(&files, "helper"), [own]);
 }
+
+#[test]
+fn a_python_function_replaced_by_a_stored_one_may_still_be_called() {
+    let dir = TempDir::new().expect("temp dir");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).expect("write");
+    write("lib.py", "def send(): pass\n");
+    write(
+        "main.py",
+        r#"
+from lib import send
+
+def log(): pass
+def other(): pass
+
+def configure(opts):
+    global log, send
+    log, send = opts.log, opts.log
+    log()
+    send()
+
+def shadow(opts):
+    log = opts.log
+    log()
+
+configure(Options(log=other))
+"#,
+    );
+    let graph = scan_no_cache(&dir);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    let other = (id("main.py", "other"), Confidence::Heuristic);
+    let log = (id("main.py", "log"), Confidence::Exact);
+    let send = (id("lib.py", "send"), Confidence::Exact);
+    let configure = edges_from(&graph, id("main.py", "configure"));
+    assert_eq!(configure, [log, other, send, other]);
+    assert_eq!(edges_from(&graph, id("main.py", "shadow")), [other]);
+}

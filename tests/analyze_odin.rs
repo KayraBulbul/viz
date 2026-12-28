@@ -905,3 +905,38 @@ fn deeply_nested_parentheses_do_not_overflow_the_stack() {
     let (_dir, graph) = scan(&[("main.odin", &source)]);
     assert_eq!(graph.nodes.len(), 1);
 }
+
+#[test]
+fn a_procedure_replaced_by_a_stored_one_may_still_be_called() {
+    let (_dir, graph) = scan(&[(
+        "main.odin",
+        r#"package main
+
+Options :: struct {
+	log: proc(),
+}
+
+log := proc() {}
+other :: proc() {}
+
+configure :: proc(options: Options) {
+	log = options.log
+	log()
+}
+
+shadow :: proc(options: Options) {
+	log := options.log
+	log()
+}
+
+main :: proc() {
+	configure(Options{log = other})
+}
+"#,
+    )]);
+    let id = |name| find_node(&graph, "main.odin", name).id.as_str();
+    let edges = |name| edges_from(&graph, find_node(&graph, "main.odin", name));
+    let other = (id("other"), Confidence::Heuristic);
+    assert_eq!(edges("configure"), [(id("log"), Confidence::Exact), other]);
+    assert_eq!(edges("shadow"), [other]);
+}

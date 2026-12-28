@@ -527,7 +527,12 @@ impl<'a> ExtractCtx<'a> {
                 self.out.calls.extend(call);
             } else {
                 let (name, range) = (name.to_string(), at..at + 1);
-                self.out.held.push(RawHeld { name, slot, range });
+                self.out.held.push(RawHeld {
+                    name,
+                    slot,
+                    range,
+                    is_assigned: false,
+                });
             }
         }
     }

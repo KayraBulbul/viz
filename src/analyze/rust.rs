@@ -606,7 +606,12 @@ impl<'a> ExtractCtx<'a> {
                         let now = self.held_now.entry(name).or_default();
                         now.push(self.held.len());
                         let (name, range) = (name.to_string(), range.clone());
-                        self.held.push(RawHeld { name, slot, range });
+                        self.held.push(RawHeld {
+                            name,
+                            slot,
+                            range,
+                            is_assigned: false,
+                        });
                     }
                 }
                 "field_pattern" => {

@@ -800,7 +800,12 @@ impl<'a> ExtractCtx<'a> {
         }
         self.last_held.insert(name, self.held.len());
         let name = name.to_string();
-        self.held.push(RawHeld { name, slot, range });
+        self.held.push(RawHeld {
+            name,
+            slot,
+            range,
+            is_assigned: false,
+        });
     }
 
     /// `(Command){...}` and `new Command{...}`.

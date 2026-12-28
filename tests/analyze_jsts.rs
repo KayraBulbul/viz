@@ -2300,3 +2300,22 @@ payload({ modify: trim });
         ]
     );
 }
+
+#[test]
+fn a_function_of_the_file_replaced_by_a_stored_one_may_still_be_called() {
+    let graph = scan_files(&[(
+        "main.js",
+        r#"
+let log = () => {};
+function configure(opts) { if (opts.log) log = opts.log; log(); }
+function shadow(opts) { const { log } = opts; log(); }
+function other() {}
+configure({ log: other });
+"#,
+    )]);
+    let id = |name| find_node(&graph, "main.js", name).id.as_str();
+    let other = (id("other"), Confidence::Heuristic);
+    let log = (id("log"), Confidence::Exact);
+    assert_eq!(edges_from(&graph, id("configure")), [log, other]);
+    assert_eq!(edges_from(&graph, id("shadow")), [other]);
+}

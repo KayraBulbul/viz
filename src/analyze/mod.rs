@@ -113,6 +113,9 @@ pub struct RawHeld {
     pub slot: Slot,
     /// The bytes in which the name means this variable.
     pub range: Range<usize>,
+    /// Assigned, not declared, so it may also be the function of its name:
+    /// `let run = () => {}; if (c.run) run = c.run;`
+    pub is_assigned: bool,
 }
 
 impl RawDef {

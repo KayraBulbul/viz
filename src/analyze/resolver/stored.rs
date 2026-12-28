@@ -125,6 +125,7 @@ impl<'a> ResolverCtx<'a> {
     /// was read from either.
     pub(super) fn resolve_stored_call(&self, site: &CallSite) -> Option<Resolution> {
         let call = site.call;
+        let mut is_assigned = false;
         let hits = if let Some(slot) = &call.slot {
             self.functions_in(site, slot)
         } else if call.qualifier.is_none() && !call.is_method_call {
@@ -139,6 +140,7 @@ impl<'a> ResolverCtx<'a> {
             let held = held.filter(|held| held.range.contains(&call.byte));
             let held = held.take(MAX_STORED_TARGETS);
             // A variable is often read from the same place again and again.
+            let held = held.inspect(|held| is_assigned |= held.is_assigned);
             let slots: HashSet<&Slot> = held.map(|held| &held.slot).collect();
             distinct((slots.into_iter()).flat_map(|slot| self.functions_in(site, slot)))
         } else {
@@ -153,7 +155,8 @@ impl<'a> ResolverCtx<'a> {
             Some(_) => Vec::new(),
         };
         defaults.retain(|&(i, confidence)| {
-            confidence == Confidence::Exact && self.indexed[i].lexical_parent_range.is_some()
+            let is_nested = self.indexed[i].lexical_parent_range.is_some();
+            confidence == Confidence::Exact && (is_assigned || is_nested)
         });
         let is_new = |i: &usize| defaults.iter().all(|(known, _)| known != i);
         let guesses = hits.into_iter().filter(is_new);

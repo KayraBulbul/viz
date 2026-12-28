@@ -461,7 +461,7 @@ impl<'a> ExtractCtx<'a> {
             return true;
         }
         let end = self.scope_end(node);
-        self.record_assignment(name_node, val, node.end_byte()..end);
+        self.record_assignment(node, name_node, val, end);
         false
     }
 
@@ -586,7 +586,7 @@ impl<'a> ExtractCtx<'a> {
         let val = unwrap_expr(right);
         if !is_fn_value(val) {
             let end = self.fn_ranges.last().map_or(self.source.len(), |r| r.1);
-            self.record_assignment(left, val, node.end_byte()..end);
+            self.record_assignment(node, left, val, end);
             return false;
         }
         let source = self.source;
@@ -1062,7 +1062,12 @@ impl<'a> ExtractCtx<'a> {
 
     fn hold(&mut self, name: &str, slot: Slot, range: Range<usize>) {
         let name = name.to_string();
-        self.held.push(RawHeld { name, slot, range });
+        self.held.push(RawHeld {
+            name,
+            slot,
+            range,
+            is_assigned: false,
+        });
     }
 
     /// `run`, `[name, run]` or `(run, i)`: any of the names may be an element of `table`.
@@ -1078,13 +1083,18 @@ impl<'a> ExtractCtx<'a> {
         }
     }
 
-    /// `c.run = f`, `table[key] = f` and `run = table[key]`, whose variable is that in `range`.
-    fn record_assignment(&mut self, target: Node<'a>, value: Node<'a>, range: Range<usize>) {
+    /// `c.run = f`, `table[key] = f` and `run = table[key]`, whose variable lives until `end`.
+    fn record_assignment(&mut self, node: Node<'a>, target: Node<'a>, value: Node<'a>, end: usize) {
         let place = text(target, self.source);
         if target.kind() == "identifier" {
             self.record_table(place, value);
             if let Some(slot) = self.slot(value) {
-                self.hold(place, slot, range);
+                self.held.push(RawHeld {
+                    name: place.to_string(),
+                    slot,
+                    range: node.end_byte()..end,
+                    is_assigned: node.kind() == "assignment_expression",
+                });
             }
         } else if !place.starts_with("exports.") && !place.starts_with(MODULE_EXPORTS) {
             if let Some(slot) = self.slot(target) {

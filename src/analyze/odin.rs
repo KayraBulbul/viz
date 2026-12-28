@@ -494,7 +494,8 @@ impl<'a> ExtractCtx<'a> {
             } else if let Some(slot) = self.slot(value) {
                 // `f :: pkg.f` is an alias, not a variable.
                 if !node.kind().starts_with("const") {
-                    self.hold(target, slot, start..end);
+                    let is_assigned = !is_new && !self.is_local(target);
+                    self.hold(target, slot, start..end, is_assigned);
                 }
             }
         }
@@ -508,14 +509,20 @@ impl<'a> ExtractCtx<'a> {
             let name = part.child_by_field_name("argument").unwrap_or(part);
             self.declare_local(name, node.byte_range());
             if let Some(table) = table {
-                self.hold(name, Slot::Element(table.to_string()), node.byte_range());
+                let table = Slot::Element(table.to_string());
+                self.hold(name, table, node.byte_range(), false);
             }
         }
     }
 
-    fn hold(&mut self, name: Node<'a>, slot: Slot, range: Range<usize>) {
+    fn hold(&mut self, name: Node<'a>, slot: Slot, range: Range<usize>, is_assigned: bool) {
         let name = text(name, self.source).to_string();
-        self.out.held.push(RawHeld { name, slot, range });
+        self.out.held.push(RawHeld {
+            name,
+            slot,
+            range,
+            is_assigned,
+        });
     }
 
     /// The procedures in `Command{"exit", exit}`, `{run = exit}`, `[]Command{{"exit", exit}}` and
