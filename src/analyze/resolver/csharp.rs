@@ -273,6 +273,14 @@ impl<'a> CsharpTypes<'a> {
         })
     }
 
+    /// The type that declares the field `name` of `full`, or has such a parameter `(name)` of a
+    /// primary constructor.
+    fn field_owner(&self, full: &'a str, name: &str, from: usize) -> Option<&'a str> {
+        let field = self.member(full, name, from);
+        let field = field.or_else(|| self.member(full, &format!("({name})"), from));
+        field.map(|field| field.scope)
+    }
+
     /// `None` when the type is unknown: `dynamic`, or a type parameter by its usual name.
     fn read(&self, ty: Written<'a>) -> Option<Type<'a>> {
         let written = ty.text.trim_start_matches('~').trim();
@@ -457,11 +465,7 @@ impl<'a> ResolverCtx<'a> {
         let call = Call {
             name: &site.call.callee_name,
             csharp,
-            at: Written {
-                text: "",
-                file: site.file_idx,
-                scope: &csharp.scope,
-            },
+            at: written(site, csharp),
         };
         let Some(path) = &csharp.receiver else {
             return (self.csharp_unqualified(site, call), false);
@@ -495,6 +499,125 @@ impl<'a> ResolverCtx<'a> {
                 .for_each(|hit| hit.1 = Confidence::Heuristic);
         }
         (hits, false)
+    }
+
+    /// What `found` left unresolved may call a delegate: the methods kept in the field `Run` for
+    /// `x.Run()`, unless `x` is known to have none, and in the place read for `x.Run.Invoke()`.
+    pub(super) fn or_stored_in_csharp(
+        &self,
+        site: &CallSite<'a>,
+        csharp: &'a CsharpCall,
+        found: Resolution,
+    ) -> Resolution {
+        if found.1 || !found.0.is_empty() || site.call.is_constructor_call {
+            return found;
+        }
+        let (slot, object) = match &csharp.place {
+            Some((slot, object)) => (slot.clone(), Some(object)),
+            None => {
+                let name = site.call.callee_name.clone();
+                (Slot::Field(name), csharp.receiver.as_ref())
+            }
+        };
+        let stored = self.stored.get().map(|stored| stored.of(CSHARP));
+        if !stored.is_some_and(|stored| stored.contains_key(&slot)) {
+            return found;
+        }
+        let slots = match &slot {
+            Slot::Field(name) => match self.csharp_field(object, name, written(site, csharp)) {
+                Some(Some(owner)) => {
+                    let owners = self.csharp.with_bases(owner);
+                    owners.map(|ty| Slot::Field(join_dot(ty, name))).collect()
+                }
+                Some(None) => return found,
+                None => vec![slot],
+            },
+            _ => vec![slot],
+        };
+        let stored = distinct(slots.iter().flat_map(|slot| self.functions_in(site, slot)));
+        let stored = stored.into_iter().map(|i| (i, Confidence::Heuristic));
+        (stored.collect(), false)
+    }
+
+    /// The type that declares the field `name` of `object`, or else of the enclosing types.
+    /// `Some(None)` if there is none, `None` if the type of `object` is not known.
+    fn csharp_field(
+        &self,
+        object: Option<&'a Path>,
+        name: &str,
+        at: Written<'a>,
+    ) -> Option<Option<&'a str>> {
+        let types = self.csharp;
+        let field = |full| types.field_owner(full, name, at.file);
+        let object = object.filter(|o| o.root != Root::Name || !o.members.is_empty());
+        let Some(object) = object else {
+            let mut scopes = enclosing(at.scope).filter_map(|scope| types.declared(scope));
+            return Some(scopes.find_map(field));
+        };
+        let ty = types.type_of(object, at)?;
+        let owner = ty.full.and_then(field);
+        (owner.is_some() || !ty.guess).then_some(owner)
+    }
+
+    /// Where `method` is kept when it is given to `slot`: the field of any type, and that of the
+    /// type that declares it, if known.
+    pub(super) fn csharp_slots(
+        &self,
+        site: &CallSite<'a>,
+        method: &'a CsharpCall,
+        slot: &Slot,
+    ) -> Vec<Slot> {
+        let at = written(site, method);
+        let object = method.group.as_ref();
+        let (owner, name) = match slot {
+            Slot::Element(_) => return vec![slot.clone()],
+            Slot::Field(name) => (self.csharp_field(object, name, at).flatten(), name.clone()),
+            Slot::Position(arg, k) => {
+                let field = object.and_then(|object| self.csharp_field_given(object, arg, *k, at));
+                let Some((owner, name)) = field else {
+                    return Vec::new();
+                };
+                (Some(owner), name)
+            }
+        };
+        let owned = owner.map(|owner| Slot::Field(join_dot(owner, &name)));
+        owned.into_iter().chain([Slot::Field(name)]).collect()
+    }
+
+    /// The field that the constructor of `ty` most likely keeps an argument in, by the usual names,
+    /// and the type that declares it. The argument is called `arg`, or is the `k`th of `arg`.
+    fn csharp_field_given(
+        &self,
+        ty: &'a Path,
+        arg: &str,
+        k: usize,
+        at: Written<'a>,
+    ) -> Option<(&'a str, String)> {
+        let types = self.csharp;
+        let ty = types.type_of(ty, at)?;
+        // Of a type that is not found, only the name is known.
+        let same = types.by_last_segment.get(last_segment(ty.head));
+        let full = match (ty.full, same.map_or(&[][..], Vec::as_slice)) {
+            (Some(full), _) | (None, &[full]) => full,
+            _ => return None,
+        };
+        let constructors = self.methods_named(CSHARP, full, simple_name(full)).iter();
+        let mut constructors = constructors.filter_map(|&i| self.csharp_def(i));
+        let param = match arg.parse() {
+            Ok(count) => constructors
+                .find(|def| (def.args.0..=def.args.1).contains(&count))
+                .and_then(|def| def.names.get(k))?,
+            Err(_) => arg,
+        };
+        let mut chars = param.chars();
+        let first = chars.next().into_iter().flat_map(char::to_uppercase);
+        let names = [
+            format!("_{param}"),
+            first.chain(chars).collect(),
+            param.to_string(),
+        ];
+        let mut names = names.into_iter();
+        names.find_map(|name| Some((types.field_owner(full, &name, at.file)?, name)))
     }
 
     /// `F()`: a local function, or a method of the enclosing types or of a `using static`.
@@ -577,6 +700,10 @@ impl<'a> ResolverCtx<'a> {
     /// method called `on_value` takes the receiver as its first one.
     fn takes(&self, i: usize, call: Call, on_value: bool) -> bool {
         self.csharp_def(i).is_some_and(|def| {
+            if call.csharp.group.is_some() {
+                // Any overload, but no property, which is never called, nor a guess.
+                return !on_value && def.args.0 <= def.args.1 && !def.is_explicit;
+            }
             let args = call.csharp.args.len() + usize::from(on_value && def.extends);
             let given = call.csharp.type_args;
             (def.args.0..=def.args.1).contains(&args)
@@ -622,7 +749,9 @@ impl<'a> ResolverCtx<'a> {
     ) -> Vec<usize> {
         let fitting = self.fitting(hits, call, receiver);
         let param = |i: usize, k: usize| self.csharp_param(i, k).map(|param| param.text);
-        let is_plain = |def: &CsharpDef| def.args.0 == def.args.1 && !call.csharp.has_names;
+        let is_plain = |def: &CsharpDef| {
+            def.args.0 == def.args.1 && !call.csharp.has_names && call.csharp.group.is_none()
+        };
         let beats = |(a, fits): &(usize, Vec<Fit>), (b, others): &(usize, Vec<Fit>)| {
             let (Some(def), Some(other)) = (self.csharp_def(*a), self.csharp_def(*b)) else {
                 return false;
@@ -770,6 +899,15 @@ impl<'a> ResolverCtx<'a> {
         });
         let found = capped_heuristic(overrides);
         found.into_iter().map(|(i, _)| i).collect()
+    }
+}
+
+/// Where the types in `csharp` are written.
+fn written<'a>(site: &CallSite<'a>, csharp: &'a CsharpCall) -> Written<'a> {
+    Written {
+        text: "",
+        file: site.file_idx,
+        scope: &csharp.scope,
     }
 }
 

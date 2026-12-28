@@ -1056,9 +1056,10 @@ impl<'a> ResolverCtx<'a> {
 
     /// Resolves one call: through where its function is stored, what is known of its name, or
     /// project-wide guesses.
-    fn resolve_call(&self, site: &CallSite) -> Resolution {
+    fn resolve_call(&self, site: &CallSite<'a>) -> Resolution {
         if let Some(call) = &site.call.csharp {
-            return self.resolve_csharp_call(site, call);
+            let found = self.resolve_csharp_call(site, call);
+            return self.or_stored_in_csharp(site, call, found);
         }
         if let Some(found) = self.resolve_stored_call(site) {
             return found;
@@ -1079,7 +1080,10 @@ impl<'a> ResolverCtx<'a> {
 
     /// The language-independent ladder: receiver rules, explicit paths, same-file scope, imports
     /// and builtins.
-    fn resolve_known(&self, site: &CallSite) -> Option<Resolution> {
+    fn resolve_known(&self, site: &CallSite<'a>) -> Option<Resolution> {
+        if let Some(call) = &site.call.csharp {
+            return Some(self.resolve_csharp_call(site, call));
+        }
         self.resolve_receiver_call(site)
             .or_else(|| self.resolve_explicit_path(site))
             .or_else(|| self.or_lua_bindings(site, self.resolve_in_same_file(site)?))

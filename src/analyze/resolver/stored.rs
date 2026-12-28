@@ -12,7 +12,7 @@ pub(super) type StoredFunctions = ByFamily<HashMap<Slot, Vec<(usize, usize)>>>;
 /// Comes after every file index.
 const ANY_FILE: usize = usize::MAX;
 
-impl ResolverCtx<'_> {
+impl<'a> ResolverCtx<'a> {
     /// Where file `file_idx` stores which functions.
     pub(super) fn functions_stored_by(
         &self,
@@ -42,8 +42,9 @@ impl ResolverCtx<'_> {
             if hits.is_empty() {
                 continue;
             }
-            let slots = match slot {
-                Slot::Position(ty, at) => self.fields_at(file_idx, ty, *at),
+            let slots = match (&function.csharp, slot) {
+                (Some(method), _) => self.csharp_slots(&site, method, slot),
+                (_, Slot::Position(ty, at)) => self.fields_at(file_idx, ty, *at),
                 _ => vec![slot.clone()],
             };
             for (target, _) in hits {
@@ -103,7 +104,7 @@ impl ResolverCtx<'_> {
     }
 
     /// The functions that `slot` may hold. A table is looked for in this file first.
-    fn functions_in(&self, site: &CallSite, slot: &Slot) -> Vec<usize> {
+    pub(super) fn functions_in(&self, site: &CallSite, slot: &Slot) -> Vec<usize> {
         let stored = self.stored.get().and_then(|s| s.of(site.family).get(slot));
         let stored = stored.map_or(&[][..], Vec::as_slice);
         let from = |file_idx: usize| {
@@ -190,7 +191,7 @@ impl ResolverCtx<'_> {
 }
 
 /// `functions` without repetitions, or none of them if there are too many.
-fn distinct(functions: impl Iterator<Item = usize>) -> Vec<usize> {
+pub(super) fn distinct(functions: impl Iterator<Item = usize>) -> Vec<usize> {
     let mut hits = Vec::new();
     for i in functions {
         if !hits.contains(&i) {

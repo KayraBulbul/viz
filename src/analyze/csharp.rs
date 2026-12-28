@@ -1,7 +1,7 @@
 use crate::analyze::{
     define_type, field_text, format_signature, inner_children, join_dot, name_of,
     named_child_of_kind, named_children, qualify, text, ExtractedFile, ImportKind,
-    LanguageExtractor, RawCall, RawDef, RawImport,
+    LanguageExtractor, RawCall, RawDef, RawImport, Slot,
 };
 use crate::schema::{Language, SymbolKind};
 use rustc_hash::FxHashMap as HashMap;
@@ -32,6 +32,8 @@ pub const VALUE_TYPES: &str = "__value_types__";
 pub struct CsharpDef {
     /// The types of the parameters as written.
     pub params: Vec<String>,
+    /// The names of those of a constructor.
+    pub names: Vec<String>,
     /// The least and the most arguments that they take.
     pub args: (usize, usize),
     /// Whether the first parameter is the `this` of an extension method.
@@ -43,7 +45,7 @@ pub struct CsharpDef {
 }
 
 /// What only C# calls carry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CsharpCall {
     /// Full name of the enclosing type (``Ns.Outer.Inner`1`` for `Inner<T>`), or the namespace
     /// outside of types.
@@ -55,7 +57,15 @@ pub struct CsharpCall {
     pub has_names: bool,
     /// How many type arguments are written out; none may mean that they are inferred.
     pub type_args: usize,
+    /// For a method that is only named: the `x` of `x.Run = Exit`, or what `new` makes.
+    pub group: Option<Path>,
+    /// Where the function is kept, for `x.Run.Invoke()` and a variable that was read from there.
+    pub place: Option<Place>,
 }
+
+/// A field, or a table by the name of the field that it is in, and the object that has the field.
+/// That is `Root::Name` without members for a plain `Run`.
+pub type Place = (Slot, Path);
 
 /// An expression as far as its type can be read off: where it starts and the members followed
 /// from there, type arguments included (`Get<Order>`).
@@ -119,6 +129,8 @@ impl LanguageExtractor for CsharpExtractor {
             lambda_elements: HashMap::default(),
             element: None,
             extended: HashMap::default(),
+            held: HashMap::default(),
+            literals: HashMap::default(),
         };
         while let Some(event) = ctx.stack.pop() {
             match event {
@@ -160,16 +172,22 @@ struct ExtractCtx<'a> {
     /// Names of the enclosing types and functions, for qualified names.
     names: Vec<String>,
     fn_ranges: Vec<(usize, usize)>,
-    /// Parameters and locals of the enclosing functions, lambdas and primary constructors.
-    vars: Vec<HashMap<&'a str, Path>>,
+    /// Parameters and locals of the enclosing functions, lambdas and primary constructors, and the
+    /// fields of the enclosing types so far, with where a function in them is kept.
+    vars: Vec<HashMap<&'a str, (Path, Option<Place>)>>,
     /// `a` of each enclosing `a?.b`, with the range of the `.b` that refers to it.
-    conditions: Vec<(Range<usize>, Path)>,
+    conditions: Vec<(Range<usize>, Path, Node<'a>)>,
     /// By lambda: the receiver's elements, which the `x` of `xs.Select(x => ...)` stands for.
     lambda_elements: HashMap<usize, Path>,
     /// That of the lambda just entered, until its first parameter takes it.
     element: Option<Path>,
     /// By member of an `extension(Foo f) { ... }` block: `Foo`.
     extended: HashMap<usize, String>,
+    /// The places that the variables not declared yet were read from, by name node.
+    held: HashMap<usize, Place>,
+    /// By `new(...)`, `{...}`, `[...]` or `Run = Exit` in one, not visited yet: the place it is
+    /// for, and the type of the literal.
+    literals: HashMap<usize, (Slot, Path)>,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -270,17 +288,34 @@ impl<'a> ExtractCtx<'a> {
                 let path = self.element.take();
                 self.declare(node, path.unwrap_or(Path::new(Root::Unknown)));
             }
-            "foreach_statement" | "from_clause" | "join_clause" | "let_clause" => {
-                self.declare_element(node)
+            "foreach_statement" => {
+                self.hold_elements(
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                );
+                self.declare_element(node);
+            }
+            "from_clause" | "join_clause" | "let_clause" => self.declare_element(node),
+            "assignment_expression" | "with_initializer" => {
+                if let [target, value] = parts(node)[..] {
+                    self.record_assigned(node, target, value);
+                }
             }
             "conditional_access_expression" => {
                 if let (Some(condition), Some(rest)) = (node.named_child(0), node.named_child(1)) {
                     let path = self.path(condition, self.condition(node), 0).then(NON_NULL);
-                    let ended = |(range, _): &(Range<usize>, Path)| range.end <= node.start_byte();
+                    let ended = |(range, ..): &(Range<usize>, _, _)| range.end <= node.start_byte();
                     while self.conditions.last().is_some_and(ended) {
                         self.conditions.pop();
                     }
-                    self.conditions.push((rest.byte_range(), path));
+                    self.conditions.push((rest.byte_range(), path, condition));
+                }
+            }
+            "with_expression" => {
+                if let [object, changes @ ..] = &parts(node)[..] {
+                    let place = (field(""), self.path(*object, self.condition(*object), 0));
+                    let changes = changes.iter().map(|change| (change.id(), place.clone()));
+                    self.literals.extend(changes);
                 }
             }
             "invocation_expression" => self.record_invocation(node),
@@ -288,6 +323,13 @@ impl<'a> ExtractCtx<'a> {
                 if let Some(ty) = node.child_by_field_name("type") {
                     self.record_new(node, ty, ty, node.child_by_field_name("arguments"));
                 }
+                self.record_literal(node);
+            }
+            "implicit_object_creation_expression"
+            | "array_creation_expression"
+            | "implicit_array_creation_expression" => self.record_literal(node),
+            "initializer_expression" | "collection_expression" | "tuple_expression" => {
+                self.record_elements(node)
             }
             "constructor_initializer" => {
                 let target = node
@@ -300,7 +342,8 @@ impl<'a> ExtractCtx<'a> {
                         Root::This
                     };
                     let args = named_child_of_kind(node, "argument_list");
-                    self.push_call(node, at, Some(Path::new(root)), args, true);
+                    let call = self.call(node, at, Some(Path::new(root)), args, true);
+                    self.out.calls.push(call);
                 }
             }
             "primary_constructor_base_type" => {
@@ -367,10 +410,13 @@ impl<'a> ExtractCtx<'a> {
         if let Some(params) = named_child_of_kind(node, "parameter_list") {
             let end = node.child_by_field_name("body");
             self.push_def(node, node.child_by_field_name("name"), name, end);
-            if node.kind() == "record_declaration" {
-                for param in named_children(params) {
-                    self.member_type(name_of(param, self.source), param, "type");
-                }
+            for param in named_children(params) {
+                // Only those of a record are members, the others at most keep a function.
+                let name = name_of(param, self.source).map(|name| match node.kind() {
+                    "record_declaration" => name.to_string(),
+                    _ => format!("({name})"),
+                });
+                self.member_type(name.as_deref(), param, "type");
             }
         }
         let Some(list) = named_child_of_kind(node, "base_list") else {
@@ -453,7 +499,7 @@ impl<'a> ExtractCtx<'a> {
                 node.child_by_field_name("type"),
                 node.child_by_field_name("value"),
             ) {
-                self.record_target_typed(ty, value);
+                self.record_target_typed(field(&name), ty, value);
             }
             return self.push_children(node);
         }
@@ -464,7 +510,7 @@ impl<'a> ExtractCtx<'a> {
             node.child_by_field_name(type_field),
             result.and_then(|b| b.named_child(0)),
         ) {
-            self.record_target_typed(ty, value);
+            self.record_target_typed(field(&name), ty, value);
         }
         self.push_def(node, name_node, &name, body);
         self.open(node);
@@ -532,6 +578,9 @@ impl<'a> ExtractCtx<'a> {
             params.insert(0, receiver);
             args = (args.0 + 1, args.1.saturating_add(1));
         }
+        let list = params_list.filter(|_| type_name(&self.scope) == name);
+        let names = parts(list.unwrap_or(name_node)).into_iter();
+        let names = names.filter_map(|param| Some(name_of(param, self.source)?.to_string()));
         let first = params_list.and_then(|list| named_child_of_kind(list, "parameter"));
         let pos = name_node.start_position();
         self.out.defs.push(RawDef {
@@ -553,6 +602,7 @@ impl<'a> ExtractCtx<'a> {
             end_byte: node.end_byte(),
             csharp: Some(CsharpDef {
                 params,
+                names: names.collect(),
                 args,
                 extends: in_extension
                     || first.is_some_and(|first| self.has_modifier(first, "this")),
@@ -592,9 +642,11 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn declare(&mut self, name: Node<'a>, path: Path) {
+        let place = self.held.remove(&name.id());
         let name = text(name, self.source);
+        let place = place.or(self.in_type().then(|| (field(name), Path::new(Root::Name))));
         if let Some(vars) = self.vars.last_mut() {
-            vars.insert(name, path);
+            vars.insert(name, (path, place));
         }
     }
 
@@ -621,8 +673,15 @@ impl<'a> ExtractCtx<'a> {
         for var in declarators(decl) {
             let value = named_children(var).pop();
             let value = value.filter(|v| Some(*v) != var.child_by_field_name("name"));
+            let name = var.child_by_field_name("name");
             if let (Some(ty), Some(value)) = (ty, value) {
-                self.record_target_typed(ty, value);
+                let mut slot = field(text(name.unwrap_or(var), self.source));
+                if !self.in_type() {
+                    self.held
+                        .extend(name.map(|n| n.id()).zip(self.place(value)));
+                    slot = element(slot);
+                }
+                self.record_target_typed(slot, ty, value);
             }
             let path = match (ty, value) {
                 (Some(ty), Some(value)) if ty.kind() == "implicit_type" => {
@@ -630,7 +689,7 @@ impl<'a> ExtractCtx<'a> {
                 }
                 _ => self.declared(ty),
             };
-            if let Some(name) = var.child_by_field_name("name") {
+            if let Some(name) = name {
                 self.declare(name, path);
             }
         }
@@ -654,13 +713,16 @@ impl<'a> ExtractCtx<'a> {
 
     /// The `a` that a `.b` at `node`, inside `a?.b`, refers to.
     fn condition(&self, node: Node<'_>) -> Option<&Path> {
-        let at = node.start_byte();
-        let mut enclosing = self.conditions.iter().rev();
-        let found = enclosing.find(|(range, _)| range.contains(&at));
-        found.map(|(_, path)| path)
+        self.condition_at(node).map(|(_, path, _)| path)
     }
 
-    fn var(&self, name: &str) -> Option<&Path> {
+    fn condition_at(&self, node: Node<'_>) -> Option<&(Range<usize>, Path, Node<'a>)> {
+        let at = node.start_byte();
+        let mut enclosing = self.conditions.iter().rev();
+        enclosing.find(|(range, ..)| range.contains(&at))
+    }
+
+    fn var(&self, name: &str) -> Option<&(Path, Option<Place>)> {
         self.vars.iter().rev().find_map(|vars| vars.get(name))
     }
 
@@ -681,7 +743,7 @@ impl<'a> ExtractCtx<'a> {
             "this" => Path::new(Root::This),
             "base" => Path::new(Root::Base),
             "identifier" => match self.var(text(node, source)) {
-                Some(path) => path.clone(),
+                Some((path, _)) => path.clone(),
                 None => Path::new(Root::Name).then(text(node, source)),
             },
             "generic_name" => Path::new(Root::Name).then(text(node, source)),
@@ -733,6 +795,7 @@ impl<'a> ExtractCtx<'a> {
             "parenthesized_expression"
             | "await_expression"
             | "ref_expression"
+            | "with_expression"
             | "postfix_unary_expression" => inner(node.named_child(0)),
             "predefined_type" => Path::typed(text(node, source)),
             "string_literal"
@@ -753,6 +816,8 @@ impl<'a> ExtractCtx<'a> {
             return;
         };
         let args = node.child_by_field_name("arguments");
+        // Where the function is kept if this calls a delegate.
+        let mut place = None;
         let (name, receiver) = match function.kind() {
             "identifier" | "generic_name" => {
                 let name = text(function, self.source);
@@ -760,20 +825,59 @@ impl<'a> ExtractCtx<'a> {
                     return;
                 }
                 // A call of a delegate leads nowhere, whatever members have its name.
-                let delegate = self.var(name).map(|_| Path::typed("System.Delegate"));
+                let delegate = self.var(name).map(|(_, held)| {
+                    place = held.clone();
+                    Path::typed("System.Delegate")
+                });
                 (Some(function), delegate)
             }
             "member_access_expression" => {
                 let receiver = function.child_by_field_name("expression");
                 let path = receiver.map(|r| self.path(r, self.condition(r), 0));
+                match name_of(function, self.source) {
+                    Some("Invoke") => place = receiver.and_then(|r| self.place(r)),
+                    // `table.Add(key, Exit)` and `table.TryGetValue(key, out var run)`
+                    Some(name) if name == "Add" || name.starts_with("Try") => {
+                        let value = args.and_then(last).and_then(last);
+                        let table = receiver.and_then(|r| self.place(r));
+                        if value.is_some_and(|value| value.kind() == "declaration_expression") {
+                            self.hold_elements(value, receiver);
+                        } else if let (Some(value), Some((table, _)), Some(path)) =
+                            (value, table, &path)
+                        {
+                            let item = path.clone().then(ELEMENT);
+                            self.keep(&element(table), path, &item, value);
+                        }
+                    }
+                    _ => {}
+                }
                 (function.child_by_field_name("name"), path)
             }
             "member_binding_expression" => {
                 let path = self.condition(function).cloned();
                 let path = path.unwrap_or(Path::new(Root::Unknown));
+                if name_of(function, self.source) == Some("Invoke") {
+                    let condition = self.condition_at(function);
+                    place = condition.and_then(|&(_, _, condition)| self.place(condition));
+                }
                 (function.child_by_field_name("name"), Some(path))
             }
-            _ => return,
+            _ => {
+                // `TABLE[key](x)` and `(c.Run)(x)`
+                if let Some(place) = self.place(function) {
+                    let (name, target) = (String::new(), String::new());
+                    let at = node.start_byte();
+                    let mut call = RawCall::new(function, at, name, None, target, false);
+                    call.slot = Some(Box::new(place.0.clone()));
+                    call.csharp = Some(Box::new(CsharpCall {
+                        scope: self.scope.clone(),
+                        place: Some(place),
+                        ..Default::default()
+                    }));
+                    self.out.calls.push(call);
+                }
+                return;
+            }
         };
         let Some(name) = name else { return };
         if let (Some(args), Some(receiver)) = (args, &receiver) {
@@ -784,11 +888,172 @@ impl<'a> ExtractCtx<'a> {
                 }
             }
         }
-        self.push_call(node, name, receiver, args, false);
+        let mut call = self.call(node, name, receiver, args, false);
+        if let Some(csharp) = &mut call.csharp {
+            csharp.place = place;
+        }
+        self.out.calls.push(call);
     }
 
-    /// `T x = new(...)`: a `new` that takes its type from the declaration.
-    fn record_target_typed(&mut self, ty: Node<'a>, value: Node<'a>) {
+    /// The field, property or table that the expression `node` reads: `c.Run`, `table[key]`.
+    fn place(&self, mut node: Node<'a>) -> Option<Place> {
+        let (mut is_element, mut condition) = (false, None);
+        for _ in 0..MAX_PATH {
+            node = match node.kind() {
+                "parenthesized_expression"
+                | "postfix_unary_expression"
+                | "binary_expression"
+                | "as_expression" => node.named_child(0)?,
+                "conditional_access_expression" => {
+                    let object = node.named_child(0)?;
+                    let outer = condition.as_ref().or(self.condition(object));
+                    condition = Some(self.path(object, outer, 0));
+                    node.named_child(1)?
+                }
+                "element_access_expression" => {
+                    is_element = true;
+                    node.child_by_field_name("expression")?
+                }
+                _ => break,
+            }
+        }
+        let name = text(node, self.source);
+        let condition = condition.as_ref().or(self.condition(node));
+        let (slot, object) = match self.var(name) {
+            _ if node.kind() != "identifier" => {
+                let name = name_of(node, self.source)?;
+                let object = match node.child_by_field_name("expression") {
+                    Some(object) => self.path(object, condition, 0),
+                    None => condition.cloned().unwrap_or(Path::new(Root::Unknown)),
+                };
+                (field(name), object)
+            }
+            Some((_, Some(held))) => held.clone(),
+            Some(_) if !is_element => return None,
+            _ => (field(name), Path::new(Root::Name)),
+        };
+        Some((if is_element { element(slot) } else { slot }, object))
+    }
+
+    /// Whether what is declared here is a member of a type, not a local.
+    fn in_type(&self) -> bool {
+        self.fn_ranges.is_empty() && !self.names.is_empty()
+    }
+
+    /// `run`, `var run` or `var (name, run)`: every name may be what is kept in `table`.
+    fn hold_elements(&mut self, variables: Option<Node<'a>>, table: Option<Node<'a>>) {
+        let Some((table, object)) = table.and_then(|table| self.place(table)) else {
+            return;
+        };
+        let mut nodes = Vec::from_iter(variables);
+        while let Some(node) = nodes.pop() {
+            let place = (element(table.clone()), object.clone());
+            self.held.insert(node.id(), place);
+            nodes.extend(named_children(node));
+        }
+    }
+
+    /// `c.Run = Exit`, `table[key] = Exit` and `c.Click += Exit`.
+    fn record_assigned(&mut self, node: Node<'a>, target: Node<'a>, value: Node<'a>) {
+        let (slot, object, ty) = if let Some((_, object)) = self.literals.remove(&node.id()) {
+            let name = text(target, self.source);
+            (field(name), object.clone(), object.then(name))
+        } else if let Some((slot, object)) = self.place(target) {
+            (slot, object, self.path(target, self.condition(target), 0))
+        } else {
+            return;
+        };
+        self.keep(&slot, &object, &ty, value);
+    }
+
+    /// `new Command("exit", Exit)`, `new() { ... }` and `new Command[] { ... }`.
+    fn record_literal(&mut self, node: Node<'a>) {
+        let known = self.literals.remove(&node.id());
+        let (slot, ty) = known.unwrap_or((field(""), Path::new(Root::Unknown)));
+        let ty = match node.child_by_field_name("type") {
+            Some(ty) => Path::typed(self.global_name(ty)),
+            None => ty,
+        };
+        for part in parts(node) {
+            if part.kind() == "initializer_expression" {
+                self.literals.insert(part.id(), (slot.clone(), ty.clone()));
+            } else if part.kind() == "argument_list" {
+                let args = parts(part);
+                let count = args.len().to_string();
+                for (at, arg) in args.into_iter().enumerate() {
+                    let method = last(arg).and_then(|value| self.method(value, &ty));
+                    let slot = match name_of(arg, self.source) {
+                        _ if method.is_none() => continue,
+                        Some(name) => Slot::Position(name.to_string(), 0),
+                        None => Slot::Position(count.clone(), at),
+                    };
+                    self.out.stored.extend(method.map(|method| (slot, method)));
+                }
+            }
+        }
+    }
+
+    /// The functions in `{ Exit }`, `{ ["exit"] = Exit }`, `{ { "exit", Exit } }`, `[Exit]` and
+    /// `("exit", Exit)`.
+    fn record_elements(&mut self, node: Node<'a>) {
+        let Some((table, ty)) = self.literals.remove(&node.id()) else {
+            return;
+        };
+        let item_type = ty.clone().then(ELEMENT);
+        for item in parts(node) {
+            let value = match item.kind() {
+                "assignment_expression" => {
+                    // Of the object, unless it is `["exit"] = Exit`.
+                    let name = item.named_child(0).filter(|n| n.kind() == "identifier");
+                    if name.is_some() {
+                        self.literals.insert(item.id(), (table.clone(), ty.clone()));
+                        continue;
+                    }
+                    last(item)
+                }
+                "collection_element" => last(item).and_then(last),
+                "initializer_expression" | "argument" => last(item),
+                _ => Some(item),
+            };
+            if let Some(value) = value {
+                self.keep(&table, &ty, &item_type, value);
+            }
+        }
+    }
+
+    /// Records that `slot` of `object` holds the method `value`, or what is in the literal `value`
+    /// of type `ty`.
+    fn keep(&mut self, slot: &Slot, object: &Path, ty: &Path, value: Node<'a>) {
+        if let Some(method) = self.method(value, object) {
+            self.out.stored.push((slot.clone(), method));
+        } else if value.child_count() > 0 {
+            let place = (element(slot.clone()), ty.clone());
+            self.literals.insert(value.id(), place);
+        }
+    }
+
+    /// What `value` names, `Exit` or `x.Exit`, maybe as in `given ?? Exit`. The resolver finds out
+    /// whether it is a method.
+    fn method(&self, mut value: Node<'a>, object: &Path) -> Option<RawCall> {
+        while matches!(value.kind(), "binary_expression" | "cast_expression") {
+            value = last(value)?;
+        }
+        let name = match value.kind() {
+            "identifier" | "generic_name" if self.var(text(value, self.source)).is_none() => value,
+            "member_access_expression" => value.child_by_field_name("name")?,
+            _ => return None,
+        };
+        let receiver = value.child_by_field_name("expression");
+        let receiver = receiver.map(|node| self.path(node, self.condition(node), 0));
+        let mut method = self.call(value, name, receiver, None, false);
+        method.csharp.as_mut()?.group = Some(object.clone());
+        Some(method)
+    }
+
+    /// `T x = new(...)`: a `new` that takes its type from the declaration of `slot`.
+    fn record_target_typed(&mut self, slot: Slot, ty: Node<'a>, value: Node<'a>) {
+        let path = Path::typed(self.global_name(ty));
+        self.keep(&slot, &Path::new(Root::Name), &path, value);
         if value.kind() == "implicit_object_creation_expression" {
             let args = named_child_of_kind(value, "argument_list");
             self.record_new(value, value, ty, args);
@@ -805,25 +1070,26 @@ impl<'a> ExtractCtx<'a> {
             name = inner;
         }
         let path = Path::typed(self.global_name(ty));
-        self.push_call(node, name, Some(path), args, true);
+        let call = self.call(node, name, Some(path), args, true);
+        self.out.calls.push(call);
     }
 
-    fn push_call(
-        &mut self,
+    fn call(
+        &self,
         node: Node<'a>,
         name: Node<'a>,
         receiver: Option<Path>,
         args: Option<Node<'a>>,
         is_constructor_call: bool,
-    ) {
+    ) -> RawCall {
         let ident = named_child_of_kind(name, "identifier").unwrap_or(name);
         let (callee_name, target) = match &receiver {
             Some(Path {
                 root: Root::Type(ty),
                 ..
             }) if is_constructor_call => {
-                let ty = ty.split('<').next().unwrap_or(ty).trim_end_matches('?');
-                (ty.rsplit('.').next().unwrap_or(ty), ty.to_string())
+                let target = ty.split('<').next().unwrap_or(ty).trim_end_matches('?');
+                (type_name(ty), target.to_string())
             }
             _ => {
                 let callee = text(ident, self.source);
@@ -865,9 +1131,26 @@ impl<'a> ExtractCtx<'a> {
             type_args: named_child_of_kind(name, "type_argument_list")
                 .filter(|_| !is_constructor_call)
                 .map_or(0, |list| list.named_child_count()),
+            ..Default::default()
         }));
-        self.out.calls.push(call);
+        call
     }
+}
+
+fn field(name: &str) -> Slot {
+    Slot::Field(name.to_string())
+}
+
+/// What is in the table that `slot` is.
+fn element(slot: Slot) -> Slot {
+    let (Slot::Field(name) | Slot::Element(name) | Slot::Position(name, _)) = slot;
+    Slot::Element(name)
+}
+
+/// `Command` for `Cli.Command<T>?` and ``Cli.Command`1``.
+fn type_name(ty: &str) -> &str {
+    let ty = ty.split(['<', '`', '?']).next().unwrap_or(ty);
+    ty.rsplit('.').next().unwrap_or(ty)
 }
 
 /// The type in `field` of `node`, without `ref` and `scoped`.
@@ -877,6 +1160,19 @@ fn type_in<'t>(node: Node<'t>, field: &str) -> Option<Node<'t>> {
         ty = ty.child_by_field_name("type")?;
     }
     Some(ty)
+}
+
+/// The last named child of `node` that is no comment.
+fn last(node: Node<'_>) -> Option<Node<'_>> {
+    let mut children = (0..node.named_child_count()).rev();
+    children.find_map(|i| node.named_child(i as _).filter(|child| !child.is_extra()))
+}
+
+/// The named children of `node` without comments.
+fn parts(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut parts = named_children(node);
+    parts.retain(|part| !part.is_extra());
+    parts
 }
 
 fn declarators(decl: Node<'_>) -> impl Iterator<Item = Node<'_>> {
