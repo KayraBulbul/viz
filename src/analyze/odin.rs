@@ -1,9 +1,10 @@
 use crate::analyze::{
     define_type, format_signature, inner_children, named_child_of_kind, named_children, qualify,
-    text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
+    text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawHeld, RawImport, Slot,
 };
 use crate::schema::Language;
 use rustc_hash::FxHashMap as HashMap;
+use std::ops::Range;
 use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct OdinExtractor;
@@ -28,6 +29,7 @@ impl LanguageExtractor for OdinExtractor {
             scopes: Vec::new(),
             fn_ranges: Vec::new(),
             receivers: HashMap::default(),
+            literals: HashMap::default(),
             private_tag: None,
             private_block: (0, 0, false),
         };
@@ -64,6 +66,9 @@ struct ExtractCtx<'a> {
     fn_ranges: Vec<(usize, usize)>,
     /// Receivers of the calls not visited yet, by call node id.
     receivers: HashMap<usize, Option<Node<'a>>>,
+    /// What is known from the outside of the `{...}` literals not visited yet, by node id: the name
+    /// of the variable or field they are for, and their type.
+    literals: HashMap<usize, (&'a str, Option<Node<'a>>)>,
     /// The `#+private` tag of the file: `Some(true)` for `#+private file`.
     private_tag: Option<bool>,
     /// Byte range of the latest `@(private) foreign` block, whose procedures are private too.
@@ -109,8 +114,13 @@ impl<'a> ExtractCtx<'a> {
             | "union_declaration" => {
                 if let Some(name) = named_child_of_kind(node, "identifier") {
                     self.declare_type(name);
+                    if node.kind() == "struct_declaration" {
+                        self.record_fields(node, name);
+                    }
                 }
             }
+            "struct" | "map" => self.record_literal(node),
+            "for_statement" => self.record_loop(node),
             // `#+private` and `#+private file` hide everything the file declares.
             "build_tag" if text(node, self.source).starts_with("#+private") => {
                 self.private_tag =
@@ -124,6 +134,16 @@ impl<'a> ExtractCtx<'a> {
             "call_expression" => self.record_call(node),
             "member_expression" | "selector_call_expression" => self.note_receiver(node),
             _ => {}
+        }
+        if matches!(
+            node.kind(),
+            "assignment_statement"
+                | "const_declaration"
+                | "const_type_declaration"
+                | "var_declaration"
+                | "variable_declaration"
+        ) {
+            self.record_stored(node);
         }
         self.push_children(node);
     }
@@ -334,10 +354,12 @@ impl<'a> ExtractCtx<'a> {
         let Some(func) = node
             .children_by_field_name("function", &mut self.cursor)
             .last()
-            .filter(|f| f.kind() == "identifier")
         else {
             return;
         };
+        if func.kind() != "identifier" {
+            return self.record_slot_call(node, func);
+        }
         let name = text(func, self.source);
         if let Some(receiver) = self.receivers.remove(&node.id()) {
             let qualifier = receiver.and_then(|r| self.qualifier(r));
@@ -346,6 +368,174 @@ impl<'a> ExtractCtx<'a> {
             // Conversions such as `u32(x)` are not calls.
             self.push_call(node, func, None, false);
         }
+    }
+
+    /// `TABLE[key](x)` and `(c.run)(x)`.
+    fn record_slot_call(&mut self, node: Node<'a>, func: Node<'a>) {
+        let Some(slot) = self.slot(func) else {
+            return;
+        };
+        let (Slot::Field(name) | Slot::Element(name) | Slot::Position(name, _)) = &slot;
+        let (name, target) = (name.clone(), text(func, self.source).to_string());
+        let mut call = RawCall::new(func, node.start_byte(), name, None, target, false);
+        call.slot = Some(Box::new(slot));
+        self.out.calls.push(call);
+    }
+
+    /// The field or table that the expression `node` reads: `c.run`, `TABLE[key]`.
+    fn slot(&self, node: Node<'a>) -> Option<Slot> {
+        match node.kind() {
+            "member_expression" => Some(Slot::Field(self.place_name(node)?.to_string())),
+            "index_expression" => {
+                let table = self.place_name(node.named_child(0)?)?;
+                Some(Slot::Element(table.to_string()))
+            }
+            "parenthesized_expression" => self.slot(node.named_child(0)?),
+            _ => None,
+        }
+    }
+
+    /// `c` for `a.b.c`, and the name of a plain variable.
+    fn place_name(&self, node: Node<'a>) -> Option<&'a str> {
+        let name = match node.kind() {
+            "member_expression" => node.named_child(1)?,
+            _ => node,
+        };
+        (name.kind() == "identifier").then(|| text(name, self.source))
+    }
+
+    fn record_fields(&mut self, node: Node<'a>, name: Node<'a>) {
+        let fields = named_children(node).into_iter();
+        let fields = fields.filter(|f| f.kind() == "field").flat_map(|field| {
+            let names = named_children(field).into_iter();
+            names.filter(|n| n.kind() == "identifier")
+        });
+        let fields = fields.map(|n| text(n, self.source).to_string()).collect();
+        let name = text(name, self.source).to_string();
+        self.out.type_fields.insert(name, fields);
+    }
+
+    /// `c.run = f`, `TABLE[key] = f`, `run := c.run`, and the literals that are given a name.
+    fn record_stored(&mut self, node: Node<'a>) {
+        let mut parts = named_children(node);
+        parts.retain(|part| !matches!(part.kind(), "attributes" | "tag"));
+        let declared = parts.iter().position(|part| part.kind() == "type");
+        let declared = declared.map(|at| parts.remove(at));
+        match parts[..] {
+            [name, _ok, value] => self.record_assigned(node, name, declared, value),
+            _ => {
+                let (targets, values) = parts.split_at(parts.len() / 2);
+                for (&target, &value) in targets.iter().zip(values) {
+                    self.record_assigned(node, target, declared, value);
+                }
+            }
+        }
+    }
+
+    fn record_assigned(
+        &mut self,
+        node: Node<'a>,
+        target: Node<'a>,
+        declared: Option<Node<'a>>,
+        value: Node<'a>,
+    ) {
+        if matches!(value.kind(), "struct" | "map") {
+            let name = self.place_name(target).unwrap_or_default();
+            self.literals.insert(value.id(), (name, declared));
+        } else if let Some(slot) = self.slot(target) {
+            self.store(slot, value);
+        } else if node.kind() != "const_declaration" {
+            // `f :: pkg.f` is an alias, not a variable.
+            if let Some(slot) = self.slot(value) {
+                let scope = self.fn_ranges.last();
+                let end = scope.map_or(self.source.len(), |&(_, end)| end);
+                self.hold(target, slot, node.end_byte()..end);
+            }
+        }
+    }
+
+    /// `for run in TABLE`: every name of the loop may be the element.
+    fn record_loop(&mut self, node: Node<'a>) {
+        let mut parts = named_children(node);
+        parts.retain(|part| part.kind() != "block");
+        let Some(table) = parts.pop().and_then(|table| self.place_name(table)) else {
+            return;
+        };
+        for part in parts {
+            let name = part.child_by_field_name("argument").unwrap_or(part);
+            self.hold(name, Slot::Element(table.to_string()), node.byte_range());
+        }
+    }
+
+    fn hold(&mut self, name: Node<'a>, slot: Slot, range: Range<usize>) {
+        let name = text(name, self.source).to_string();
+        self.out.held.push(RawHeld { name, slot, range });
+    }
+
+    /// The procedures in `Command{"exit", exit}`, `{run = exit}`, `[]Command{{"exit", exit}}` and
+    /// `map[string]Handler{"exit" = exit}`.
+    fn record_literal(&mut self, node: Node<'a>) {
+        let (table, declared) = self.literals.remove(&node.id()).unwrap_or_default();
+        let (mut ty, mut element, mut items) = (None, None, Vec::new());
+        for part in named_children(node) {
+            match part.kind() {
+                "type" => element = Some(part),
+                "struct_field" => items.push(named_children(part)),
+                // The elements of a `map` are its children, key and value in turn.
+                _ if node.kind() == "map" => match items.last_mut() {
+                    Some(item) if item.len() == 1 => item.push(part),
+                    _ => items.push(vec![part]),
+                },
+                "identifier" => ty = Some(part),
+                _ => {}
+            }
+        }
+        // Without a type of its own, the literal has the one it was declared with.
+        if let (None, None, Some(declared)) = (ty, element, declared) {
+            match declared.named_child(0) {
+                Some(list) if matches!(list.kind(), "array_type" | "map_type") => {
+                    element = named_children(list).pop();
+                }
+                _ => ty = Some(declared),
+            }
+        }
+        for (at, item) in items.into_iter().enumerate() {
+            let (key, value) = match item[..] {
+                [value] => (None, value),
+                [key, value] => (Some(key), value),
+                _ => continue,
+            };
+            let field = key.filter(|key| element.is_none() && key.kind() == "identifier");
+            if matches!(value.kind(), "struct" | "map") {
+                let name = field.map_or(table, |field| text(field, self.source));
+                self.literals.insert(value.id(), (name, element));
+            } else if let Some(field) = field {
+                self.store(Slot::Field(text(field, self.source).to_string()), value);
+            } else if let (None, None, Some(ty)) = (key, element, ty) {
+                let ty = last_name(ty, self.source).to_string();
+                self.store(Slot::Position(ty, at), value);
+            } else if !table.is_empty() {
+                self.store(Slot::Element(table.to_string()), value);
+            }
+        }
+    }
+
+    /// Records that `slot` holds `value` if that names something, `exit` or `pkg.exit`. The
+    /// resolver finds out whether it is a procedure.
+    fn store(&mut self, slot: Slot, value: Node<'a>) {
+        let (name, qualifier) = match value.kind() {
+            "identifier" => (value, None),
+            "member_expression" if value.named_child_count() == 2 => {
+                let (Some(package), Some(name)) = (value.named_child(0), value.named_child(1))
+                else {
+                    return;
+                };
+                (name, self.qualifier(package))
+            }
+            _ => return,
+        };
+        let function = self.call(value, name, qualifier, name.id() != value.id());
+        self.out.stored.push((slot, function));
     }
 
     /// `pkg.f(x)` is `member_expression(pkg, call_expression(f))` and `obj->f(x)` is
@@ -403,7 +593,6 @@ impl<'a> ExtractCtx<'a> {
         None
     }
 
-    /// `name_node` is the callee's name: it gives both `callee_name` and the call position.
     fn push_call(
         &mut self,
         call: Node<'a>,
@@ -411,21 +600,39 @@ impl<'a> ExtractCtx<'a> {
         qualifier: Option<String>,
         is_method_call: bool,
     ) {
+        let call = self.call(call, name_node, qualifier, is_method_call);
+        self.out.calls.push(call);
+    }
+
+    /// `name_node` is the callee's name: it gives both `callee_name` and the call position.
+    fn call(
+        &self,
+        call: Node<'a>,
+        name_node: Node<'a>,
+        qualifier: Option<String>,
+        is_method_call: bool,
+    ) -> RawCall {
         let callee_name = text(name_node, self.source);
         let raw_target = match (&qualifier, is_method_call) {
             (Some(q), _) => format!("{q}.{callee_name}"),
             (None, true) => format!(".{callee_name}"),
             (None, false) => callee_name.to_string(),
         };
-        self.out.calls.push(RawCall::new(
+        RawCall::new(
             name_node,
             call.start_byte(),
             callee_name.to_string(),
             qualifier,
             raw_target,
             is_method_call,
-        ));
+        )
     }
+}
+
+/// The last word of a type or a path: `Command` for `pkg.Command`.
+fn last_name<'s>(node: Node<'_>, source: &'s str) -> &'s str {
+    let text = text(node, source);
+    text.rsplit('.').next().unwrap_or(text).trim()
 }
 
 /// `(name, value)` of a declaration with exactly one identifier and one value, not counting its

@@ -1,0 +1,106 @@
+//! Calls through a function that is kept as a value: in a field, a table or a variable.
+
+use super::*;
+
+/// With more functions than this in one place, a call through it says too little to show them.
+const MAX_STORED_TARGETS: usize = 64;
+
+/// The functions kept in each field and table of the project, whatever object or type it belongs
+/// to, as `(function, file that puts it there)` in order.
+pub(super) type StoredFunctions = ByFamily<HashMap<Slot, Vec<(usize, usize)>>>;
+
+impl ResolverCtx<'_> {
+    /// Where file `file_idx` stores which functions.
+    pub(super) fn functions_stored_by(
+        &self,
+        file_idx: usize,
+        enclosing: &EnclosingTable,
+    ) -> Vec<(Slot, usize)> {
+        let mut found = Vec::new();
+        for (slot, function) in &self.files[file_idx].stored {
+            let slots = match slot {
+                Slot::Position(ty, at) => self.fields_at(file_idx, ty, *at),
+                _ => vec![slot.clone()],
+            };
+            if slots.is_empty() {
+                continue;
+            }
+            let caller = find_enclosing_def(enclosing, function.byte);
+            // Never a guess by name alone: most of these are plain values, not functions.
+            let known = self.resolve_known(&self.call_site(file_idx, function, caller));
+            for (target, _) in known.map_or(Vec::new(), |(hits, _)| hits) {
+                found.extend(slots.iter().map(|slot| (slot.clone(), target)));
+            }
+        }
+        found
+    }
+
+    /// The field at position `at` of the type `ty`: of the one in this file, or else of any.
+    fn fields_at(&self, file_idx: usize, ty: &str, at: usize) -> Vec<Slot> {
+        let family = self.files[file_idx].language.family();
+        let declaring = self.by_type_fields.of(family).get(ty);
+        let declaring = declaring.map_or(&[][..], Vec::as_slice);
+        let own = declaring.contains(&file_idx);
+        let files = declaring.iter().filter(|&&f| !own || f == file_idx);
+        let fields = files.filter_map(|&f| self.files[f].type_fields[ty].get(at));
+        fields.cloned().map(Slot::Field).collect()
+    }
+
+    /// The functions that `slot` may hold. A table is looked for in this file first.
+    fn functions_in(&self, site: &CallSite, slot: &Slot) -> Vec<usize> {
+        let stored = self.stored.get().and_then(|s| s.of(site.family).get(slot));
+        let stored = stored.map_or(&[][..], Vec::as_slice);
+        let is_own = |&&(_, file_idx): &&(usize, usize)| file_idx == site.file_idx;
+        let own_only = matches!(slot, Slot::Element(_)) && stored.iter().any(|s| is_own(&s));
+        let mut hits: Vec<usize> = Vec::new();
+        for &(target, _) in stored.iter().filter(|s| !own_only || is_own(s)) {
+            if hits.last() != Some(&target) {
+                hits.push(target);
+            }
+            if hits.len() > MAX_STORED_TARGETS {
+                return Vec::new();
+            }
+        }
+        hits
+    }
+
+    /// What a call through a table or a parenthesized field leads to, or one of a variable that
+    /// was read from either.
+    pub(super) fn resolve_stored_call(&self, site: &CallSite) -> Option<Resolution> {
+        let call = site.call;
+        let mut hits = Vec::new();
+        if let Some(slot) = &call.slot {
+            hits = self.functions_in(site, slot);
+        } else if call.qualifier.is_none() && !call.is_method_call {
+            let held = self.file_indexes[site.file_idx]
+                .held
+                .get(&*call.callee_name);
+            let held = held.into_iter().flatten();
+            for held in held.filter(|held| held.range.contains(&call.byte)) {
+                hits.extend(self.functions_in(site, &held.slot));
+            }
+            hits.sort_unstable();
+            hits.dedup();
+        }
+        let known = !hits.is_empty() || call.slot.is_some();
+        let guesses = hits.into_iter().map(|i| (i, Confidence::Heuristic));
+        known.then(|| (guesses.collect(), false))
+    }
+
+    /// Adds the functions kept in fields called `f` to what `x.f()` was resolved to, unless that
+    /// is certain already.
+    pub(super) fn or_stored_in_field(&self, site: &CallSite, found: Resolution) -> Resolution {
+        let (mut hits, external) = found;
+        let certain = external || hits.iter().any(|&(_, c)| c == Confidence::Exact);
+        // In Rust `x.f()` only calls methods.
+        if certain || !site.call.is_method_call || site.family == LanguageFamily::Rust {
+            return (hits, external);
+        }
+        for i in self.functions_in(site, &Slot::Field(site.call.callee_name.clone())) {
+            if hits.iter().all(|&(hit, _)| hit != i) {
+                hits.push((i, Confidence::Heuristic));
+            }
+        }
+        (hits, external)
+    }
+}

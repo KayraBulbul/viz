@@ -523,7 +523,7 @@ fn constant_aliases_of_values_and_compiler_stubs() {
         edges_from(&graph, main),
         [
             // Calls through the value behind an alias are not calls of a package member.
-            ("ext::.run", Confidence::External),
+            (id("app/main.odin", "impl"), Confidence::Heuristic),
             ("ext::.start", Confidence::External),
             // The compiler's procedures are declared without a body or `---`.
             (
@@ -648,4 +648,115 @@ fn curried_package_calls_local_aliases_and_runtime_procedures_keep_their_scope()
     );
     // `print_string` is exported by `base:runtime` but not `@(builtin)`, so it is not in scope.
     assert_eq!(from("visit"), [("ext::print_string", Confidence::External)]);
+}
+
+#[test]
+fn calls_through_struct_fields_lead_to_the_procedures_stored_in_them() {
+    let (_dir, graph) = scan(&[
+        (
+            "main.odin",
+            r#"package main
+
+import "cmds"
+
+BUILTINS :: []Command{{"echo", echo}, {"exit", cmds.exit}, {name = "type", run = type}}
+other := Other{"x", unrelated}
+
+main :: proc() {
+	command, found := find("echo")
+	command.run()
+	BUILTINS[0].run()
+	(command.run)()
+	run := command.run
+	run()
+}
+
+find :: proc(name: string) -> (Command, bool) {
+	return BUILTINS[0], true
+}
+
+echo :: proc() {}
+type :: proc() {}
+unrelated :: proc() {}
+name :: proc() {}
+"#,
+        ),
+        (
+            "command.odin",
+            "package main\n\nCommand :: struct {\n\tname: string,\n\trun: proc(),\n}\nOther :: struct { run, walk: proc() }\n",
+        ),
+        ("cmds/cmds.odin", "package cmds\n\nexit :: proc() {}\n"),
+    ]);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    let run = [
+        (id("cmds/cmds.odin", "exit"), Confidence::Heuristic),
+        (id("main.odin", "echo"), Confidence::Heuristic),
+        (id("main.odin", "type"), Confidence::Heuristic),
+    ];
+    let mut expected = vec![(id("main.odin", "find"), Confidence::Exact)];
+    expected.extend(run.repeat(4));
+    assert_eq!(
+        edges_from(&graph, find_node(&graph, "main.odin", "main")),
+        expected
+    );
+    assert!(!find_node(&graph, "main.odin", "echo").is_entry_point);
+    assert!(find_node(&graph, "main.odin", "unrelated").is_entry_point);
+}
+
+#[test]
+fn calls_through_tables_and_assigned_fields_lead_to_the_procedures_stored_in_them() {
+    let (_dir, graph) = scan(&[(
+        "main.odin",
+        r#"package main
+
+Handler :: proc(x: int)
+Hooks :: struct { on_start, on_stop: Handler, data: int }
+TABLE := map[string]Handler{"a" = a, "b" = b}
+LIST : []Handler = {b, c}
+
+main :: proc() {
+	TABLE["a"](1)
+	if f, ok := TABLE["b"]; ok {
+		f(1)
+	}
+	for g in LIST {
+		g(1)
+	}
+	hooks: Hooks
+	hooks.on_start = c
+	hooks->on_start(1)
+	start, data := hooks.on_start, hooks.data
+	start(1)
+	hooks.on_stop(1)
+	(int)(1)
+	g(1)
+}
+
+a :: proc(x: int) {}
+b :: proc(x: int) {}
+c :: proc(x: int) {}
+"#,
+    )]);
+    let guess = |name| {
+        (
+            find_node(&graph, "main.odin", name).id.as_str(),
+            Confidence::Heuristic,
+        )
+    };
+    assert_eq!(
+        edges_from(&graph, find_node(&graph, "main.odin", "main")),
+        [
+            guess("a"),
+            guess("b"),
+            guess("a"),
+            guess("b"),
+            guess("b"),
+            guess("c"),
+            guess("c"),
+            guess("c"),
+            // Nothing is stored there, and `g` only means the element inside the loop.
+            ("ext::.on_stop", Confidence::External),
+            ("ext::g", Confidence::External),
+        ]
+    );
 }
