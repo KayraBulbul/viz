@@ -397,8 +397,11 @@ impl<'a> DefIndexes<'a> {
         let mut module_nodes = vec![None; files.len()];
         for (file_idx, file) in files.iter().enumerate() {
             let family = file.language.family();
-            let enclosed =
-                |call: &RawCall| find_enclosing_def(&enclosing[file_idx], call.byte).is_some();
+            // An initializer like `(c.long)(0)` need not be a call at all.
+            let enclosed = |call: &RawCall| {
+                find_enclosing_def(&enclosing[file_idx], call.byte).is_some()
+                    || call.slot.is_some() && !file.is_script
+            };
             if !file.allow_module_entry || file.calls.iter().all(enclosed) {
                 continue;
             }
@@ -574,7 +577,7 @@ fn resolve_file_calls(
     let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::default();
     let mut seen_external: HashMap<String, usize> = HashMap::default();
     for call in &file.calls {
-        if ctx.is_odin_conversion(file, call) {
+        if call.slot.is_none() && ctx.is_odin_conversion(file, call) {
             continue;
         }
         let Some(caller_key) = find_enclosing_def(enclosing, call.byte).or(module_node) else {
@@ -746,11 +749,16 @@ pub fn resolve_graph(
     for (file_idx, found) in stored_by_file.into_iter().enumerate() {
         let places = functions.of_mut(files[file_idx].language.family());
         for (slot, target) in found {
-            places.entry(slot).or_default().push((target, file_idx));
+            let is_table = matches!(slot, Slot::Element(_));
+            let from = if is_table { file_idx } else { 0 };
+            places.entry(slot).or_default().push((from, target));
         }
     }
     let places = functions.0.iter_mut().flat_map(HashMap::values_mut);
-    places.for_each(|functions| functions.sort_unstable());
+    places.for_each(|functions| {
+        functions.sort_unstable();
+        functions.dedup();
+    });
     let _ = stored.set(functions);
     let per_file: Vec<FileResult> = (0..files.len())
         .into_par_iter()
@@ -1018,9 +1026,18 @@ impl<'a> ResolverCtx<'a> {
         if let Some(found) = self.resolve_stored_call(site) {
             return found;
         }
-        let known = self.resolve_known(site);
-        let found = known.unwrap_or_else(|| self.resolve_project_wide(site));
-        self.or_stored_in_field(site, found)
+        // `self.f()` may have been guessed from the methods of other classes.
+        let qual = site.call.qualifier.as_deref();
+        let is_self = matches!(qual, Some("self" | "cls" | "this"));
+        let is_guess = |hits: &[(usize, Confidence)]| {
+            hits.is_empty() || is_self && hits.iter().all(|&(_, c)| c == Confidence::Heuristic)
+        };
+        let found = match self.resolve_known(site) {
+            Some((hits, external)) if external || !is_guess(&hits) => return (hits, external),
+            Some(found) => found,
+            None => self.resolve_project_wide(site),
+        };
+        self.or_stored_in_field(site, found.0)
     }
 
     /// The language-independent ladder: receiver rules, explicit paths, same-file scope, imports

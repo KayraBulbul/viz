@@ -6,7 +6,7 @@ use super::*;
 const MAX_STORED_TARGETS: usize = 64;
 
 /// The functions kept in each field and table of the project, whatever object or type it belongs
-/// to, as `(function, file that puts it there)` in order.
+/// to: `(file that puts it there, function)` in order for a table, `(0, function)` for a field.
 pub(super) type StoredFunctions = ByFamily<HashMap<Slot, Vec<(usize, usize)>>>;
 
 impl ResolverCtx<'_> {
@@ -49,58 +49,64 @@ impl ResolverCtx<'_> {
     /// The functions that `slot` may hold. A table is looked for in this file first.
     fn functions_in(&self, site: &CallSite, slot: &Slot) -> Vec<usize> {
         let stored = self.stored.get().and_then(|s| s.of(site.family).get(slot));
-        let stored = stored.map_or(&[][..], Vec::as_slice);
-        let is_own = |&&(_, file_idx): &&(usize, usize)| file_idx == site.file_idx;
-        let own_only = matches!(slot, Slot::Element(_)) && stored.iter().any(|s| is_own(&s));
-        let mut hits: Vec<usize> = Vec::new();
-        for &(target, _) in stored.iter().filter(|s| !own_only || is_own(s)) {
-            if hits.last() != Some(&target) {
-                hits.push(target);
-            }
-            if hits.len() > MAX_STORED_TARGETS {
-                return Vec::new();
+        let mut stored = stored.map_or(&[][..], Vec::as_slice);
+        if matches!(slot, Slot::Element(_)) {
+            let start = stored.partition_point(|&(file_idx, _)| file_idx < site.file_idx);
+            let end = stored.partition_point(|&(file_idx, _)| file_idx <= site.file_idx);
+            if start < end {
+                stored = &stored[start..end];
             }
         }
-        hits
+        distinct(stored.iter().map(|&(_, target)| target))
     }
 
     /// What a call through a table or a parenthesized field leads to, or one of a variable that
     /// was read from either.
     pub(super) fn resolve_stored_call(&self, site: &CallSite) -> Option<Resolution> {
         let call = site.call;
-        let mut hits = Vec::new();
-        if let Some(slot) = &call.slot {
-            hits = self.functions_in(site, slot);
+        let hits = if let Some(slot) = &call.slot {
+            self.functions_in(site, slot)
         } else if call.qualifier.is_none() && !call.is_method_call {
-            let held = self.file_indexes[site.file_idx]
-                .held
-                .get(&*call.callee_name);
-            let held = held.into_iter().flatten();
-            for held in held.filter(|held| held.range.contains(&call.byte)) {
-                hits.extend(self.functions_in(site, &held.slot));
-            }
-            hits.sort_unstable();
-            hits.dedup();
-        }
+            let held = &self.file_indexes[site.file_idx].held;
+            let held = held.get(&*call.callee_name).into_iter().flatten();
+            let held = held.filter(|held| held.range.contains(&call.byte));
+            distinct(held.flat_map(|held| self.functions_in(site, &held.slot)))
+        } else {
+            Vec::new()
+        };
         let known = !hits.is_empty() || call.slot.is_some();
         let guesses = hits.into_iter().map(|i| (i, Confidence::Heuristic));
         known.then(|| (guesses.collect(), false))
     }
 
-    /// Adds the functions kept in fields called `f` to what `x.f()` was resolved to, unless that
-    /// is certain already.
-    pub(super) fn or_stored_in_field(&self, site: &CallSite, found: Resolution) -> Resolution {
-        let (mut hits, external) = found;
-        let certain = external || hits.iter().any(|&(_, c)| c == Confidence::Exact);
+    /// Adds the functions kept in fields called `f` to the guesses for `x.f()`.
+    pub(super) fn or_stored_in_field(
+        &self,
+        site: &CallSite,
+        mut hits: Vec<(usize, Confidence)>,
+    ) -> Resolution {
         // In Rust `x.f()` only calls methods.
-        if certain || !site.call.is_method_call || site.family == LanguageFamily::Rust {
-            return (hits, external);
-        }
-        for i in self.functions_in(site, &Slot::Field(site.call.callee_name.clone())) {
-            if hits.iter().all(|&(hit, _)| hit != i) {
-                hits.push((i, Confidence::Heuristic));
+        if site.call.is_method_call && site.family != LanguageFamily::Rust {
+            for i in self.functions_in(site, &Slot::Field(site.call.callee_name.clone())) {
+                if hits.iter().all(|&(hit, _)| hit != i) {
+                    hits.push((i, Confidence::Heuristic));
+                }
             }
         }
-        (hits, external)
+        (hits, false)
     }
+}
+
+/// `functions` without repetitions, or none of them if there are too many.
+fn distinct(functions: impl Iterator<Item = usize>) -> Vec<usize> {
+    let mut hits = Vec::new();
+    for i in functions {
+        if !hits.contains(&i) {
+            hits.push(i);
+        }
+        if hits.len() > MAX_STORED_TARGETS {
+            return Vec::new();
+        }
+    }
+    hits
 }

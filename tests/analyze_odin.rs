@@ -760,3 +760,73 @@ c :: proc(x: int) {}
         ]
     );
 }
+
+#[test]
+fn stored_procedures_survive_comments_scopes_and_uneven_assignments() {
+    let (_dir, graph) = scan(&[
+        (
+            "main.odin",
+            r#"package main
+
+import "lib"
+
+Handler :: proc()
+Ops :: struct { name: string, run: Handler, Handler: Handler }
+TABLE := map[string]Handler{
+	// first
+	"a" = a, // last
+}
+LIST :: []Ops{{"b", b}}
+f : Handler : lib.run
+X :: (lib.long)(0)
+
+main :: proc() {
+	Ops :: struct { x: int }
+	if g, ok := TABLE["a"]; ok {
+		g()
+	}
+	g()
+	ops: Ops
+	ops.run, x, unrelated = lib.three()
+	ops.run()
+	start, n, ok := ops.run, lib.two()
+	start()
+	ops.Handler = /* why */ a
+	(ops.Handler)()
+	lib.run()
+	for h in TABLE // all
+	{
+		h()
+	}
+}
+
+a :: proc() {}
+b :: proc() {}
+g :: proc() {}
+unrelated :: proc() {}
+"#,
+        ),
+        ("lib/linux.odin", "package lib\n\nrun :: proc() {}\n"),
+        ("lib/windows.odin", "package lib\n\nrun :: proc() {}\n"),
+    ]);
+    let id = |file, name| find_node(&graph, file, name).id.as_str();
+    let guess = |name| (id("main.odin", name), Confidence::Heuristic);
+    let edges = edges_from(&graph, find_node(&graph, "main.odin", "main"));
+    let project: Vec<_> = (edges.into_iter())
+        .filter(|(_, confidence)| *confidence != Confidence::External)
+        .collect();
+    assert_eq!(
+        project,
+        [
+            guess("a"),
+            // Outside the `if`, `g` is the procedure again.
+            (id("main.odin", "g"), Confidence::Exact),
+            guess("b"),
+            guess("a"),
+            (id("lib/linux.odin", "run"), Confidence::Heuristic),
+            (id("lib/windows.odin", "run"), Confidence::Heuristic),
+            guess("a"),
+        ]
+    );
+    assert!(graph.nodes.iter().all(|node| node.name != "<module>"));
+}

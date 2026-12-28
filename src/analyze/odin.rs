@@ -29,6 +29,7 @@ impl LanguageExtractor for OdinExtractor {
             scopes: Vec::new(),
             fn_ranges: Vec::new(),
             receivers: HashMap::default(),
+            block_ends: Vec::new(),
             literals: HashMap::default(),
             private_tag: None,
             private_block: (0, 0, false),
@@ -66,6 +67,8 @@ struct ExtractCtx<'a> {
     fn_ranges: Vec<(usize, usize)>,
     /// Receivers of the calls not visited yet, by call node id.
     receivers: HashMap<usize, Option<Node<'a>>>,
+    /// Where the enclosing blocks end, and maybe some that have ended already.
+    block_ends: Vec<usize>,
     /// What is known from the outside of the `{...}` literals not visited yet, by node id: the name
     /// of the variable or field they are for, and their type.
     literals: HashMap<usize, (&'a str, Option<Node<'a>>)>,
@@ -121,6 +124,10 @@ impl<'a> ExtractCtx<'a> {
             }
             "struct" | "map" => self.record_literal(node),
             "for_statement" => self.record_loop(node),
+            "block" | "if_statement" | "switch_statement" | "switch_case" => {
+                self.block_ends.retain(|&end| end > node.start_byte());
+                self.block_ends.push(node.end_byte());
+            }
             // `#+private` and `#+private file` hide everything the file declares.
             "build_tag" if text(node, self.source).starts_with("#+private") => {
                 self.private_tag =
@@ -405,59 +412,59 @@ impl<'a> ExtractCtx<'a> {
     }
 
     fn record_fields(&mut self, node: Node<'a>, name: Node<'a>) {
-        let fields = named_children(node).into_iter();
-        let fields = fields.filter(|f| f.kind() == "field").flat_map(|field| {
-            let names = named_children(field).into_iter();
-            names.filter(|n| n.kind() == "identifier")
-        });
+        let fields = parts(node).filter(|f| f.kind() == "field").flat_map(parts);
+        let fields = fields.filter(|n| n.kind() == "identifier");
         let fields = fields.map(|n| text(n, self.source).to_string()).collect();
         let name = text(name, self.source).to_string();
-        self.out.type_fields.insert(name, fields);
+        // A type inside a procedure does not replace the package's.
+        if self.fn_ranges.is_empty() {
+            self.out.type_fields.insert(name, fields);
+        } else {
+            self.out.type_fields.entry(name).or_insert(fields);
+        }
     }
 
     /// `c.run = f`, `TABLE[key] = f`, `run := c.run`, and the literals that are given a name.
     fn record_stored(&mut self, node: Node<'a>) {
-        let mut parts = named_children(node);
-        parts.retain(|part| !matches!(part.kind(), "attributes" | "tag"));
-        let declared = parts.iter().position(|part| part.kind() == "type");
-        let declared = declared.map(|at| parts.remove(at));
-        match parts[..] {
-            [name, _ok, value] => self.record_assigned(node, name, declared, value),
-            _ => {
-                let (targets, values) = parts.split_at(parts.len() / 2);
-                for (&target, &value) in targets.iter().zip(values) {
-                    self.record_assigned(node, target, declared, value);
-                }
+        let (mut targets, mut values, mut declared) = (Vec::new(), Vec::new(), None);
+        let (mut assigned, mut is_new) = (false, node.kind() == "var_declaration");
+        for part in node.children(&mut node.walk()).filter(|n| !n.is_extra()) {
+            match part.kind() {
+                "=" | ":" | "::" => assigned = true,
+                ":=" => (assigned, is_new) = (true, true),
+                "type" => declared = Some(part),
+                "attributes" | "tag" | "," => {}
+                _ if assigned => values.push(part),
+                _ => targets.push(part),
             }
         }
-    }
-
-    fn record_assigned(
-        &mut self,
-        node: Node<'a>,
-        target: Node<'a>,
-        declared: Option<Node<'a>>,
-        value: Node<'a>,
-    ) {
-        if matches!(value.kind(), "struct" | "map") {
-            let name = self.place_name(target).unwrap_or_default();
-            self.literals.insert(value.id(), (name, declared));
-        } else if let Some(slot) = self.slot(target) {
-            self.store(slot, value);
-        } else if node.kind() != "const_declaration" {
-            // `f :: pkg.f` is an alias, not a variable.
-            if let Some(slot) = self.slot(value) {
-                let scope = self.fn_ranges.last();
-                let end = scope.map_or(self.source.len(), |&(_, end)| end);
-                self.hold(target, slot, node.end_byte()..end);
+        // One value for more names is `run, ok := TABLE[key]`.
+        if values.len() != 1 && values.len() != targets.len() {
+            return;
+        }
+        for (target, value) in targets.into_iter().zip(values) {
+            if matches!(value.kind(), "struct" | "map") {
+                let name = self.place_name(target).unwrap_or_default();
+                self.literals.insert(value.id(), (name, declared));
+            } else if let Some(slot) = self.slot(target) {
+                self.store(slot, value);
+            } else if let Some(slot) = self.slot(value) {
+                // `f :: pkg.f` is an alias, not a variable.
+                if !node.kind().starts_with("const") {
+                    let start = node.end_byte();
+                    let block = self.block_ends.iter().rfind(|&&end| end >= start);
+                    let scope = self.fn_ranges.last().map(|(_, end)| end);
+                    let end = if is_new { block } else { scope };
+                    let end = end.map_or(self.source.len(), |&end| end);
+                    self.hold(target, slot, start..end);
+                }
             }
         }
     }
 
     /// `for run in TABLE`: every name of the loop may be the element.
     fn record_loop(&mut self, node: Node<'a>) {
-        let mut parts = named_children(node);
-        parts.retain(|part| part.kind() != "block");
+        let mut parts: Vec<_> = parts(node).filter(|part| part.kind() != "block").collect();
         let Some(table) = parts.pop().and_then(|table| self.place_name(table)) else {
             return;
         };
@@ -476,11 +483,12 @@ impl<'a> ExtractCtx<'a> {
     /// `map[string]Handler{"exit" = exit}`.
     fn record_literal(&mut self, node: Node<'a>) {
         let (table, declared) = self.literals.remove(&node.id()).unwrap_or_default();
-        let (mut ty, mut element, mut items) = (None, None, Vec::new());
-        for part in named_children(node) {
+        let (mut ty, mut element) = (None, None);
+        let mut items: Vec<Vec<Node>> = Vec::new();
+        for part in parts(node) {
             match part.kind() {
                 "type" => element = Some(part),
-                "struct_field" => items.push(named_children(part)),
+                "struct_field" => items.push(parts(part).collect()),
                 // The elements of a `map` are its children, key and value in turn.
                 _ if node.kind() == "map" => match items.last_mut() {
                     Some(item) if item.len() == 1 => item.push(part),
@@ -627,6 +635,11 @@ impl<'a> ExtractCtx<'a> {
             is_method_call,
         )
     }
+}
+
+/// The named children of `node` without comments.
+fn parts(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    named_children(node).into_iter().filter(|n| !n.is_extra())
 }
 
 /// The last word of a type or a path: `Command` for `pkg.Command`.
