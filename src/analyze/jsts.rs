@@ -1,10 +1,12 @@
 use crate::analyze::{
-    define_type, field_text, inner_children, named_child_of_kind, node_text, qualify, strip_quotes,
-    text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef, RawImport,
-    MAX_QUALIFIED_SCOPES,
+    define_type, field_text, inner_children, named_child_of_kind, named_children, node_text,
+    qualify, strip_quotes, text, ExtractedFile, ImportKind, LanguageExtractor, RawCall, RawDef,
+    RawHeld, RawImport, Slot, MAX_QUALIFIED_SCOPES,
 };
 use crate::schema::{Language, SymbolKind};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::BTreeSet;
+use std::ops::Range;
 use tree_sitter::{Node, Tree, TreeCursor};
 
 pub struct TsExtractor;
@@ -54,12 +56,29 @@ fn extract_jsts(path: &str, source: &str, tree: &Tree, language: Language) -> Ex
         ..Default::default()
     };
     ctx.walk(tree.root_node());
+    // A variable means itself until a function of the same name is declared.
+    let mut functions: HashMap<&str, BTreeSet<usize>> = HashMap::default();
+    for def in ctx.defs.iter().filter(|d| d.kind == SymbolKind::Function) {
+        for name in std::iter::once(&def.name).chain(&def.inner_self_name) {
+            functions.entry(name).or_default().insert(def.start_byte);
+        }
+    }
+    for held in &mut ctx.held {
+        let at = functions.get(&*held.name);
+        let next = at.and_then(|at| at.range(held.range.start..).next());
+        held.range.end = next.map_or(held.range.end, |&at| at.min(held.range.end));
+    }
+    let getters = &ctx.getters;
+    (ctx.stored).retain(|(_, f)| !f.is_method_call || !getters.contains(&*f.callee_name));
     ExtractedFile {
         defs: ctx.defs,
         imports: ctx.imports,
         calls: ctx.calls,
         class_bases: ctx.class_bases,
         defined_types: ctx.defined_types,
+        stored: ctx.stored,
+        held: ctx.held,
+        type_fields: ctx.type_fields,
         ..ExtractedFile::new(path, language, source)
     }
 }
@@ -103,6 +122,8 @@ struct ExtractCtx<'a> {
     /// non-arrow functions, unowned object methods, and unnamed classes).
     class_stack: Vec<Option<String>>,
     fn_ranges: Vec<(usize, usize)>,
+    /// Where the enclosing blocks and loops end, and maybe some that have ended already.
+    block_ends: Vec<usize>,
     /// Depth of enclosing *named* functions/methods (excludes anonymous IIFE/UMD wrappers and
     /// top-level callbacks like `describe(() => { ... })`).
     named_fn_depth: usize,
@@ -110,6 +131,13 @@ struct ExtractCtx<'a> {
     /// Only direct properties of owned objects get a container; anonymous objects and objects inside
     /// named functions/methods stay unowned so they never pollute class methods or top-level functions.
     object_owners: HashMap<usize, String>,
+    /// The names of the `get name() {}` of this file: `this.name` is no function there.
+    getters: HashSet<&'a str>,
+    stored: Vec<(Slot, RawCall)>,
+    held: Vec<RawHeld>,
+    /// The bytes of the latest pattern that takes names out of an `import('./x')`.
+    module_names: Range<usize>,
+    type_fields: HashMap<String, Vec<String>>,
     /// Pending walk events; an explicit stack keeps deeply nested files from overflowing the call stack.
     stack: Vec<WalkEvent<'a>>,
     /// Reused for every `push_children`: a fresh cursor allocates.
@@ -147,7 +175,8 @@ impl<'a> ExtractCtx<'a> {
 
     fn handle_node(&mut self, node: Node<'a>, parent: Node<'a>) {
         // Handlers that return `false` leave the node to the generic child walk (`_` arm).
-        match node.kind() {
+        let kind = node.kind();
+        match kind {
             "import_statement" => self.record_import_statement(node),
             "export_statement" => self.handle_export_statement(node),
             "class_declaration" | "abstract_class_declaration" | "class" => {
@@ -175,7 +204,12 @@ impl<'a> ExtractCtx<'a> {
                 self.record_call(node);
                 self.push_children(node);
             }
-            _ => self.push_children(node),
+            // There are no calls in types, and the parameters of one mean nothing outside it.
+            _ if kind.ends_with("_type") || kind.ends_with("_signature") => {}
+            _ => {
+                self.record_stored(node, kind);
+                self.push_children(node);
+            }
         }
     }
 
@@ -272,8 +306,19 @@ impl<'a> ExtractCtx<'a> {
             self.push_children(node);
             return;
         };
+        if has_token(node, "get") {
+            self.getters.insert(name);
+        }
         let (container, this) = match parent.kind() {
-            "class_body" => (self.this_container(), None),
+            "class_body" => {
+                let class = self.this_container();
+                // A class inside a function does not replace the module's.
+                if let (Some(class), "constructor", 0) = (&class, name, self.named_fn_depth) {
+                    let params = param_names(node, self.source);
+                    self.type_fields.insert(class.clone(), params);
+                }
+                (class, None)
+            }
             "object" => {
                 let owner = self.object_owners.get(&parent.id()).cloned();
                 (owner.clone(), Some(owner))
@@ -300,6 +345,7 @@ impl<'a> ExtractCtx<'a> {
         };
         let val = unwrap_expr(raw_val);
         if !is_fn_value(val) {
+            self.store(Slot::Field(name.to_string()), val);
             return false;
         }
         let container = self.this_container();
@@ -357,6 +403,9 @@ impl<'a> ExtractCtx<'a> {
         if self.record_commonjs_require(name_node, val) {
             return true;
         }
+        if self.is_module(val) {
+            self.module_names = name_node.byte_range();
+        }
         let var_name = text(name_node, self.source);
         if name_node.kind() != "identifier" || var_name.is_empty() {
             return false;
@@ -411,6 +460,8 @@ impl<'a> ExtractCtx<'a> {
             self.enter_object(val, var_name, var_name);
             return true;
         }
+        let end = self.scope_end(node);
+        self.record_assignment(name_node, val, node.end_byte()..end);
         false
     }
 
@@ -534,6 +585,8 @@ impl<'a> ExtractCtx<'a> {
         };
         let val = unwrap_expr(right);
         if !is_fn_value(val) {
+            let end = self.fn_ranges.last().map_or(self.source.len(), |r| r.1);
+            self.record_assignment(left, val, node.end_byte()..end);
             return false;
         }
         let source = self.source;
@@ -852,15 +905,31 @@ impl<'a> ExtractCtx<'a> {
             Site::New => unwrap_expr(raw_target),
             Site::Jsx => raw_target,
         };
-        let source = self.source;
+        let call = self.raw_call(node, site, target).or_else(|| {
+            // `table[key](x)`, `table.get(key)(x)` and `(c.run || fallback)(x)` name no function.
+            let slot = self.slot(target).filter(|_| site == Site::Call)?;
+            let (Slot::Field(name) | Slot::Element(name) | Slot::Position(name, _)) = &slot;
+            let (name, start) = (name.clone(), node.start_byte());
+            let mut call = RawCall::new(target, start, name.clone(), None, name, false);
+            call.slot = Some(Box::new(slot));
+            Some(call)
+        });
+        if let Some(call) = call {
+            self.record_arguments(node, target, &call);
+            self.calls.push(call);
+        }
+    }
 
+    /// The use `node` of the function that `target` names.
+    fn raw_call(&self, node: Node<'a>, site: Site, target: Node<'a>) -> Option<RawCall> {
+        let source = self.source;
         let (name, qualifier, raw_target, is_method_call, at) = match target.kind() {
-            "identifier" => {
+            "identifier" | "shorthand_property_identifier" => {
                 let name = text(target, source);
                 // Lowercase ASCII JSX elements (`<div>`, `<span>`) are intrinsic HTML tags,
                 // while uppercase (including Unicode), `$`, and `_` identifiers are components.
                 if site == Site::Jsx && name.starts_with(|c: char| c.is_ascii_lowercase()) {
-                    return;
+                    return None;
                 }
                 (name, None, name.to_string(), false, target)
             }
@@ -872,9 +941,7 @@ impl<'a> ExtractCtx<'a> {
                 target,
             ),
             "member_expression" => {
-                let Some(prop) = target.child_by_field_name("property") else {
-                    return;
-                };
+                let prop = target.child_by_field_name("property")?;
                 let name = clean_property_name(node_text(prop, source));
                 let object = target.child_by_field_name("object");
                 let qualifier = object.and_then(|o| match site {
@@ -888,12 +955,12 @@ impl<'a> ExtractCtx<'a> {
                 };
                 (name, qualifier, raw_target, site == Site::Call, prop)
             }
-            _ => return,
+            _ => return None,
         };
         if name.is_empty() {
-            return;
+            return None;
         }
-        self.calls.push(RawCall {
+        Some(RawCall {
             is_constructor_call: site == Site::New,
             ..RawCall::new(
                 at,
@@ -903,7 +970,243 @@ impl<'a> ExtractCtx<'a> {
                 raw_target,
                 is_method_call,
             )
-        });
+        })
+    }
+
+    /// `import('./x')` or `await import('./x')`.
+    fn is_module(&self, node: Node<'a>) -> bool {
+        let text = text(node, self.source);
+        let call = text.strip_prefix("await").unwrap_or(text);
+        call.trim_start().starts_with("import(")
+    }
+
+    /// The field or table element that the expression `node` reads.
+    fn slot(&self, node: Node<'a>) -> Option<Slot> {
+        // `table[key] || fallback`
+        let mut node = unwrap_expr(node);
+        while node.kind() == "binary_expression" && !has_token(node, "&&") {
+            node = unwrap_expr(node.child_by_field_name("left")?);
+        }
+        let object = match node.kind() {
+            "member_expression" => return Some(Slot::Field(self.place_name(node)?.to_string())),
+            "subscript_expression" => node,
+            "call_expression" => node
+                .child_by_field_name("function")
+                .filter(|method| prop_name(*method, "property", self.source) == Some("get"))?,
+            _ => return None,
+        };
+        let table = self.place_name(object.child_by_field_name("object")?)?;
+        Some(Slot::Element(table.to_string()))
+    }
+
+    /// `c` for `a.b.c`, and the table that `table.values()` or `Object.entries(table)` gives.
+    fn place_name(&self, node: Node<'a>) -> Option<&'a str> {
+        let mut node = unwrap_expr(node);
+        if node.kind() == "call_expression" {
+            node = if text(node, self.source).starts_with("Object.") {
+                parts(node.child_by_field_name("arguments")?).next()?
+            } else {
+                (node.child_by_field_name("function")?).child_by_field_name("object")?
+            };
+        }
+        match node.kind() {
+            "identifier" => Some(text(node, self.source)),
+            "member_expression" => prop_name(node, "property", self.source),
+            _ => None,
+        }
+    }
+
+    /// Functions put into fields and tables, and variables read from them.
+    fn record_stored(&mut self, node: Node<'a>, kind: &str) {
+        let source = self.source;
+        let field = |name| node.child_by_field_name(name);
+        match kind {
+            "statement_block" | "switch_body" | "for_statement" | "catch_clause"
+            | "for_in_statement" => {
+                self.scope_end(node);
+                self.block_ends.push(node.end_byte());
+                let table = field("right").and_then(|right| self.place_name(right));
+                if let (Some(left), Some(table)) = (field("left"), table) {
+                    self.hold_elements(left, table, node);
+                }
+            }
+            "object" => self.record_fields(node),
+            "object_pattern" if !self.module_names.contains(&node.start_byte()) => {
+                for prop in parts(node) {
+                    if let Some((local, field)) = destructured_binding(prop, source) {
+                        let end = self.scope_end(node);
+                        let slot = Slot::Field(field.to_string());
+                        self.hold(local, slot, node.start_byte()..end);
+                    }
+                }
+            }
+            // `<Dialog onClose={close} />`
+            "jsx_attribute" => {
+                let (name, value) = (node.named_child(0), node.named_child(1));
+                let value = value.and_then(|value| parts(value).next());
+                if let (Some(name), Some(value)) = (name, value) {
+                    self.store(Slot::Field(text(name, source).to_string()), value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Where the block or function around `node` ends.
+    fn scope_end(&mut self, node: Node<'a>) -> usize {
+        let open = (self.block_ends).partition_point(|&end| end > node.start_byte());
+        self.block_ends.truncate(open);
+        let function = self.fn_ranges.last().map_or(self.source.len(), |r| r.1);
+        (self.block_ends.last()).map_or(function, |&end| end.min(function))
+    }
+
+    fn hold(&mut self, name: &str, slot: Slot, range: Range<usize>) {
+        let name = name.to_string();
+        self.held.push(RawHeld { name, slot, range });
+    }
+
+    /// `run`, `[name, run]` or `(run, i)`: any of the names may be an element of `table`.
+    fn hold_elements(&mut self, pattern: Node<'a>, table: &str, scope: Node<'a>) {
+        let names = match pattern.kind() {
+            "array_pattern" | "formal_parameters" => parts(pattern).collect(),
+            _ => vec![pattern],
+        };
+        for name in names {
+            let name = name.child_by_field_name("pattern").unwrap_or(name);
+            let slot = Slot::Element(table.to_string());
+            self.hold(text(name, self.source), slot, scope.byte_range());
+        }
+    }
+
+    /// `c.run = f`, `table[key] = f` and `run = table[key]`, whose variable is that in `range`.
+    fn record_assignment(&mut self, target: Node<'a>, value: Node<'a>, range: Range<usize>) {
+        let place = text(target, self.source);
+        if target.kind() == "identifier" {
+            self.record_table(place, value);
+            if let Some(slot) = self.slot(value) {
+                self.hold(place, slot, range);
+            }
+        } else if !place.starts_with("exports.") && !place.starts_with(MODULE_EXPORTS) {
+            if let Some(slot) = self.slot(target) {
+                self.store(slot, value);
+            }
+        }
+    }
+
+    /// The values in an array or object, and the keys of those that have one.
+    fn items(&self, literal: Node<'a>) -> impl Iterator<Item = (Option<&'a str>, Node<'a>)> {
+        let source = self.source;
+        parts(literal).filter_map(move |item| {
+            let (key, value) = match item.kind() {
+                "pair" => (
+                    prop_name(item, "key", source),
+                    item.child_by_field_name("value")?,
+                ),
+                "method_definition" => (prop_name(item, "name", source), item),
+                "shorthand_property_identifier" => (Some(text(item, source)), item),
+                // `["exit", exit]`
+                "array" => (None, parts(item).nth(1)?),
+                _ => (None, item),
+            };
+            Some((key, unwrap_expr(value)))
+        })
+    }
+
+    /// `{ run: exit, name }`
+    fn record_fields(&mut self, object: Node<'a>) {
+        for (key, value) in self.items(object) {
+            if let Some(key) = key {
+                self.store(Slot::Field(key.to_string()), value);
+            }
+        }
+    }
+
+    /// The elements of the array or object `table`, also in `new Map([["exit", exit]])` and
+    /// `Object.freeze([exit])`.
+    fn record_table(&mut self, table: &str, mut literal: Node<'a>) {
+        let is_frozen = |literal| text(literal, self.source).starts_with("Object.freeze(");
+        if literal.kind() == "new_expression" || is_frozen(literal) {
+            let args = literal.child_by_field_name("arguments");
+            let first = args.and_then(|args| parts(args).next());
+            literal = first.map_or(literal, unwrap_expr);
+        }
+        if !matches!(literal.kind(), "array" | "object") {
+            return;
+        }
+        let owner = self.object_owners.get(&literal.id()).cloned();
+        for (key, value) in self.items(literal) {
+            let slot = Slot::Element(table.to_string());
+            if !is_fn_value(value) && value.kind() != "method_definition" {
+                self.store(slot, value);
+            } else if let (Some(owner), Some(key)) = (owner.clone(), key) {
+                // A function written there is a method of the object.
+                let (start, target) = (value.start_byte(), format!("{owner}.{key}"));
+                let method = RawCall::new(value, start, key.into(), Some(owner), target, true);
+                self.stored.push((slot, method));
+            }
+        }
+    }
+
+    /// Records that `slot` holds `value` if that names something, `exit` or `pkg.exit`. The
+    /// resolver finds out whether it is a function.
+    fn store(&mut self, slot: Slot, value: Node<'a>) {
+        let value = unwrap_expr(value);
+        if let Slot::Field(name) = &slot {
+            self.record_table(name, value);
+            // `{ get, map }` must not be what every `x.get()` calls.
+            if BUILTIN_METHODS.contains(&name.as_str()) {
+                return;
+            }
+        }
+        if matches!(
+            value.kind(),
+            "identifier" | "shorthand_property_identifier" | "member_expression"
+        ) {
+            let function = self.raw_call(value, Site::Call, value);
+            // Not `make().run`.
+            let function = function.filter(|f| f.qualifier.is_some() || !f.is_method_call);
+            self.stored
+                .extend(function.map(|function| (slot, function)));
+        }
+    }
+
+    /// The functions in `new Command("exit", exit)`, `table.set("exit", exit)` and
+    /// `table.push(exit)`, and the parameter of `table.forEach((run) => ...)`.
+    fn record_arguments(&mut self, node: Node<'a>, target: Node<'a>, call: &RawCall) {
+        let args = || {
+            let args = node.child_by_field_name("arguments");
+            args.into_iter().flat_map(parts)
+        };
+        if call.is_constructor_call {
+            for (at, arg) in args().enumerate() {
+                self.store(Slot::Position(call.callee_name.clone(), at), arg);
+            }
+            return;
+        }
+        let table = || target.child_by_field_name("object");
+        match call.callee_name.as_str() {
+            method @ ("set" | "push" | "add") => {
+                if let Some(table) = table().and_then(|table| self.place_name(table)) {
+                    for value in args().skip(usize::from(method == "set")) {
+                        self.store(Slot::Element(table.to_string()), value);
+                    }
+                }
+            }
+            method @ ("then" | "forEach" | "map" | "filter" | "find" | "some" | "every") => {
+                let callback = args().next().map(unwrap_expr);
+                let callback = callback.filter(|callback| is_fn_value(*callback));
+                let params = callback.and_then(|callback| callback.named_child(0));
+                if let (Some(table), Some(callback), Some(params)) = (table(), callback, params) {
+                    if self.is_module(table) {
+                        self.module_names = params.byte_range();
+                    } else if let Some(table) = self.place_name(table).filter(|_| method != "then")
+                    {
+                        self.hold_elements(params, table, callback);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn add_import(
@@ -962,6 +1265,11 @@ impl<'a> ExtractCtx<'a> {
     fn enter_object(&mut self, obj: Node<'a>, owner: &str, scope: &str) {
         define_type(&mut self.defined_types, "", owner);
         self.object_owners.insert(obj.id(), owner.to_string());
+        // What a module exports is called through imports.
+        if owner != "default" {
+            self.record_fields(obj);
+            self.record_table(owner.rsplit('.').next().unwrap_or(owner), obj);
+        }
         self.scopes.push(scope.to_string());
         self.stack.push(WalkEvent::Leave(SCOPE));
         self.push_children(obj);
@@ -1082,6 +1390,36 @@ fn dotted_name(mut node: Node<'_>, source: &str) -> String {
 fn prop_name<'s>(node: Node<'_>, field: &str, source: &'s str) -> Option<&'s str> {
     let name = clean_property_name(node_text(node.child_by_field_name(field)?, source));
     (!name.is_empty()).then_some(name)
+}
+
+/// The named children of `node` without comments.
+fn parts(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    named_children(node).into_iter().filter(|n| !n.is_extra())
+}
+
+/// The methods of the built-in objects, and what every module or class has.
+#[rustfmt::skip]
+const BUILTIN_METHODS: &[&str] = &[
+    "add", "apply", "at", "bind", "call", "catch", "clear", "concat", "constructor", "default",
+    "delete", "entries", "every", "fill", "filter", "finally", "find", "findIndex", "flat",
+    "flatMap", "forEach", "from", "get", "has", "includes", "indexOf", "join", "keys", "map",
+    "match", "next", "pop", "push", "reduce", "replace", "return", "reverse", "set", "shift",
+    "slice", "some", "sort", "splice", "split", "test", "then", "toJSON", "toString",
+    "toggle", "trim", "unshift", "values",
+];
+
+/// The names of the parameters of `func` in order.
+fn param_names(func: Node<'_>, source: &str) -> Vec<String> {
+    let params = func.child_by_field_name("parameters");
+    let names = params.into_iter().flat_map(parts).map(|param| {
+        let name = param.child_by_field_name("pattern");
+        let name = name.or_else(|| param.child_by_field_name("left"));
+        let name = text(name.unwrap_or(param), source);
+        // `x.get()` is hardly ever what a constructor was given as `get`.
+        let name = Some(name).filter(|name| !BUILTIN_METHODS.contains(name));
+        name.unwrap_or_default().to_string()
+    });
+    names.collect()
 }
 
 fn is_fn_value(node: Node<'_>) -> bool {

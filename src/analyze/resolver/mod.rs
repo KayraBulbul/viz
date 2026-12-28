@@ -1688,23 +1688,24 @@ impl<'a> ResolverCtx<'a> {
 
     fn resolve_via_imports(&self, site: &CallSite) -> ImportLookup {
         match site.family {
-            LanguageFamily::Rust | LanguageFamily::Python => {
+            LanguageFamily::Rust | LanguageFamily::Python | LanguageFamily::JsTs => {
                 let call = site.call;
                 let qualifier = call.qualifier.as_deref().unwrap_or("-");
                 let path = [site.mod_scope, qualifier, &call.callee_name].join(" ");
-                let key = (site.file_idx, usize::from(call.is_method_call), path);
+                let kind = usize::from(call.is_method_call);
+                let kind = kind + 2 * usize::from(call.is_constructor_call);
+                let key = (site.file_idx, kind, path);
                 if let Some(lookup) = self.import_lookups.borrow().get(&key) {
                     return lookup.clone();
                 }
-                let lookup = if site.family == LanguageFamily::Python {
-                    self.resolve_python_imports(site)
-                } else {
-                    self.resolve_rust_imports_in_scope(site.file_idx, call, site.mod_scope)
+                let lookup = match site.family {
+                    LanguageFamily::Python => self.resolve_python_imports(site),
+                    LanguageFamily::JsTs => self.resolve_jsts_imports(site),
+                    _ => self.resolve_rust_imports_in_scope(site.file_idx, call, site.mod_scope),
                 };
                 self.import_lookups.borrow_mut().insert(key, lookup.clone());
                 lookup
             }
-            LanguageFamily::JsTs => self.resolve_jsts_imports(site),
             LanguageFamily::Go => self.resolve_go_imports(site),
             LanguageFamily::Lua => self.resolve_lua_imports(site),
             LanguageFamily::CCpp => self.resolve_ccpp_imports(site),
