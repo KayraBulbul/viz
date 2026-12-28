@@ -75,7 +75,9 @@ impl ResolverCtx<'_> {
             let held = &self.file_indexes[site.file_idx].held;
             let held = held.get(&*call.callee_name).into_iter().flatten();
             let held = held.filter(|held| held.range.contains(&call.byte));
-            distinct(held.flat_map(|held| self.functions_in(site, &held.slot)))
+            // A variable is often read from the same place again and again.
+            let slots: HashSet<&Slot> = held.map(|held| &held.slot).collect();
+            distinct((slots.into_iter()).flat_map(|slot| self.functions_in(site, slot)))
         } else {
             Vec::new()
         };
