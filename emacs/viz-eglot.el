@@ -474,9 +474,14 @@ nil when CALLS has nothing to add."
            (by-file (viz-index-by-file index))
            edges covered)
       (dolist (call calls)
-        ;; An item of a shape that the protocol does not have is left out.
+        ;; An item of a shape that the protocol does not have is left out.  So
+        ;; is an outgoing call without a call site, before it gets a node:
+        ;; clangd answers for every function of the same name (a second
+        ;; `main'), and the call sites of the others are in other files.
         (ignore-errors
-          (when-let* ((target (viz-eglot--node
+          (when-let* (((or incoming
+                           (not (seq-empty-p (plist-get call :fromRanges)))))
+                      (target (viz-eglot--node
                                index (plist-get call (if incoming :from :to)) mode move)))
             (let* ((caller (if incoming target node))
                    (callee (if incoming node target))
