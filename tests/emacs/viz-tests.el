@@ -1115,13 +1115,20 @@ library.  Some of its answers are not well formed."
                           :fromRanges [,(viz-tests--site 5 33 3)])
                      (:to ,(viz-tests--item ,dir "print" 12 40 4 40
                                             "/usr/lib/python3/builtins.pyi" "builtins")
-                          :fromRanges [,(viz-tests--site 4 4 5)])])
+                          :fromRanges [,(viz-tests--site 4 4 5)])
+                     ;; A call of another function named entry, to a function
+                     ;; that the scan missed: no call site.
+                     (:to ,(viz-tests--item ,dir "stranger" 12 2 4 3 sibling)
+                          :fromRanges [])])
                  (incomingCalls:leaf
                   . [(:from ,entry :fromRanges ,uses)
                      ;; A caller outside of the project.
                      (:from ,(viz-tests--item ,dir "ext_caller" 12 11 4 12
                                               "/outside/proj/test.py")
-                            :fromRanges [,(viz-tests--site 12 4 2)])])))))
+                            :fromRanges [,(viz-tests--site 12 4 2)])
+                     ;; A caller without a call site.
+                     (:from ,(viz-tests--item ,dir "sib" 12 20 4 21 sibling)
+                            :fromRanges [])])))))
             (graph
              (viz-tests--write
               (expand-file-name "graph.json" ,dir)
@@ -1195,15 +1202,18 @@ of the function at its other end."
     (let ((index (cadr (viz-tests--scan dir))))
       ;; The server's calls come in place of the scan's guesses: print is
       ;; the one of the library, the class is its constructor, and the
-      ;; function that the scan missed has a node now.
+      ;; function that the scan missed has a node now.  The call without a
+      ;; call site is left out, and its function gets no node.
       (should (equal (viz-tests--server-calls index "entry" 'outgoing)
                      '((5 5 "builtins::print" t) (5 11 "leaf" t) (6 12 "leaf" t)
                        (6 22 "missed" t) (6 34 "Svc.__init__" t))))
-      ;; A caller outside of the project is an external node, and the caller
-      ;; that only the scan knows stays.
+      (should-not (seq-some (lambda (id) (string-search "stranger" id))
+                            (hash-table-keys (viz-index-nodes index))))
+      ;; A caller outside of the project is an external node, the caller that
+      ;; only the scan knows stays, and one without a call site is at its line.
       (should (equal (viz-tests--server-calls index "leaf" 'incoming)
                      '((13 5 "test::ext_caller" t) (5 11 "entry" t) (6 12 "entry" t)
-                       (16 12 "other" nil))))
+                       (16 12 "other" nil) (21 1 "sib" t))))
       ;; A call with a range of a wrong shape is left out, and so the scan's
       ;; edge to that function stays.
       (should (equal (viz-tests--server-calls index "other" 'outgoing)
