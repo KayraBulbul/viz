@@ -1416,13 +1416,14 @@ run_test("lsp matches C# item names to their nodes", function()
     { "Box<T>.operator <(Shop.Box<T>, Shop.Box<T>)", "Box.operator <" },
   }
   local range = { start = { line = 1, character = 0 }, ["end"] = { line = 1, character = 1 } }
+  local site = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 1 } } -- the call site in `Main` (line 1)
   for _, case in ipairs(cases) do
     local function node(id, qualified_name, line)
       return { id = id, name = qualified_name:match("[^.]+$"), qualified_name = qualified_name, kind = "method", file = "A.cs", line = line, end_line = line, col = 1, external = false }
     end
     local idx = cli.index_graph({ version = 1, root = "/p", files = {}, nodes = { node("caller", "Main", 1), node("callee", case[2], 2) }, edges = {}, entry_points = {} })
     local item = { name = case[1], kind = 6, uri = "file:///p/A.cs", range = range, selectionRange = range }
-    local merged = lsp.merge_edges(idx, idx.nodes_by_id.caller, "outgoing", { { to = item, fromRanges = {} } })
+    local merged = lsp.merge_edges(idx, idx.nodes_by_id.caller, "outgoing", { { to = item, fromRanges = { site } } })
     assert_eq(merged[1].callee_id, "callee", case[1])
   end
 end)
@@ -1447,7 +1448,8 @@ run_test("lsp ignores the fields and auto-properties a C# method reads", functio
   local idx = cli.index_graph({ version = 1, root = "/p", files = {}, nodes = { node("Save", 1), node("Total", 2) }, edges = {}, entry_points = {} })
   local function call(name, kind, line)
     local range = { start = { line = line - 1, character = 0 }, ["end"] = { line = line - 1, character = 1 } }
-    return { to = { name = "Order." .. name, kind = kind, uri = "file:///p/A.cs", range = range, selectionRange = range }, fromRanges = {} }
+    local site = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 1 } } -- the call site in `Save` (line 1)
+    return { to = { name = "Order." .. name, kind = kind, uri = "file:///p/A.cs", range = range, selectionRange = range }, fromRanges = { site } }
   end
   -- `Total` has a body, so it is a node; `Id` and `_name` are not.
   local merged = lsp.merge_edges(idx, idx.nodes_by_id.Save, "outgoing", { call("Total", 7, 2), call("Id", 7, 3), call("_name", 8, 4), call("Order()", 6, 5) })
@@ -1469,6 +1471,32 @@ run_test("lsp keeps the calls of a C# local function apart from those of its met
   end
 end)
 
+run_test("lsp drops same-name foreign calls that carry no call site", function()
+  local function node(id, name, file, line)
+    return { id = id, name = name, qualified_name = name, kind = "function", file = file, line = line, end_line = line, col = 1, external = false }
+  end
+  local function def(line, a, b)
+    return { start = { line = line - 1, character = a }, ["end"] = { line = line - 1, character = b } }
+  end
+  -- Two `main`s (src/main.c and build.c) in the same compilation database: clangd answers
+  -- for BOTH, so `src/main.c::main` also receives build.c::main's call to compile_build_file.
+  local idx = cli.index_graph({ version = 1, root = "/p", files = {}, nodes = {
+    node("src_main", "main", "src/main.c", 15),
+    node("build_main", "main", "build.c", 766),
+    node("helper", "helper", "src/main.c", 40),
+    node("compile_build_file", "compile_build_file", "build.c", 10),
+  }, edges = {}, entry_points = {} })
+  -- The foreign call arrives with an empty fromRanges (its call site is in the other file).
+  local calls = {
+    { to = { name = "compile_build_file", kind = 12, uri = "file:///p/build.c", range = def(10, 4, 21), selectionRange = def(10, 4, 21) }, fromRanges = {} },
+    { to = { name = "helper", kind = 12, uri = "file:///p/src/main.c", range = def(40, 4, 10), selectionRange = def(40, 4, 10) }, fromRanges = { def(20, 4, 10) } },
+  }
+  local merged = lsp.merge_edges(idx, idx.nodes_by_id.src_main, "outgoing", calls)
+  local got = vim.tbl_map(function(e) return e.callee_id end, merged)
+  table.sort(got)
+  assert_eq(got, { "helper" }, "the foreign call with no call site is dropped")
+end)
+
 run_test("lsp-synthesized nodes never become fallback roots", function()
   local tmp = make_temp_dir("lsp_roots")
   local f = tmp .. "/a.py"
@@ -1481,7 +1509,7 @@ run_test("lsp-synthesized nodes never become fallback roots", function()
   local before = tree_mod.get_root_ids(state)
   local r = { start = { line = 4, character = 6 }, ["end"] = { line = 4, character = 11 } }
   local merged = lsp.merge_edges(idx, idx.nodes_by_id.x, "outgoing", {
-    { to = { name = "Klass", kind = 5, uri = vim.uri_from_fname(f), range = r, selectionRange = r }, fromRanges = {} },
+    { to = { name = "Klass", kind = 5, uri = vim.uri_from_fname(f), range = r, selectionRange = r }, fromRanges = { r } },
   })
   assert_eq(merged[1].callee_id, "lsp::a.py::Klass:5", "Klass synthesized")
   assert_eq(tree_mod.get_root_ids(state), before, "root list unchanged by LSP-synthesized nodes")
