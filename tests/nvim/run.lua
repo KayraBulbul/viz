@@ -1489,12 +1489,14 @@ run_test("lsp drops same-name foreign calls that carry no call site", function()
   -- The foreign call arrives with an empty fromRanges (its call site is in the other file).
   local calls = {
     { to = { name = "compile_build_file", kind = 12, uri = "file:///p/build.c", range = def(10, 4, 21), selectionRange = def(10, 4, 21) }, fromRanges = {} },
+    { to = { name = "puts", kind = 12, uri = "file:///usr/include/stdio.h", range = def(1, 4, 8), selectionRange = def(1, 4, 8) }, fromRanges = {} },
     { to = { name = "helper", kind = 12, uri = "file:///p/src/main.c", range = def(40, 4, 10), selectionRange = def(40, 4, 10) }, fromRanges = { def(20, 4, 10) } },
   }
   local merged = lsp.merge_edges(idx, idx.nodes_by_id.src_main, "outgoing", calls)
   local got = vim.tbl_map(function(e) return e.callee_id end, merged)
   table.sort(got)
   assert_eq(got, { "helper" }, "the foreign call with no call site is dropped")
+  assert_eq(vim.tbl_count(idx.nodes_by_id), 4, "a dropped call gets no node")
 end)
 
 run_test("lsp-synthesized nodes never become fallback roots", function()
