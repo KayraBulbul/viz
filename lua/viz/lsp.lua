@@ -589,6 +589,11 @@ function M.merge_edges(index, source_node, mode, raw_calls, offset_encoding)
       end
 
       local ranges = type(call.fromRanges) == "table" and call.fromRanges or {}
+      -- clangd answers for every function of the same name (e.g. two `main`s); the
+      -- calls of the others arrive without a call site. Drop those, keep the rest.
+      if mode == "outgoing" and #ranges == 0 then
+        return
+      end
       if #ranges > 0 and mode == "outgoing" and vim.endswith(call_file, ".cs") then
         -- C# servers list the calls of a local function under its method, and Roslyn also the other way round.
         ranges = vim.tbl_filter(function(rng)
