@@ -11,6 +11,7 @@
 (require 'ert)
 (require 'ert-x)
 (require 'viz-cli)
+(require 'viz-tree)
 
 (defconst viz-tests--repo
   (file-truename
@@ -334,6 +335,159 @@
     (should (equal (viz-node-id (viz-cli-node-at index "a.ts" 5 1)) "inner"))
     (should-not (viz-cli-node-at index "/proj/a.ts" 25 1))
     (should-not (viz-cli-node-at index "/proj/other.ts" 5 1))))
+
+;;; Tree
+
+(defun viz-tests--lines (tree)
+  "Return the text of the rows of TREE."
+  (mapcar (lambda (row) (substring-no-properties (viz-tree-row-text row)))
+          (viz-tree-rows tree)))
+
+(defun viz-tests--calls ()
+  "Index a small project: main and lonely call Éclair, which calls back."
+  (viz-tests--index
+   :nodes [(:id "main" :name "main" :file "a.py" :line 1 :end_line 5 :col 1)
+           (:id "eclair" :name "Éclair" :qualified_name "Pastry.Éclair" :file "a.py"
+                :line 6 :end_line 9 :col 1)
+           (:id "lonely" :name "lonely" :file "b.py" :line 10 :end_line 12 :col 1)
+           (:id "logger" :name "logger" :file "b.py" :line 20 :end_line 22 :col 1)
+           (:id "print" :name "print" :kind "external" :file :null :external t)
+           (:id "println" :name "println" :kind "external" :file :null :external t)]
+   :edges [(:caller_id "main" :callee_id "eclair" :file "a.py" :line 2 :col 5
+                       :confidence "heuristic")
+           (:caller_id "main" :callee_id "eclair" :file "a.py" :line 3 :col 5
+                       :confidence "exact")
+           (:caller_id "main" :callee_id "print" :file "a.py" :line 4 :col 5
+                       :confidence "external")
+           (:caller_id "main" :callee_id "logger" :file "a.py" :line 5 :col 5
+                       :confidence "exact")
+           (:caller_id "eclair" :callee_id "main" :file "a.py" :line 7 :col 5
+                       :confidence "exact")
+           (:caller_id "eclair" :callee_id "lonely" :file "a.py" :line 8 :col 5
+                       :confidence "heuristic")
+           (:caller_id "lonely" :callee_id "eclair" :file "b.py" :line 11 :col 5
+                       :confidence "exact")
+           (:caller_id "logger" :callee_id "println" :file "b.py" :line 21 :col 5
+                       :confidence "external")]
+   :entry_points ["main"]))
+
+(ert-deftest viz-tree-shows-each-call-once ()
+  (let* ((tree (viz-tree-create (viz-tests--calls)))
+         (row (lambda (n) (nth n (viz-tree-rows tree)))))
+    ;; The only root starts expanded.  Two calls of Éclair show as one row
+    ;; with the certain call, and the external print stays hidden.
+    (should (equal (viz-tests--lines tree)
+                   '("▾ main  a.py:1"
+                     "  ▸ Pastry.Éclair ×2  a.py:6"
+                     "  • logger  b.py:20")))
+    (let* ((eclair (funcall row 1))
+           (text (viz-tree-row-text eclair)))
+      (should (equal (mapcar (lambda (part)
+                               (get-text-property (string-search part text) 'face text))
+                             '("▸" "Pastry" "×2" "a.py"))
+                     '(viz-glyph viz-node-name viz-count viz-location)))
+      (should (viz-tree-set-expanded tree eclair t))
+      (should-not (viz-tree-set-expanded tree eclair t)))
+    (should (equal (viz-tests--lines tree)
+                   '("▾ main  a.py:1"
+                     "  ▾ Pastry.Éclair ×2  a.py:6"
+                     "    ↺ main [cycle]  a.py:1"
+                     "    ▸ lonely ~  b.py:10"
+                     "  • logger  b.py:20")))
+    ;; A row that repeats an ancestor cannot be expanded.
+    (should-not (viz-tree-set-expanded tree (funcall row 2) t))
+    (setf (viz-tree-show-external tree) t)
+    (should (viz-tree-set-expanded tree (funcall row 5) t))
+    (should (equal (viz-tests--lines tree)
+                   '("▾ main  a.py:1"
+                     "  ▾ Pastry.Éclair ×2  a.py:6"
+                     "    ↺ main [cycle]  a.py:1"
+                     "    ▸ lonely ~  b.py:10"
+                     "  • print [ext]"
+                     "  ▾ logger  b.py:20"
+                     "    • println [ext]")))
+    ;; Asked about one row, the tree gives that row and the rows below it.
+    (should (equal (mapcar (lambda (row) (viz-node-id (viz-row-node row)))
+                           (viz-tree-rows tree (funcall row 1)))
+                   '("eclair" "main" "lonely")))
+    (let ((eclair (funcall row 1)))
+      (should (viz-tree-set-expanded tree eclair nil))
+      (should-not (viz-tree-set-expanded tree eclair nil)))
+    ;; A row whose calls got hidden forgets that it was expanded.
+    (setf (viz-tree-show-external tree) nil)
+    (should-not (viz-tree-set-expanded tree (funcall row 2) nil))
+    (setf (viz-tree-show-external tree) t)
+    (should (equal (viz-tests--lines tree)
+                   '("▾ main  a.py:1"
+                     "  ▸ Pastry.Éclair ×2  a.py:6"
+                     "  • print [ext]"
+                     "  ▸ logger  b.py:20")))))
+
+(ert-deftest viz-tree-shows-callers ()
+  (let* ((index (viz-tests--calls))
+         (node (lambda (id) (gethash id (viz-index-nodes index))))
+         (tree (viz-tree-create index :roots (list (funcall node "eclair")))))
+    (should (viz-tree-set-expanded tree (nth 1 (viz-tree-rows tree)) t))
+    (should (equal (length (viz-tree-rows tree)) 5))
+    (should (viz-tree-set-mode tree 'incoming))
+    (should-not (viz-tree-set-mode tree 'incoming))
+    (should (equal (viz-tests--lines tree)
+                   '("▾ Pastry.Éclair  a.py:6"
+                     "  ▸ main ×2  a.py:1"
+                     "  ▸ lonely  b.py:10")))
+    ;; A change of direction collapses every row but the only root.
+    (should (viz-tree-set-mode tree 'outgoing))
+    (should (equal (viz-tests--lines tree)
+                   '("▾ Pastry.Éclair  a.py:6"
+                     "  ▸ main  a.py:1"
+                     "  ▸ lonely ~  b.py:10")))
+    (let ((alone (viz-tests--index
+                  :nodes [(:id "a" :name "a" :file "a.py" :line 1)
+                          (:id "b" :name "b" :file "a.py" :line 3)]
+                  :edges [(:caller_id "a" :callee_id "b" :file "a.py" :line 2 :col 1)])))
+      ;; A function that nothing calls shows no callers, and not its own calls.
+      (should (equal (viz-tests--lines
+                      (viz-tree-create alone :mode 'incoming
+                                       :roots (list (gethash "a" (viz-index-nodes alone)))))
+                     '("• a  a.py:1")))
+      ;; Without entry points, every function of the project is a root.
+      (should (equal (viz-tests--lines (viz-tree-create alone))
+                     '("▸ a  a.py:1" "• b  a.py:3"))))))
+
+(ert-deftest viz-tree-filters-by-name-and-file ()
+  (let* ((index (viz-tests--calls))
+         (tree (viz-tree-create index))
+         (found (lambda (filter)
+                  (viz-tree-set-filter tree filter)
+                  (viz-tests--ids (viz-tree-root-nodes tree)))))
+    (should (equal (funcall found "éCLAIR") '("eclair")))
+    (should (equal (funcall found "pastry.") '("eclair")))
+    ;; By file: the entry point first, then the rest in order of position.
+    (should (equal (funcall found "A.PY") '("main" "eclair")))
+    (should (equal (funcall found ".py") '("main" "eclair" "lonely" "logger")))
+    (should (equal (funcall found "print") nil))
+    ;; External functions come last, by name.
+    (setf (viz-tree-show-external tree) t)
+    (should (equal (funcall found "p")
+                   '("main" "eclair" "lonely" "logger" "print" "println")))
+    (should (viz-tree-set-filter tree ""))
+    (should-not (viz-tree-set-filter tree ""))
+    (should (equal (viz-tests--ids (viz-tree-root-nodes tree)) '("main"))))
+  ;; A tree that was opened at a function only finds what that function reaches.
+  (let* ((chain (cl-loop for i below 3000
+                         collect `(:id ,(format "f%d" i) :file "c.py" :line ,(1+ i))))
+         (index (viz-tests--index
+                 :nodes (vconcat chain [(:id "apart" :name "f2999x" :file "d.py" :line 1)])
+                 :edges (vconcat
+                         (cl-loop for i below 2999
+                                  collect `(:caller_id ,(format "f%d" i)
+                                            :callee_id ,(format "f%d" (1+ i))
+                                            :file "c.py" :line ,(1+ i) :col 1)))))
+         (tree (viz-tree-create index :filter "f2999"
+                                :roots (list (gethash "f0" (viz-index-nodes index))))))
+    (should (equal (viz-tests--ids (viz-tree-root-nodes tree)) '("f2999")))
+    (viz-tree-set-mode tree 'incoming)
+    (should (equal (viz-tree-root-nodes tree) nil))))
 
 (provide 'viz-tests)
 ;;; viz-tests.el ends here
