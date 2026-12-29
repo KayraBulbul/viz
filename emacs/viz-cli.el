@@ -33,6 +33,10 @@ that `cargo build --release' left in the checkout of this package."
   "Seconds after which a scan is stopped."
   :type 'number)
 
+(defcustom viz-lsp-timeout 0.8
+  "Seconds to wait for an answer of the language server."
+  :type 'number)
+
 (defcustom viz-root-markers
   '(".git" "Cargo.toml" "go.mod" "package.json" "pyproject.toml"
     "global.json" "compile_commands.json" "ols.json" ".stylua.toml")
@@ -209,24 +213,29 @@ BUFFER is nil, every line is its own translation."
 
 ;;; Index
 
+(defun viz-cli-sort-edges (edges mode)
+  "Return the list EDGES in the order of their call sites, changing it.
+MODE is `outgoing' or `incoming'; callers come by file first."
+  (sort edges :in-place t
+        :key (if (eq mode 'incoming)
+                 (lambda (edge)
+                   (let ((caller (viz-edge-caller edge)))
+                     (list (or (viz-node-file caller) "") (viz-edge-line edge)
+                           (viz-edge-col edge) (viz-node-id caller))))
+               (lambda (edge)
+                 (let ((callee (viz-edge-callee edge)))
+                   (list (viz-edge-line edge) (viz-edge-col edge)
+                         (viz-node-qname callee) (viz-node-id callee)))))))
+
 (defun viz-cli-edges (index node mode &optional unsorted)
   "Return the calls that the scan found for NODE in INDEX.
 MODE is `outgoing' for the calls it makes or `incoming' for the calls
 of it.  They are sorted by call site on first use, unless UNSORTED."
-  (let* ((incoming (eq mode 'incoming))
-         (cell (gethash node (if incoming (viz-index-in index) (viz-index-out index)))))
+  (let ((cell (gethash node (if (eq mode 'incoming)
+                                (viz-index-in index)
+                              (viz-index-out index)))))
     (unless (or unsorted (car cell) (null cell))
-      (setcdr cell
-              (sort (cdr cell) :in-place t
-                    :key (if incoming
-                             (lambda (edge)
-                               (let ((caller (viz-edge-caller edge)))
-                                 (list (or (viz-node-file caller) "") (viz-edge-line edge)
-                                       (viz-edge-col edge) (viz-node-id caller))))
-                           (lambda (edge)
-                             (let ((callee (viz-edge-callee edge)))
-                               (list (viz-edge-line edge) (viz-edge-col edge)
-                                     (viz-node-qname callee) (viz-node-id callee)))))))
+      (setcdr cell (viz-cli-sort-edges (cdr cell) mode))
       (setcar cell t))
     (cdr cell)))
 
