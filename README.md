@@ -1,23 +1,25 @@
 <h1 align="center">viz</h1>
 
 <p align="center">
-  See who calls what in a codebase, as an interactive call tree inside Neovim.
+  See who calls what in a codebase, as an interactive call tree inside Neovim or Emacs.
 </p>
 
 <p align="center">
   <a href="https://github.com/KayraBulbul/viz/actions/workflows/ci.yml"><img src="https://github.com/KayraBulbul/viz/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/Neovim-0.10%2B-57A143?logo=neovim&logoColor=white" alt="Neovim 0.10+">
+  <img src="https://img.shields.io/badge/Emacs-30.1%2B-7F5AB6?logo=gnuemacs&logoColor=white" alt="Emacs 30.1+">
 </p>
 
 ![The viz call tree for its own main function, with a source preview beside it](assets/screenshot.png)
 
 [Watch the 50-second trailer](https://www.youtube.com/watch?v=Dysj2LvUifI)
 
-viz has two parts:
+viz has three parts:
 
 - A **Rust CLI** that scans a project with Tree-sitter and prints its call graph as JSON.
 - A **Neovim plugin** that shows that graph as a floating call tree with a live source preview.
+- An **Emacs package** that shows the same tree and preview. See [Emacs](#emacs).
 
 It needs no language server and no build of your project. When a language server is attached, viz also asks it for calls, to confirm and add to what static analysis found.
 
@@ -30,11 +32,11 @@ It needs no language server and no build of your project. When a language server
 - **Find and jump**: find functions by name or file path, then press `<CR>` to open the definition.
 - **Fast rescans**: the graph is cached on disk and rebuilt when files or manifests change.
 - **Stays out of the noise**: respects `.gitignore` and skips build output, dependency and virtual environment directories.
-- **Scriptable**: the CLI prints versioned JSON, so the graph can be used without Neovim.
+- **Scriptable**: the CLI prints versioned JSON, so the graph can be used without an editor.
 
 ## Requirements
 
-- Neovim 0.10 or newer
+- Neovim 0.10 or newer, or Emacs 30.1 or newer
 - A Rust toolchain, to build the `viz` binary
 
 ## Installation
@@ -147,6 +149,76 @@ require("viz").setup({
 
 Colors come from `Viz*` highlight groups that link to standard groups. They are listed in `:help viz-highlights`.
 
+## Emacs
+
+The package in `emacs/` shows the same call tree in Emacs 30.1 or newer. It runs the same `viz` binary as the Neovim plugin and reads the same JSON.
+
+![The viz call tree in Emacs, with a source preview beside it](assets/emacs.png)
+
+### Doom Emacs
+
+Add this to `packages.el`, then run `doom sync`, which also builds the `viz` binary with cargo:
+
+```elisp
+(package! viz
+  :recipe (:host github :repo "KayraBulbul/viz"
+           :files ("emacs/*.el")
+           :pre-build ("cargo" "build" "--release")))
+```
+
+The package has commands and no global keys. Bind them in `config.el`, for example:
+
+```elisp
+(map! :leader
+      :desc "Call graph from cursor" "c v" #'viz-cursor
+      :desc "Project call graph"     "c V" #'viz
+      :desc "Refresh call graph"     "c R" #'viz-refresh)
+```
+
+### Other setups
+
+Clone the repository, run `cargo build --release` in it, and put its `emacs` directory on the `load-path`:
+
+```elisp
+(add-to-list 'load-path "~/src/viz/emacs")
+(autoload 'viz "viz" nil t)
+(autoload 'viz-cursor "viz" nil t)
+(autoload 'viz-refresh "viz" nil t)
+```
+
+The package uses `viz` from `exec-path` if there is one, and otherwise the binary that cargo built in the checkout.
+
+### Commands and keys
+
+| Command | Action |
+|---|---|
+| `M-x viz` | Open the call tree rooted at the project's entry points. With `C-u`, ask for the directory |
+| `M-x viz-cursor` | Open the call tree rooted at the function at point |
+| `M-x viz-refresh` | Scan again if files changed, and refresh the open tree or open one |
+
+The tree and its preview fill the frame. `q` puts your windows back, and so does `RET` before it goes to the definition. From there, `M-,` goes back to where you were (`C-o` in Doom).
+
+The keys and markers in the tree are those of the [Neovim plugin](#keymaps), with `TAB`, `RET`, `C-l` and `<escape>` for `<Tab>`, `<CR>`, `<C-l>` and `<Esc>`. They work in evil's normal state and without evil, where `j` and `k` also move. To change a key, bind it in `viz-mode-map`.
+
+### Options
+
+Set these with `setq`, or with `M-x customize-group RET viz` once the package is loaded. These are the defaults:
+
+```elisp
+(setq viz-bin nil             ; path to the viz binary
+      viz-cache t             ; reuse the on-disk graph cache
+      viz-show-external nil   ; show external and unresolved calls
+      viz-scan-timeout 30     ; seconds
+      viz-tree-width 0.42     ; share of the frame's width given to the tree
+      viz-root-markers '(".git" "Cargo.toml" "go.mod" "package.json"
+                         "pyproject.toml" "global.json"
+                         "compile_commands.json" "ols.json" ".stylua.toml"))
+```
+
+Colors come from the `viz-*` faces, which inherit from standard faces.
+
+The Emacs package does not ask a language server for calls yet.
+
 ## CLI
 
 ```sh
@@ -231,6 +303,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test --release
 cargo build --release
 nvim --headless -u NONE -l tests/nvim/run.lua
+emacs --batch -Q -L emacs --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile emacs/*.el
+emacs --batch -Q -L emacs -l tests/emacs/viz-tests.el -f ert-run-tests-batch-and-exit
 ```
 
 ## License
