@@ -68,6 +68,9 @@ The preview takes the rest."
 (defvar-local viz--file nil
   "The file whose text is in the preview.")
 
+(defvar-local viz--refreshing nil
+  "Non-nil while a scan runs that will refresh this tree.")
+
 ;;; Rows in the buffer
 
 (defun viz--row ()
@@ -112,8 +115,9 @@ which makes CALL-SITE non-nil."
   (let ((tree viz--tree))
     (setq header-line-format
           (viz--header
-           (format " viz [%s]%s%s (%d)"
+           (format " viz [%s]%s%s%s (%d)"
                    (if (eq (viz-tree-mode tree) 'incoming) "Incoming" "Outgoing")
+                   (if viz--refreshing " [refreshing...]" "")
                    (if (viz-tree-show-external tree) " [ext]" "")
                    (if (equal (viz-tree-filter tree) "") ""
                      (format " [/%s]" (viz-tree-filter tree)))
@@ -356,6 +360,7 @@ For an external function, go to the call of it."
   "e" #'viz-toggle-external
   "/" #'viz-filter
   "C-l" #'viz-clear-filter
+  "r" #'viz-refresh
   "q" #'viz-quit
   "<escape>" #'viz-quit
   "j" #'next-line
@@ -375,8 +380,9 @@ its branch.
         truncate-lines t
         mode-line-format
         '(:eval (if (< (window-total-width) 78)
-                    " l/h:fold RET:jump o/i e / q"
-                  " l:expand  h:collapse  RET:jump  o/i:dir  e:ext  /:filter  q:quit")))
+                    " l/h:fold RET:jump o/i e / r q"
+                  " l:expand  h:collapse  RET:jump  o/i:dir  e:ext  /:filter  \
+r:refresh  q:quit")))
   (buffer-disable-undo)
   (hl-line-mode)
   (add-hook 'post-command-hook #'viz--preview-row nil t)
@@ -433,6 +439,17 @@ ROOTS are the nodes to start from, or nil for the entry points."
     (overlay-put viz--overlay 'face 'viz-preview-line)
     (viz--render t)))
 
+(defun viz--cancel ()
+  "Stop the scan that runs, also in the tree that it was to refresh."
+  (when viz--scan
+    (viz-cli-cancel viz--scan)
+    (setq viz--scan nil)
+    (when-let* ((buffer (get-buffer viz--buffer)))
+      (with-current-buffer buffer
+        (when viz--refreshing
+          (setq viz--refreshing nil)
+          (viz--update))))))
+
 (defun viz--open (root at-point)
   "Scan the project at ROOT, by default that of this buffer, and show it.
 Start from the function at point when AT-POINT is non-nil."
@@ -443,8 +460,7 @@ Start from the function at point when AT-POINT is non-nil."
                (1+ (- (position-bytes (point)) (position-bytes (pos-bol))))))
         (root (or root (viz-cli-root)))
         notes scan)
-    (when viz--scan
-      (viz-cli-cancel viz--scan))
+    (viz--cancel)
     (message "viz: scanning %s..." (abbreviate-file-name root))
     (cl-labels
         ((show (index node)
@@ -483,6 +499,47 @@ With a prefix argument, ask for the directory ROOT to scan."
   "Show the call tree of the function at point."
   (interactive)
   (viz--open nil t))
+
+;;;###autoload
+(defun viz-refresh ()
+  "Scan the project again and show what changed in the tree.
+The scan reuses what it saved for the files that did not change.
+Expanded rows stay expanded.  Without a tree, open one."
+  (interactive)
+  (if-let* ((buffer (get-buffer viz--buffer)))
+      (with-current-buffer buffer
+        (viz--cancel)
+        (setq viz--scan
+              (viz-cli-scan
+               (viz-index-root (viz-tree-index viz--tree))
+               (lambda (err index)
+                 (setq viz--scan nil)
+                 (when (buffer-live-p buffer)
+                   ;; In its window, where point is the one that the user sees.
+                   (if-let* ((window (get-buffer-window buffer t)))
+                       (with-selected-window window
+                         (viz--refreshed err index))
+                     (with-current-buffer buffer
+                       (viz--refreshed err index)))))))
+        (setq viz--refreshing t)
+        (viz--update))
+    (viz)))
+
+(defun viz--refreshed (err index)
+  "Show INDEX, a newer scan, in this tree, or report that it failed with ERR."
+  (setq viz--refreshing nil)
+  (if err
+      (progn (viz--update)
+             (message "viz: %s" err))
+    (let ((roots (viz-tree-roots viz--tree))
+          (path (viz-tree-update viz--tree index
+                                 (and (viz--row) (viz-row-path (viz--row))))))
+      ;; The files may have changed too.
+      (setq viz--file nil
+            viz--shown nil)
+      (viz--render path)
+      (when (and roots (not (viz-tree-roots viz--tree)))
+        (message "viz: the function of this tree is gone; showing the entry points")))))
 
 (provide 'viz)
 ;;; viz.el ends here

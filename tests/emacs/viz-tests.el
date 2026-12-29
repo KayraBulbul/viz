@@ -792,6 +792,116 @@ scan.  WITHOUT is the name of a function to leave out."
           (should-not (get-buffer "*viz*")))
       (evil-mode -1))))
 
+;;; Refresh
+
+(defun viz-tests--refresh ()
+  "Press r in the tree and wait for the scan."
+  (viz-tests--keys "r")
+  (should (string-search "[refreshing...]" (car (viz-tests--tree))))
+  (should (viz-tests--wait
+           (lambda () (not (string-search "[refreshing...]" (car (viz-tests--tree))))))))
+
+(ert-deftest viz-refresh-keeps-rows-and-point ()
+  (viz-tests--with-project dir
+    (viz-tests--open #'viz dir)
+    (viz-tests--keys "e j j l")
+    (should (equal (viz-tests--tree)
+                   '(" viz [Outgoing] [ext] (4)" "▾ entry  app.py:4" "  • print [ext]"
+                     "  ▾ leaf ×2  app.py:1" "    • helper ~  lib/util.zz:3")))
+    ;; An edit put two lines above the functions of app.py, which changes
+    ;; their ids, and took out the call of print.
+    (viz-tests--write (expand-file-name "app.py" dir)
+                      "# one\n# two\ndef leaf():\n    return helper()\n\n"
+                      "def entry():\n    return leaf()\n\nentry()\n")
+    (viz-tests--graph dir 2 "print")
+    (viz-tests--refresh)
+    (should (equal (viz-tests--tree)
+                   '(" viz [Outgoing] [ext] (3)" "▾ entry  app.py:6"
+                     "  ▾ leaf ×2  app.py:3" "    • helper ~  lib/util.zz:3")))
+    ;; Point is still on leaf, now a line higher, and the preview has the
+    ;; new text of the file.
+    (should (equal (with-current-buffer "*viz*" (line-number-at-pos)) 2))
+    (should (equal (viz-tests--preview) '(" app.py:3" "def leaf():" t)))
+    ;; A scan that fails leaves the tree as it is.
+    (viz-tests--write viz-bin "#!/bin/sh\nexit 3\n")
+    (ert-with-message-capture messages
+      (viz-tests--refresh)
+      (should (string-search "viz: viz scan failed: exit code 3" messages)))
+    (should (equal (length (viz-tests--tree)) 4))
+    ;; So does one that cannot start,
+    (let ((viz-bin (expand-file-name "missing" dir)))
+      (should-error (viz-refresh) :type 'user-error))
+    (should-not (string-search "refreshing" (car (viz-tests--tree))))
+    ;; and one that another command stops.
+    (viz-tests--write viz-bin "#!/bin/sh\nexec sleep 5\n")
+    (viz-tests--keys "r")
+    (should (string-search "[refreshing...]" (car (viz-tests--tree))))
+    (viz-tests--write viz-bin "#!/bin/sh\nexit 3\n")
+    (ert-with-message-capture messages
+      (viz dir)
+      (should (viz-tests--wait (lambda () (string-search "exit code 3" messages)))))
+    (should-not (string-search "refreshing" (car (viz-tests--tree))))
+    (should-not (viz-tests--leftovers))))
+
+(ert-deftest viz-refresh-when-the-function-of-the-tree-is-gone ()
+  (viz-tests--with-project dir
+    (find-file (expand-file-name "app.py" dir))
+    (viz-tests--open #'viz-cursor)
+    (should (equal (cadr (viz-tests--tree)) "▾ leaf  app.py:1"))
+    (viz-tests--graph dir 0 "leaf")
+    (ert-with-message-capture messages
+      (viz-tests--refresh)
+      (should (string-search "viz: the function of this tree is gone" messages)))
+    (should (equal (viz-tests--tree) '(" viz [Outgoing] (1)" "• entry  app.py:4")))
+    ;; Without a tree, a refresh opens one.
+    (viz-tests--keys "q")
+    (viz-tests--open #'viz-refresh)
+    (should (equal (cadr (viz-tests--tree)) "• entry  app.py:4"))))
+
+(ert-deftest viz-tree-update-finds-functions-again ()
+  (let ((moved
+         (lambda (old-nodes new-nodes id)
+           "The id that the node ID of OLD-NODES has among NEW-NODES."
+           (let* ((old (viz-tests--index :nodes old-nodes))
+                  (tree (viz-tree-create
+                         old :roots (list (gethash id (viz-index-nodes old)))))
+                  (path (viz-tree-update tree (viz-tests--index :nodes new-nodes)
+                                         (list id))))
+             (should (equal path (viz-tests--ids (viz-tree-roots tree))))
+             (car path)))))
+    ;; Two overloads changed places: each is found by its signature.
+    (should (equal (funcall
+                    moved
+                    [(:id "f:3" :name "f" :file "o.cpp" :line 3 :signature "void f(int a)")
+                     (:id "f:4" :name "f" :file "o.cpp" :line 4 :signature "void f(double a)")]
+                    [(:id "f:3" :name "f" :file "o.cpp" :line 3 :signature "void f(double a)")
+                     (:id "f:4" :name "f" :file "o.cpp" :line 4 :signature "void f(int a)")]
+                    "f:4")
+                   "f:3"))
+    ;; The signature of one of them changed: the others keep theirs.
+    (should (equal (funcall
+                    moved
+                    [(:id "f:3" :name "f" :file "o.cpp" :line 3 :signature "void f(int a)")
+                     (:id "f:4" :name "f" :file "o.cpp" :line 4 :signature "void f(double a)")]
+                    [(:id "f:1" :name "f" :file "o.cpp" :line 1 :signature "void f(double a)")
+                     (:id "f:9" :name "f" :file "o.cpp" :line 9 :signature "void f(long a)")]
+                    "f:3")
+                   "f:9"))
+    ;; A twin was added above: the nearest line wins.
+    (should (equal (funcall
+                    moved
+                    [(:id "f:10" :name "f" :file "o.cpp" :line 10 :signature "f()")]
+                    [(:id "f:2" :name "f" :file "o.cpp" :line 2 :signature "f()")
+                     (:id "f:12" :name "f" :file "o.cpp" :line 12 :signature "f()")]
+                    "f:10")
+                   "f:12"))
+    ;; A function of that name in another file is another function.
+    (should-not (funcall
+                 moved
+                 [(:id "f:3" :name "f" :file "o.cpp" :line 3)]
+                 [(:id "f:3" :name "f" :file "p.cpp" :line 3)]
+                 "f:3"))))
+
 (ert-deftest viz-cursor-on-a-real-project ()
   (skip-unless viz-tests--built)
   (viz-tests--with-dir dir
@@ -809,7 +919,16 @@ scan.  WITHOUT is the name of a function to leave out."
             (viz-tests--open #'viz-cursor)
             (should (equal (viz-tests--tree)
                            '(" viz [Outgoing] (2)" "▾ entry  app.lua:4"
-                             "  • leaf  app.lua:1"))))
+                             "  • leaf  app.lua:1")))
+            ;; A new first line changes the id of every function.
+            (viz-tests--write (expand-file-name "app.lua" dir)
+                              "-- header\nlocal function leaf()\n  return 1\nend\n"
+                              "local function entry()\n  return leaf()\nend\n"
+                              "entry()\n")
+            (viz-tests--refresh)
+            (should (equal (viz-tests--tree)
+                           '(" viz [Outgoing] (2)" "▾ entry  app.lua:5"
+                             "  • leaf  app.lua:2"))))
         (viz-quit)
         (kill-buffer "app.lua")))))
 

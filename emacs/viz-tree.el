@@ -289,5 +289,101 @@ Return non-nil when that is a change.  An empty FILTER shows all."
       (setf (viz-tree-filter tree) filter)
       t)))
 
+;;; A newer index
+
+(defun viz-tree--remap (old new node)
+  "Return what NODE of the index OLD is in the index NEW, or nil.
+A function is found again by its file, qualified name and kind.  When
+several share those, as overloads do, they pair up by signature and
+order, and then by the nearest line."
+  (if (not (viz-node-file node))
+      (gethash (viz-node-id node) (viz-index-nodes new))
+    (let* ((same (lambda (index)
+                   (seq-filter
+                    (lambda (other)
+                      (and (equal (viz-node-qname other) (viz-node-qname node))
+                           (equal (viz-node-kind other) (viz-node-kind node))))
+                    (gethash (viz-node-file node) (viz-index-by-file index)))))
+           (by-signature (lambda (nodes)
+                           (seq-group-by #'viz-node-signature
+                                         (seq-remove (lambda (other)
+                                                       (equal (viz-node-signature other) ""))
+                                                     nodes))))
+           (old-same (funcall same old))
+           (new-same (funcall same new))
+           (old-by (funcall by-signature old-same))
+           (new-by (funcall by-signature new-same))
+           (group (lambda (by other) (cdr (assoc (viz-node-signature other) by))))
+           ;; The nodes whose signature is not on as many nodes of both sides.
+           (unpaired (lambda (nodes)
+                       (seq-remove (lambda (other)
+                                     (let ((a (funcall group old-by other))
+                                           (b (funcall group new-by other)))
+                                       (and a b (= (length a) (length b)))))
+                                   nodes)))
+           (old-rest (funcall unpaired old-same))
+           (new-rest (funcall unpaired new-same))
+           (nearest (lambda (nodes)
+                      (car (sort nodes
+                                 :key (lambda (other)
+                                        (list (abs (- (viz-node-line other)
+                                                      (viz-node-line node)))
+                                              (viz-node-id other)))))))
+           (old-group (funcall group old-by node))
+           (new-group (funcall group new-by node))
+           (pos (seq-position old-group node #'eq)))
+      (cond
+       ;; The same place among the nodes of its signature.  When there are
+       ;; more of them now, the run of them whose lines are nearest.
+       ((and pos (<= (length old-group) (length new-group)))
+        (let (best best-total)
+          (dotimes (offset (1+ (- (length new-group) (length old-group))))
+            (let ((total (cl-loop for a in old-group
+                                  for b in (nthcdr offset new-group)
+                                  sum (abs (- (viz-node-line a) (viz-node-line b))))))
+              (when (or (null best) (< total best-total))
+                (setq best offset best-total total))))
+          (nth (+ best pos) new-group)))
+       ;; The same place among the nodes whose signature changed.
+       ((and (= (length old-rest) (length new-rest))
+             (seq-position old-rest node #'eq))
+        (nth (seq-position old-rest node #'eq) new-rest))
+       (new-group (funcall nearest new-group))
+       ((cl-find (viz-node-id node) new-rest :key #'viz-node-id :test #'equal))
+       (t (funcall nearest new-rest))))))
+
+(defun viz-tree-update (tree index &optional path)
+  "Make TREE show INDEX, a newer scan of the same project.
+The roots that TREE was opened at and its expanded rows are found again
+in INDEX.  A tree whose roots are all gone shows the entry points.
+Return what PATH, the path of a row, is in INDEX, or nil."
+  (let* ((old (viz-tree-index tree))
+         (found (make-hash-table :test 'eq))
+         (remap (lambda (node)
+                  (let ((new (gethash node found 'unknown)))
+                    (if (eq new 'unknown)
+                        (puthash node (viz-tree--remap old index node) found)
+                      new))))
+         (remap-path (lambda (path)
+                       (let ((ids (mapcar
+                                   (lambda (id)
+                                     (when-let* ((node (gethash id (viz-index-nodes old)))
+                                                 (new (funcall remap node)))
+                                       (viz-node-id new)))
+                                   path)))
+                         (and ids (not (memq nil ids)) ids))))
+         (expanded (make-hash-table :test 'equal)))
+    (maphash (lambda (path _)
+               (when-let* ((new (funcall remap-path path)))
+                 (puthash new t expanded)))
+             (viz-tree-expanded tree))
+    (setf (viz-tree-index tree) index
+          (viz-tree-expanded tree) expanded)
+    (when (viz-tree-roots tree)
+      (unless (setf (viz-tree-roots tree)
+                    (delete-dups (delq nil (mapcar remap (viz-tree-roots tree)))))
+        (viz-tree--expand-sole-root tree)))
+    (funcall remap-path path)))
+
 (provide 'viz-tree)
 ;;; viz-tree.el ends here
