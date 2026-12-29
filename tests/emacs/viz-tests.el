@@ -12,6 +12,7 @@
 (require 'ert-x)
 (require 'viz-cli)
 (require 'viz-tree)
+(require 'viz)
 
 (defconst viz-tests--repo
   (file-truename
@@ -488,6 +489,329 @@
     (should (equal (viz-tests--ids (viz-tree-root-nodes tree)) '("f2999")))
     (viz-tree-set-mode tree 'incoming)
     (should (equal (viz-tree-root-nodes tree) nil))))
+
+;;; Tree buffer
+
+(defun viz-tests--graph (dir &optional shift without)
+  "Write the graph that the fake viz binary of the project DIR prints.
+In it `entry' calls `leaf' twice and the external `print', and `leaf'
+calls `helper' of another file.  SHIFT moves the functions of app.py
+that many lines down, which changes their ids as it does in a real
+scan.  WITHOUT is the name of a function to leave out."
+  (let* ((shift (or shift 0))
+         (id (lambda (name line) (format "app.py::%s:%d" name (+ line shift))))
+         (entry (funcall id "entry" 4))
+         (leaf (funcall id "leaf" 1))
+         (gone (pcase without ("entry" entry) ("leaf" leaf) (_ without)))
+         (keep (lambda (items)
+                 (vconcat (seq-remove (lambda (item)
+                                        (and gone
+                                             (member gone
+                                                     (list (plist-get item :id)
+                                                           (plist-get item :caller_id)
+                                                           (plist-get item :callee_id)))))
+                                      items)))))
+    (viz-tests--write
+     (expand-file-name "graph.json" dir)
+     (json-serialize
+      `(:version 1 :root ,dir
+        :nodes ,(funcall
+                 keep
+                 `((:id ,entry :name "entry" :file "app.py" :line ,(+ 4 shift)
+                        :end_line ,(+ 6 shift) :col 5)
+                   (:id ,leaf :name "leaf" :file "app.py" :line ,(+ 1 shift)
+                        :end_line ,(+ 2 shift) :col 5)
+                   (:id "helper" :name "helper" :file "lib/util.zz" :line 3
+                        :end_line 3 :col 13)
+                   (:id "print" :name "print" :kind "external" :file :null
+                        :external t)))
+        :edges ,(funcall
+                 keep
+                 `((:caller_id ,entry :callee_id "print" :file "app.py"
+                               :line ,(+ 5 shift) :col 5 :confidence "external")
+                   (:caller_id ,entry :callee_id ,leaf :file "app.py"
+                               :line ,(+ 5 shift) :col 11 :confidence "exact")
+                   (:caller_id ,entry :callee_id ,leaf :file "app.py"
+                               :line ,(+ 6 shift) :col 12 :confidence "exact")
+                   (:caller_id ,leaf :callee_id "helper" :file "app.py"
+                               :line ,(+ 2 shift) :col 12 :confidence "heuristic")))
+        :entry_points [,entry])))))
+
+(defmacro viz-tests--with-project (dir &rest body)
+  "Run BODY with DIR bound to a small project that a fake viz binary scans.
+`viz-tests--graph' describes its graph."
+  (declare (indent 1))
+  `(viz-tests--with-dir ,dir
+     (viz-tests--write (expand-file-name "app.py" ,dir)
+                       "def leaf():\n    return helper()\n\n"
+                       "def entry():\n    print(leaf())\n    return leaf()\n\n"
+                       "entry()\n")
+     (viz-tests--write (expand-file-name "lib/util.zz" ,dir)
+                       "# utils\nx = 1\nééé = 2; helper = lambda: 0\n")
+     (let ((viz-bin (viz-tests--script ,dir (concat "cat " (viz-tests--graph ,dir)))))
+       (unwind-protect (progn ,@body)
+         (viz-quit)
+         (delete-other-windows)
+         (dolist (buffer (buffer-list))
+           (when (buffer-file-name buffer)
+             (kill-buffer buffer)))))))
+
+(defun viz-tests--open (command &rest args)
+  "Call COMMAND with ARGS and wait for the tree that it opens."
+  (viz-quit)
+  (apply command args)
+  (should (viz-tests--wait (lambda () (get-buffer "*viz*")))))
+
+(defun viz-tests--keys (keys)
+  "Type KEYS as a user does."
+  (execute-kbd-macro (kbd keys)))
+
+(defun viz-tests--tree ()
+  "Return the header line and the lines of the tree buffer."
+  (with-current-buffer "*viz*"
+    (cons header-line-format
+          (split-string (buffer-substring-no-properties (point-min) (point-max))
+                        "\n"))))
+
+(defun viz-tests--preview ()
+  "Return the header line of the preview and the line that it points at."
+  (let ((window (get-buffer-window "*viz-preview*")))
+    (with-current-buffer "*viz-preview*"
+      (save-excursion
+        (goto-char (window-point window))
+        (list header-line-format
+              (buffer-substring-no-properties (pos-bol) (pos-eol))
+              (and (overlays-at (point)) t))))))
+
+(ert-deftest viz-tree-buffer-keys ()
+  (viz-tests--with-project dir
+    (viz-tests--open #'viz dir)
+    ;; The tree is on the left, the source of its first row on the right.
+    (should (equal (mapcar (lambda (window) (buffer-name (window-buffer window)))
+                           (window-list nil nil (frame-first-window)))
+                   '("*viz*" "*viz-preview*")))
+    (should (eq (window-buffer) (get-buffer "*viz*")))
+    (should (equal (viz-tests--tree)
+                   '(" viz [Outgoing] (2)" "▾ entry  app.py:4" "  ▸ leaf ×2  app.py:1")))
+    (should (equal (viz-tests--preview) '(" app.py:4" "def entry():" t)))
+    ;; Expand, and the preview follows point into another file.
+    (viz-tests--keys "j l j")
+    (should (equal (viz-tests--tree)
+                   '(" viz [Outgoing] (3)" "▾ entry  app.py:4" "  ▾ leaf ×2  app.py:1"
+                     "    • helper ~  lib/util.zz:3")))
+    (should (equal (viz-tests--preview)
+                   '(" lib/util.zz:3" "ééé = 2; helper = lambda: 0" t)))
+    ;; Each file gets its own major mode, or none.
+    (should (eq (buffer-local-value 'major-mode (get-buffer "*viz-preview*"))
+                'fundamental-mode))
+    ;; On a row that is not expanded, h goes to the row above it in the tree.
+    (viz-tests--keys "h")
+    (should (equal (viz-tests--preview) '(" app.py:1" "def leaf():" t)))
+    (should-not (eq (buffer-local-value 'major-mode (get-buffer "*viz-preview*"))
+                    'fundamental-mode))
+    (viz-tests--keys "h")
+    (should (equal (length (viz-tests--tree)) 3))
+    (viz-tests--keys "TAB z c z o k z c")
+    (should (equal (viz-tests--tree) '(" viz [Outgoing] (1)" "▸ entry  app.py:4")))
+    ;; External calls show the place of the call.
+    ;; A row that is shown again is expanded as it was.
+    (viz-tests--keys "l e j")
+    (should (equal (viz-tests--tree)
+                   '(" viz [Outgoing] [ext] (4)" "▾ entry  app.py:4" "  • print [ext]"
+                     "  ▾ leaf ×2  app.py:1" "    • helper ~  lib/util.zz:3")))
+    (should (equal (viz-tests--preview)
+                   '(" app.py:5 (call site -> print)" "    print(leaf())" t)))
+    ;; Callers.
+    (viz-tests--keys "i")
+    (should (equal (viz-tests--tree) '(" viz [Incoming] [ext] (1)" "• entry  app.py:4")))
+    (viz-tests--keys "o e")
+    ;; The filter.
+    (viz-tests--keys "/ H E L P RET")
+    (should (equal (viz-tests--tree)
+                   '(" viz [Outgoing] [/HELP] (1)" "• helper  lib/util.zz:3")))
+    (viz-tests--keys "/ C-a C-k 1 0 0 % RET")
+    (should (equal (viz-tests--tree)
+                   '(" viz [Outgoing] [/100%%] (0)"
+                     "  (no matches for '100%', press C-l to clear)")))
+    (should (equal (viz-tests--preview) '(" Preview" "No symbols match filter: 100%" nil)))
+    (viz-tests--keys "/ C-a C-k n o p e RET")
+    (should (equal (viz-tests--preview) '(" Preview" "No symbols match filter: nope" nil)))
+    ;; An external function that the filter found has no call to show.
+    (viz-tests--keys "e / C-a C-k p r i n t RET RET")
+    (should (equal (viz-tests--tree) '(" viz [Outgoing] [ext] [/print] (1)" "• print [ext]")))
+    (should (equal (viz-tests--preview) '(" External" "External symbol: print" nil)))
+    (viz-tests--keys "e C-l")
+    (should (equal (car (viz-tests--tree)) " viz [Outgoing] (2)"))
+    ;; A file that is gone.
+    (delete-file (expand-file-name "lib/util.zz" dir))
+    (viz-tests--keys "j l j")
+    (should (equal (viz-tests--preview)
+                   (list " lib/util.zz"
+                         (concat "File not found: " (expand-file-name "lib/util.zz" dir))
+                         nil)))
+    (viz-tests--keys "RET")
+    (should (get-buffer "*viz*"))
+    ;; A link to a file that is too large to show.
+    (viz-tests--write (expand-file-name "big" dir) (make-string (* 3 1024 1024) ?x))
+    (make-symbolic-link (expand-file-name "big" dir) (expand-file-name "lib/util.zz" dir))
+    (viz-tests--keys "k j")
+    (should (equal (viz-tests--preview)
+                   '(" lib/util.zz" "File too large to preview (3145728 bytes)" nil)))
+    ;; q also closes the tree from the preview window.
+    (viz-tests--keys "C-x o q")
+    (should-not (get-buffer "*viz*"))))
+
+(ert-deftest viz-jump-and-quit-put-the-windows-back ()
+  (viz-tests--with-project dir
+    (let ((app (find-file (expand-file-name "app.py" dir)))
+          (other (get-buffer-create "*viz-tests-other*")))
+      (set-window-buffer (split-window) other)
+      (goto-char (point-min))
+      (forward-line 4)
+      (viz-tests--open #'viz dir)
+      (should (equal (length (window-list)) 2))
+      (viz-tests--keys "q")
+      (should-not (get-buffer "*viz*"))
+      (should-not (get-buffer "*viz-preview*"))
+      (should (equal (mapcar #'window-buffer (window-list)) (list app other)))
+      (should (equal (line-number-at-pos) 5))
+      ;; A second tree replaces the first, and the windows of before both
+      ;; come back, also when only the preview is left on the frame.
+      (viz-tests--open #'viz dir)
+      (let ((first (get-buffer "*viz*")))
+        (viz dir)
+        (should (viz-tests--wait (lambda () (not (eq first (get-buffer "*viz*")))))))
+      (viz-tests--keys "C-x o C-x 1 q")
+      (should (equal (mapcar #'window-buffer (window-list)) (list app other)))
+      ;; Enter goes to the definition, at its byte column.
+      (viz-tests--open #'viz dir)
+      (viz-tests--keys "j l j RET")
+      (should (equal (mapcar (lambda (window) (buffer-name (window-buffer window)))
+                             (window-list))
+                     '("util.zz" "*viz-tests-other*")))
+      (should (equal (list (line-number-at-pos) (current-column)) '(3 9)))
+      (should-not (get-buffer "*viz*"))
+      ;; And the place it came from is one step back.
+      (xref-go-back)
+      (should (equal (list (current-buffer) (line-number-at-pos)) (list app 5)))
+      ;; For an external function, Enter goes to the call of it.
+      (viz-tests--open #'viz dir)
+      (viz-tests--keys "e j RET")
+      (should (equal (list (current-buffer) (line-number-at-pos) (current-column))
+                     (list app 5 4)))
+      (kill-buffer other))))
+
+(ert-deftest viz-cursor-starts-at-the-function-at-point ()
+  (viz-tests--with-project dir
+    (find-file (expand-file-name "app.py" dir))
+    (goto-char (point-min))
+    (forward-line 1)
+    (viz-tests--open #'viz-cursor)
+    (should (equal (viz-tests--tree)
+                   '(" viz [Outgoing] (2)" "▾ leaf  app.py:1"
+                     "  • helper ~  lib/util.zz:3")))
+    ;; Outside of every function, the tree starts at the entry points.
+    (viz-tests--keys "q")
+    (goto-char (point-max))
+    (ert-with-message-capture messages
+      (viz-tests--open #'viz-cursor)
+      (should (string-search "viz: no function at point; showing the entry points"
+                             messages)))
+    (should (equal (cadr (viz-tests--tree)) "▾ entry  app.py:4"))))
+
+(ert-deftest viz-opens-from-a-dedicated-side-window ()
+  (viz-tests--with-project dir
+    (let* ((side (get-buffer-create "*viz-tests-side*"))
+           (window (display-buffer-in-side-window
+                    side '((side . left) (window-width . 45)))))
+      (with-current-buffer side
+        (setq-local window-size-fixed 'width))
+      (set-window-dedicated-p window t)
+      (select-window window)
+      (viz-tests--open #'viz dir)
+      (should (equal (mapcar (lambda (window) (buffer-name (window-buffer window)))
+                             (window-list nil nil (frame-first-window)))
+                     '("*viz*" "*viz-preview*")))
+      (viz-tests--keys "q")
+      (should (eq (window-buffer) side))
+      (should (window-dedicated-p))
+      (should (equal (length (window-list)) 2))
+      (kill-buffer side))))
+
+(ert-deftest viz-waits-for-the-minibuffer-and-for-the-last-command ()
+  (viz-tests--with-project dir
+    (find-file (expand-file-name "app.py" dir))
+    ;; A scan that ends while the user types in the minibuffer shows its
+    ;; tree afterwards.
+    (viz dir)
+    (let (shown)
+      (minibuffer-with-setup-hook
+          (lambda ()
+            (setq shown (viz-tests--wait (lambda () (get-buffer "*viz*")) 0.4)))
+        (let ((executing-kbd-macro [return]))
+          (read-string "A question: ")))
+      (should-not shown))
+    (should (viz-tests--wait (lambda () (get-buffer "*viz*"))))
+    (viz-tests--keys "q")
+    ;; Of two commands in a row, the second one wins.
+    (viz dir)
+    (viz-tests--open #'viz-cursor)
+    (should (equal (cadr (viz-tests--tree)) "▾ leaf  app.py:1"))
+    (should-not (viz-tests--leftovers))))
+
+(ert-deftest viz-keys-in-evil-normal-state ()
+  (skip-unless (require 'evil nil t))
+  (viz-tests--with-project dir
+    (unwind-protect
+        (progn
+          (evil-mode 1)
+          (viz-tests--open #'viz dir)
+          (should (eq (buffer-local-value 'evil-state (get-buffer "*viz*")) 'normal))
+          (viz-tests--keys "j l j")
+          (should (equal (cadr (viz-tests--preview)) "ééé = 2; helper = lambda: 0"))
+          (viz-tests--keys "h h e")
+          (should (equal (viz-tests--tree)
+                         '(" viz [Outgoing] [ext] (3)" "▾ entry  app.py:4"
+                           "  • print [ext]" "  ▸ leaf ×2  app.py:1")))
+          (viz-tests--keys "i o / l e a f RET")
+          (should (equal (car (viz-tests--tree)) " viz [Outgoing] [ext] [/leaf] (1)"))
+          (viz-tests--keys "C-l g g z c")
+          (should (equal (viz-tests--tree)
+                         '(" viz [Outgoing] [ext] (1)" "▸ entry  app.py:4")))
+          (viz-tests--keys "q")
+          (should-not (get-buffer "*viz*"))
+          (viz-tests--open #'viz dir)
+          (viz-tests--keys "<escape>")
+          (should-not (get-buffer "*viz*"))
+          ;; And from the preview window.
+          (viz-tests--open #'viz dir)
+          (viz-tests--keys "C-w l q")
+          (should-not (get-buffer "*viz*"))
+          (viz-tests--open #'viz dir)
+          (viz-tests--keys "j C-w l <escape>")
+          (should-not (get-buffer "*viz*")))
+      (evil-mode -1))))
+
+(ert-deftest viz-cursor-on-a-real-project ()
+  (skip-unless viz-tests--built)
+  (viz-tests--with-dir dir
+    (let ((viz-bin viz-tests--built)
+          (viz-cache nil))
+      (make-directory (expand-file-name ".git" dir))
+      (find-file (viz-tests--write (expand-file-name "app.lua" dir)
+                                   "local function leaf()\n  return 1\nend\n"
+                                   "local function entry()\n  return leaf()\nend\n"
+                                   "entry()\n"))
+      (unwind-protect
+          (progn
+            (goto-char (point-min))
+            (forward-line 4)
+            (viz-tests--open #'viz-cursor)
+            (should (equal (viz-tests--tree)
+                           '(" viz [Outgoing] (2)" "▾ entry  app.lua:4"
+                             "  • leaf  app.lua:1"))))
+        (viz-quit)
+        (kill-buffer "app.lua")))))
 
 (provide 'viz-tests)
 ;;; viz-tests.el ends here
