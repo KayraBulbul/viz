@@ -68,6 +68,9 @@ The preview takes the rest."
 (defvar-local viz--file nil
   "The file whose text is in the preview.")
 
+(defvar-local viz--line-map nil
+  "The `viz-cli-line-map' of the file in the preview.")
+
 (defvar-local viz--refreshing nil
   "Non-nil while a scan runs that will refresh this tree.")
 
@@ -201,19 +204,32 @@ SUFFIX is added to the header line."
          (overlay viz--overlay)
          (window (get-buffer-window viz--preview))
          (load (not (equal path viz--file)))
-         (size (file-attribute-size (file-attributes (file-truename path)))))
+         ;; Unsaved text is what the user will see after a jump.
+         (visiting (find-buffer-visiting path))
+         (unsaved (and visiting (buffer-modified-p visiting) visiting))
+         (size (if unsaved
+                   (buffer-size unsaved)
+                 (file-attribute-size (file-attributes (file-truename path))))))
     (cond
-     ((not (file-regular-p path))
+     ((not (or unsaved (file-regular-p path)))
       (viz--preview-text file (format "File not found: %s" path)))
      ((> size viz--max-preview)
       (viz--preview-text file (format "File too large to preview (%d bytes)" size)))
      (t
-      (setq viz--file path)
+      (when load
+        (setq viz--file path
+              viz--line-map (viz-cli-line-map unsaved)))
+      (setq line (car (funcall viz--line-map line t)))
       (with-current-buffer viz--preview
         (when load
           (with-silent-modifications
             (erase-buffer)
-            (insert-file-contents path))
+            (if unsaved
+                (insert (with-current-buffer unsaved
+                          (save-restriction
+                            (widen)
+                            (buffer-substring-no-properties (point-min) (point-max)))))
+              (insert-file-contents path)))
           ;; The mode colors the text.  Its hooks stay out: they start
           ;; language servers and checkers.
           (with-demoted-errors "viz: %S"
@@ -325,7 +341,7 @@ For an external function, go to the call of it."
            (set-buffer (window-buffer))
            (xref-push-marker-stack)
            (find-file path)
-           (viz--goto line col)
+           (viz--goto (car (funcall (viz-cli-line-map (current-buffer)) line t)) col)
            (recenter)))))))
 
 (defun viz-quit ()
@@ -460,6 +476,14 @@ Start from the function at point when AT-POINT is non-nil."
                (1+ (- (position-bytes (point)) (position-bytes (pos-bol))))))
         (root (or root (viz-cli-root)))
         notes scan)
+    (when at-point
+      ;; The scan reads the saved file.
+      (pcase-let ((`(,saved . ,exact)
+                   (funcall (viz-cli-line-map (current-buffer)) line)))
+        (setq line saved)
+        (unless exact
+          (push "viz: point is on unsaved changes; using the nearest saved line"
+                notes))))
     (viz--cancel)
     (message "viz: scanning %s..." (abbreviate-file-name root))
     (cl-labels

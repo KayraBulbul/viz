@@ -131,6 +131,82 @@ Symbolic links in both are followed first."
          (> (length path) (length root))
          (substring path (length root)))))
 
+;;; Unsaved edits
+
+(defun viz-cli-line-map (buffer)
+  "Return a function that translates lines between BUFFER and its saved file.
+The scan read the saved file.  Called with a line of BUFFER, the
+function returns (LINE . EXACT) for the file; with a second argument
+that is non-nil, it takes a line of the file and returns that of BUFFER.
+
+The lines above the first unsaved edit and below the last one translate
+exactly, and all between them count as one edit.  A line among the edits
+gives the line at the same place in the other text, or the line above
+the edit when the other text has nothing there, and EXACT is nil unless
+both texts have as many lines there.  Without unsaved edits, or when
+BUFFER is nil, every line is its own translation."
+  (let ((file (and buffer (buffer-file-name buffer)))
+        above below buffer-lines file-lines)
+    (when (and file (buffer-modified-p buffer)
+               (file-regular-p file) (file-readable-p file))
+      (with-temp-buffer
+        (let ((saved (current-buffer))
+              (case-fold-search nil)
+              ;; A last line counts as a line with or without its newline,
+              ;; and a text without any character is one empty line.
+              (end-in-newline (lambda ()
+                                (goto-char (point-max))
+                                (when (or (bobp) (not (bolp))) (insert "\n"))
+                                (count-lines (point-min) (point-max)))))
+          (insert-file-contents file)
+          (setq file-lines (funcall end-in-newline))
+          (with-temp-buffer
+            (insert (with-current-buffer buffer
+                      (save-restriction
+                        (widen)
+                        (buffer-substring-no-properties (point-min) (point-max)))))
+            (setq buffer-lines (funcall end-in-newline))
+            (when-let* ((size (buffer-size))
+                        (saved-size (buffer-size saved))
+                        (same (abs (compare-buffer-substrings nil nil nil saved nil nil)))
+                        ((not (zerop same)))
+                        ;; The whole lines that both texts start with, in
+                        ;; characters, and the characters that both end
+                        ;; with, found by halving.
+                        (head (progn (goto-char same)
+                                     (1- (pos-bol))))
+                        (tail (let ((low 0)
+                                    (high (- (min size saved-size) head)))
+                                (while (< low high)
+                                  (let ((mid (/ (+ low high 1) 2)))
+                                    (if (zerop (compare-buffer-substrings
+                                                nil (- size mid -1) (1+ size)
+                                                saved (- saved-size mid -1)
+                                                (1+ saved-size)))
+                                        (setq low mid)
+                                      (setq high (1- mid)))))
+                                low)))
+              (setq above (1- (line-number-at-pos)))
+              ;; Of that end, the lines that start in it in both texts.
+              (goto-char (- (point-max) tail))
+              (setq below (- (count-lines (point) (point-max))
+                             (if (and (bolp)
+                                      (with-current-buffer saved
+                                        (goto-char (- (point-max) tail))
+                                        (bolp)))
+                                 0 1))))))))
+    (lambda (line &optional to-buffer)
+      (if (not above)
+          (cons line t)
+        (let* ((from (if to-buffer file-lines buffer-lines))
+               (to (if to-buffer buffer-lines file-lines))
+               (edited (- to above below)))
+          (cond ((<= line above) (cons line t))
+                ;; Below the edits, and so is a line after the last one.
+                ((> line (- from below)) (cons (+ line (- to from)) t))
+                (t (cons (max 1 (+ above (min (- line above) edited)))
+                         (= edited (- from above below))))))))))
+
 ;;; Index
 
 (defun viz-cli-edges (index node mode &optional unsorted)

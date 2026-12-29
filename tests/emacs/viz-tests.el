@@ -792,6 +792,103 @@ scan.  WITHOUT is the name of a function to leave out."
           (should-not (get-buffer "*viz*")))
       (evil-mode -1))))
 
+;;; Unsaved edits
+
+(ert-deftest viz-line-map-translates-through-unsaved-edits ()
+  (viz-tests--with-dir dir
+    (let ((file (expand-file-name "f.txt" dir)))
+      (pcase-dolist
+          (`(,saved ,unsaved ,to-file ,to-buffer)
+           ;; The saved text, the unsaved one, and what each line of the
+           ;; unsaved text and each line of the file translate to.
+           '(("a\nb\nc\n" "a\nB\nc\n"   ; changed in place
+              ((1 . t) (2 . t) (3 . t)) ((1 . t) (2 . t) (3 . t)))
+             ("a\nb\nc\n" "X\nY\na\nb\nc\n" ; lines added at the top
+              ((1) (1) (1 . t) (2 . t) (3 . t)) ((3 . t) (4 . t) (5 . t)))
+             ("a\nb\nc\nd\n" "a\nd\n"     ; lines removed
+              ((1 . t) (4 . t)) ((1 . t) (1) (1) (2 . t)))
+             ("x\n}\ny\n" "x\n}\n}\ny\n"  ; a line added next to its twin
+              ((1 . t) (2 . t) (2) (3 . t)) ((1 . t) (2 . t) (4 . t)))
+             ("alpha\nbeta\nALPHA\n" "ALPHA\n" ; lines that differ in case only
+              ((3 . t)) ((1) (1) (1 . t)))
+             ("é\nb\n" "x\né\nb\n"
+              ((1) (1 . t) (2 . t)) ((2 . t) (3 . t)))
+             ;; A line after the last one, where point is after a last newline.
+             ("a\nb\n" "a\nb\n" ((1 . t) (2 . t) (3 . t)) ((1 . t) (2 . t) (3 . t)))
+             ("a\nb\n" "a\nB\n" ((1 . t) (2 . t) (3 . t)) ((1 . t) (2 . t) (3 . t)))
+             ("a\nb\n" "X\na\nb\n" ((1) (1 . t) (2 . t) (3 . t)) ((2 . t) (3 . t) (4 . t)))
+             ;; The last line with and without its newline.
+             ("a\nb" "a\nb\n" ((1 . t) (2 . t) (3 . t)) ((1 . t) (2 . t) (3 . t)))
+             ("a\nb\n" "a\nb" ((1 . t) (2 . t)) ((1 . t) (2 . t)))
+             ("a\nb\n" "a\nb\nc" ((1 . t) (2 . t) (2)) ((1 . t) (2 . t)))
+             ("a\nb\nc" "a\nb\n" ((1 . t) (2 . t)) ((1 . t) (2 . t) (2)))
+             ("a\nb\n" "X\na\nb" ((1) (1 . t) (2 . t)) ((2 . t) (3 . t)))
+             ("a\nb\nc\nd\n" "" ((1)) ((1) (1) (1) (1)))))
+        (viz-tests--write file saved)
+        (with-current-buffer (find-file-noselect file)
+          (unwind-protect
+              (progn
+                (erase-buffer)
+                (insert unsaved)
+                (let ((map (viz-cli-line-map (current-buffer))))
+                  (should (equal (list saved unsaved
+                                       (mapcar map (number-sequence 1 (length to-file)))
+                                       (mapcar (lambda (line) (funcall map line t))
+                                               (number-sequence 1 (length to-buffer))))
+                                 (list saved unsaved to-file to-buffer)))))
+            (set-buffer-modified-p nil)
+            (kill-buffer)))))))
+
+(ert-deftest viz-follows-unsaved-edits ()
+  "The scan reads the saved file; point, the preview and a jump use the buffer."
+  (viz-tests--with-project dir
+    (let ((root-at
+           (lambda (line &optional narrow)
+             "The first row of `viz-cursor' on LINE, and what it warns about.
+With NARROW, the buffer shows nothing but that line."
+             (widen)
+             (goto-char (point-min))
+             (forward-line (1- line))
+             (when narrow
+               (narrow-to-region (pos-bol) (pos-eol)))
+             (ert-with-message-capture messages
+               (viz-tests--open #'viz-cursor)
+               (prog1 (list (cadr (viz-tests--tree))
+                            (and (string-search "unsaved changes" messages) 'unsaved)
+                            (and (string-search "no function" messages) 'none))
+                 (viz-tests--keys "q")
+                 ;; Point is where it was.
+                 (should (equal (list (buffer-name (window-buffer))
+                                      (line-number-at-pos nil t))
+                                (list "app.py" line))))))))
+      (find-file (expand-file-name "app.py" dir))
+      ;; Two lines on top: every function is two lines lower than the scan says.
+      (insert "# one\n# two\n")
+      (should (equal (funcall root-at 3) '("▾ leaf  app.py:1" nil nil)))
+      (should (equal (funcall root-at 4 t) '("▾ leaf  app.py:1" nil nil)))
+      (should (equal (funcall root-at 6) '("▾ entry  app.py:4" nil nil)))
+      (should (equal (funcall root-at 1) '("▾ leaf  app.py:1" unsaved nil)))
+      ;; The preview shows the unsaved text, and Enter goes to it.
+      (narrow-to-region (point-min) (pos-eol))
+      (viz-tests--open #'viz dir)
+      (viz-tests--keys "j")
+      (should (equal (viz-tests--preview) '(" app.py:3" "def leaf():" t)))
+      (viz-tests--keys "RET")
+      (should (equal (list (buffer-name) (line-number-at-pos)) '("app.py" 3)))
+      ;; A line added inside a function: the lines below it still translate,
+      ;; and the new line itself goes to the saved line above it.
+      (revert-buffer t t)
+      (goto-char (point-min))
+      (forward-line 2)
+      (insert "    x = 1\n")
+      (should (equal (funcall root-at 7) '("▾ entry  app.py:4" nil nil)))
+      (should (equal (funcall root-at 3) '("▾ leaf  app.py:1" unsaved nil)))
+      ;; A function that was removed above: the ones below are found.
+      (revert-buffer t t)
+      (delete-region (point-min) (progn (goto-char (point-min)) (forward-line 3) (point)))
+      (should (equal (funcall root-at 1) '("▾ entry  app.py:4" nil nil)))
+      (set-buffer-modified-p nil))))
+
 ;;; Refresh
 
 (defun viz-tests--refresh ()
