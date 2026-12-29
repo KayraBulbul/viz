@@ -13,6 +13,7 @@
 (require 'viz-cli)
 (require 'viz-tree)
 (require 'viz)
+(require 'viz-eglot)
 
 (defconst viz-tests--repo
   (file-truename
@@ -637,10 +638,14 @@ scan.  WITHOUT is the name of a function to leave out."
     (viz-tests--keys "/ C-a C-k n o p e RET")
     (should (equal (viz-tests--preview) '(" Preview" "No symbols match filter: nope" nil)))
     ;; An external function that the filter found has no call to show.
-    (viz-tests--keys "e / C-a C-k p r i n t RET RET")
+    (viz-tests--keys "/ C-a C-k p r i n t RET")
+    (should (equal (viz-tests--preview) '(" Preview" "No symbols match filter: print" nil)))
+    (viz-tests--keys "e RET")
     (should (equal (viz-tests--tree) '(" viz [Outgoing] [ext] [/print] (1)" "• print [ext]")))
     (should (equal (viz-tests--preview) '(" External" "External symbol: print" nil)))
-    (viz-tests--keys "e C-l")
+    (viz-tests--keys "e")
+    (should (equal (viz-tests--preview) '(" Preview" "No symbols match filter: print" nil)))
+    (viz-tests--keys "C-l")
     (should (equal (car (viz-tests--tree)) " viz [Outgoing] (2)"))
     ;; A file that is gone.
     (delete-file (expand-file-name "lib/util.zz" dir))
@@ -1028,6 +1033,309 @@ With NARROW, the buffer shows nothing but that line."
                              "  • leaf  app.lua:2"))))
         (viz-quit)
         (kill-buffer "app.lua")))))
+
+;;; Language server
+
+(defun viz-tests--item (dir name kind line col end-line &optional file detail)
+  "Return the call hierarchy item of NAME, a symbol of KIND, as a server gives it.
+Its name is at LINE and COL, both from 0, of FILE, by default app.py of
+DIR, and it ends on END-LINE."
+  `(:name ,name :kind ,kind
+    :uri ,(eglot-path-to-uri (expand-file-name (or file "app.py") dir))
+    ,@(and detail `(:detail ,detail))
+    :range (:start (:line ,line :character 0) :end (:line ,end-line :character 0))
+    :selectionRange (:start (:line ,line :character ,col)
+                     :end (:line ,line :character ,(+ col (length name))))))
+
+(defun viz-tests--site (line col length)
+  "Return the LSP range of LENGTH characters at LINE and COL, both from 0."
+  `(:start (:line ,line :character ,col) :end (:line ,line :character ,(+ col length))))
+
+(defmacro viz-tests--with-server (dir &rest body)
+  "Run BODY in app.py of a project in DIR that a fake language server knows.
+The scan knows that entry may call leaf and the external print, that
+leaf may call helper, that other calls leaf and that logs calls two
+external functions.  The server knows that entry calls leaf twice,
+missed, which the scan did not see, the class Svc and print of a
+library.  Some of its answers are not well formed."
+  (declare (indent 1))
+  `(viz-tests--with-dir ,dir
+     (let* ((app (viz-tests--write
+                  (expand-file-name "app.py" ,dir)
+                  "def leaf():\n    return helper()\n\n"
+                  "def entry():\n    print(leaf())\n"
+                  "    return leaf() or missed() or Svc()\n\n"
+                  "class Svc:\n    def __init__(self):\n        pass\n\n"
+                  "def missed():\n    return Svc()\n\n"
+                  "def other():\n    return leaf() or missed()\n\n"
+                  "def logs():\n    log(dyn.process())\n"))
+            (sibling (viz-tests--write (expand-file-name "b.py" ,dir)
+                                       (make-string 20 ?\n) "def sib():\n    leaf()\n"))
+            (entry (viz-tests--item ,dir "entry" 12 3 4 5))
+            (leaf (viz-tests--item ,dir "leaf" 12 0 4 1))
+            (uses (vector (viz-tests--site 4 10 4) (viz-tests--site 5 11 4)))
+            (replies
+             (viz-tests--write
+              (expand-file-name "replies.json" ,dir)
+              (json-serialize
+               `((prepare:3:4 . [,entry])
+                 (prepare:0:4 . [,leaf])
+                 (prepare:11:4 . [,(viz-tests--item ,dir "missed" 12 11 4 12)])
+                 (outgoingCalls:missed
+                  . [(:to ,leaf :fromRanges [,(viz-tests--site 12 11 4)])])
+                 (incomingCalls:__init__ . "silent")
+                 (prepare:8:8 . [,(viz-tests--item ,dir "__init__" 9 8 8 9)])
+                 ;; An item without a range, and a range that is none.
+                 (prepare:14:4 . [(:name "other" :kind 2)
+                                  ,(viz-tests--item ,dir "other" 12 14 4 15)])
+                 (outgoingCalls:other
+                  . [(:to ,leaf :fromRanges [,(viz-tests--site 15 11 4) "bad"])
+                     (:to ,(viz-tests--item ,dir "missed" 12 11 4 12)
+                          :fromRanges [,(viz-tests--site 15 21 6)])])
+                 ;; A range over a whole call with another call in it.
+                 (prepare:17:4 . [,(viz-tests--item ,dir "logs" 12 17 4 18)])
+                 (outgoingCalls:logs
+                  . [(:to ,(viz-tests--item ,dir "log" 12 9 4 9
+                                            "/usr/lib/python3/logging.pyi" "logging")
+                          :fromRanges [,(viz-tests--site 18 4 18)])])
+                 ;; A file that no buffer visits.
+                 (prepare:20:4 . [,(viz-tests--item ,dir "sib" 12 20 4 21 sibling)])
+                 (outgoingCalls:sib
+                  . [(:to ,leaf :fromRanges [,(viz-tests--site 21 4 4)])])
+                 (outgoingCalls:__init__
+                  . [(:to ,leaf :fromRanges [,(viz-tests--site 9 8 4)])])
+                 (outgoingCalls:entry
+                  . [(:to ,leaf :fromRanges ,uses)
+                     (:to ,(viz-tests--item ,dir "missed" 12 11 4 12)
+                          :fromRanges [,(viz-tests--site 5 21 6)])
+                     ;; A class with the range of its name alone, as some
+                     ;; servers give it.
+                     (:to ,(let ((class (viz-tests--item ,dir "Svc" 5 7 6 7)))
+                             (plist-put class :range (plist-get class :selectionRange)))
+                          :fromRanges [,(viz-tests--site 5 33 3)])
+                     (:to ,(viz-tests--item ,dir "print" 12 40 4 40
+                                            "/usr/lib/python3/builtins.pyi" "builtins")
+                          :fromRanges [,(viz-tests--site 4 4 5)])])
+                 (incomingCalls:leaf
+                  . [(:from ,entry :fromRanges ,uses)
+                     ;; A caller outside of the project.
+                     (:from ,(viz-tests--item ,dir "ext_caller" 12 11 4 12
+                                              "/outside/proj/test.py")
+                            :fromRanges [,(viz-tests--site 12 4 2)])])))))
+            (graph
+             (viz-tests--write
+              (expand-file-name "graph.json" ,dir)
+              (json-serialize
+               `(:version 1 :root ,,dir
+                 :nodes [(:id "entry" :name "entry" :file "app.py" :line 4 :end_line 6 :col 5)
+                         (:id "leaf" :name "leaf" :file "app.py" :line 1 :end_line 2 :col 5)
+                         (:id "init" :name "__init__" :qualified_name "Svc.__init__"
+                              :kind "method" :file "app.py" :line 9 :end_line 10 :col 9)
+                         (:id "helper" :name "helper" :file "lib/util.zz" :line 3 :col 13)
+                         (:id "other" :name "other" :file "app.py" :line 15 :end_line 16
+                              :col 5)
+                         (:id "sib" :name "sib" :file "b.py" :line 21 :end_line 22 :col 5)
+                         (:id "ghost" :name "ghost" :file "gone.py" :line 1 :col 5)
+                         (:id "logs" :name "logs" :file "app.py" :line 18 :end_line 19
+                              :col 5)
+                         (:id "log" :name "log" :kind "external" :file :null :external t)
+                         (:id "process" :name "process" :kind "external" :file :null
+                              :external t)
+                         (:id "print" :name "print" :kind "external" :file :null
+                              :external t)]
+                 :edges [(:caller_id "entry" :callee_id "print" :file "app.py" :line 5
+                                     :col 5 :confidence "external")
+                         (:caller_id "entry" :callee_id "leaf" :file "app.py" :line 5
+                                     :col 11 :confidence "heuristic")
+                         (:caller_id "leaf" :callee_id "helper" :file "app.py" :line 2
+                                     :col 12 :confidence "heuristic")
+                         (:caller_id "other" :callee_id "leaf" :file "app.py" :line 16
+                                     :col 12 :confidence "exact")
+                         (:caller_id "logs" :callee_id "log" :file "app.py" :line 19
+                                     :col 5 :confidence "external")
+                         (:caller_id "logs" :callee_id "process" :file "app.py" :line 19
+                                     :col 13 :confidence "external")]
+                 :entry_points ["entry"]))))
+            (viz-bin (viz-tests--script ,dir (concat "cat " graph)))
+            (viz-lsp-timeout 0.3)
+            (eglot-server-programs
+             `((python-mode . ("python3" ,(expand-file-name "tests/emacs/fake-lsp.py"
+                                                            viz-tests--repo)
+                               ,replies))))
+            (eglot-sync-connect t))
+       (find-file app)
+       (call-interactively #'eglot)
+       (unwind-protect (progn ,@body)
+         (viz-quit)
+         (with-current-buffer (get-file-buffer app)
+           (set-buffer-modified-p nil)
+           (when (eglot-current-server)
+             (eglot-shutdown (eglot-current-server) nil 2))
+           (kill-buffer))))))
+
+(defun viz-tests--server-calls (index id mode)
+  "Return what `viz-eglot-calls' gives for the node ID of INDEX and MODE.
+Each edge shows as (LINE COL NAME FROM-SERVER), with the qualified name
+of the function at its other end."
+  (let (result)
+    (viz-eglot-calls index (gethash id (viz-index-nodes index)) mode
+                     (lambda (edges) (setq result (list edges))))
+    (should (viz-tests--wait (lambda () result) 5))
+    (mapcar (lambda (edge)
+              (list (viz-edge-line edge) (viz-edge-col edge)
+                    (viz-node-qname (if (eq mode 'incoming)
+                                        (viz-edge-caller edge)
+                                      (viz-edge-callee edge)))
+                    (viz-edge-lsp edge)))
+            (car result))))
+
+(ert-deftest viz-eglot-merges-the-calls-of-the-server ()
+  (skip-unless (executable-find "python3"))
+  (viz-tests--with-server dir
+    (let ((index (cadr (viz-tests--scan dir))))
+      ;; The server's calls come in place of the scan's guesses: print is
+      ;; the one of the library, the class is its constructor, and the
+      ;; function that the scan missed has a node now.
+      (should (equal (viz-tests--server-calls index "entry" 'outgoing)
+                     '((5 5 "builtins::print" t) (5 11 "leaf" t) (6 12 "leaf" t)
+                       (6 22 "missed" t) (6 34 "Svc.__init__" t))))
+      ;; A caller outside of the project is an external node, and the caller
+      ;; that only the scan knows stays.
+      (should (equal (viz-tests--server-calls index "leaf" 'incoming)
+                     '((13 5 "test::ext_caller" t) (5 11 "entry" t) (6 12 "entry" t)
+                       (16 12 "other" nil))))
+      ;; A call with a range of a wrong shape is left out, and so the scan's
+      ;; edge to that function stays.
+      (should (equal (viz-tests--server-calls index "other" 'outgoing)
+                     '((16 12 "leaf" nil) (16 22 "missed" t))))
+      ;; The server's call replaces the scan's guess at the same call, and
+      ;; not the guess at another call inside its range.
+      (should (equal (viz-tests--server-calls index "logs" 'outgoing)
+                     '((19 5 "logging::log" t) (19 13 "process" nil))))
+      ;; A file that no buffer visits is asked about through the server of
+      ;; a buffer of the same kind of file.
+      (should (equal (viz-tests--server-calls index "sib" 'outgoing)
+                     '((22 5 "leaf" t))))
+      ;; The function that only the server knows can be asked about too.
+      (should (equal (viz-tests--server-calls index "lsp::app.py::missed:12" 'outgoing)
+                     '((13 12 "leaf" t))))
+      ;; Nothing to add: no answer in time, a file without a server, a file
+      ;; that is gone, an external function, and a buffer whose lines are not
+      ;; those of the scan.
+      (should-not (viz-tests--server-calls index "init" 'incoming))
+      (should-not (viz-tests--server-calls index "helper" 'outgoing))
+      (should-not (viz-tests--server-calls index "ghost" 'outgoing))
+      (should-not (viz-tests--server-calls index "print" 'outgoing))
+      (should-not (seq-filter (lambda (buffer)
+                                (string-prefix-p " *viz-eglot*" (buffer-name buffer)))
+                              (buffer-list)))
+      (insert "# unsaved\n")
+      (should-not (viz-tests--server-calls index "entry" 'outgoing)))))
+
+(ert-deftest viz-eglot-points-the-server-at-the-name ()
+  "The position that is sent to the server is that of the declared name."
+  (viz-tests--with-dir dir
+    (let ((file (viz-tests--write
+                 (expand-file-name "a.cpp" dir)
+                 "static int\n"
+                 "knr_style(int x) { return x; }\n"
+                 "Widget::Widget() {}\n"
+                 "struct node *node(int v) { return nullptr; }\n"
+                 "/* 🚀 */ void café() {}\n"
+                 "class X { get get() { return 1; } };\n"
+                 "MACRO(x) int macro(int x) { return x; }\n")))
+      (pcase-dolist (`(,name ,line ,end ,want . ,column)
+                     '(("knr_style" 1 2 (1 0))    ; the name is on the next line
+                       ("Widget" 3 3 (2 8))       ; not the class before `::'
+                       ("node" 4 4 (3 13))        ; not the type of the same name
+                       ("café" 5 5 (4 14))        ; in UTF-16 units
+                       ("café" 5 5 (4 16) . eglot-utf-8-linepos)
+                       ("get" 6 6 (5 14))         ; not the keyword of the same name
+                       ("macro" 7 7 (6 13))       ; not MACRO
+                       ("<module>" 1 7 nil)
+                       ("not_here" 3 3 nil)       ; the line is another one now
+                       ("Widget" 30 30 nil)))     ; the file is shorter now
+        (should (equal (list name
+                             (viz-eglot--with-files
+                               (viz-eglot--position
+                                file
+                                (viz-node-create :name name :line line :end-line end
+                                                 :col 1)
+                                (or column #'eglot-utf-16-linepos))))
+                       (list name (and want (list :line (car want)
+                                                  :character (cadr want))))))))))
+
+(ert-deftest viz-tree-shows-the-calls-of-the-server ()
+  (skip-unless (executable-find "python3"))
+  (viz-tests--with-server dir
+    (let* ((with-server '(" viz [Outgoing] (4)" "▾ entry  app.py:4"
+                          "  ▸ leaf ×2 [LSP]  app.py:1" "  • missed [LSP]  app.py:12"
+                          "  • Svc.__init__ [LSP]  app.py:9"))
+           (with-missed '(" viz [Outgoing] (5)" "▾ entry  app.py:4"
+                          "  ▸ leaf ×2 [LSP]  app.py:1" "  ▾ missed [LSP]  app.py:12"
+                          "    ▸ leaf [LSP]  app.py:1" "  • Svc.__init__ [LSP]  app.py:9"))
+           (shows (lambda (tree)
+                    (viz-tests--wait (lambda () (equal (viz-tests--tree) tree)) 5)))
+           (stays (lambda (tree)
+                    "TREE comes to show, and no later answer changes it."
+                    (and (funcall shows tree)
+                         (not (viz-tests--wait
+                               (lambda () (not (equal (viz-tests--tree) tree)))
+                               0.5))))))
+      ;; The only root is expanded, so the server is asked about it.
+      (viz-tests--open #'viz dir)
+      (should (funcall shows with-server))
+      ;; The scan does not know missed at all.  The server knows its calls,
+      ;; and the row that the user wanted expanded expands with the answer.
+      (viz-tests--keys "j j l")
+      (should (funcall shows with-missed))
+      ;; After a refresh the server is asked again, also about the row that
+      ;; only the server knows.
+      (viz-tests--refresh)
+      (should (funcall shows with-missed))
+      ;; A row that the user left before its answer stays collapsed.
+      (viz-tests--keys "M-< j j j j l h")
+      (should (funcall stays (append (butlast with-missed)
+                                     '("  ▸ Svc.__init__ [LSP]  app.py:9"))))
+      ;; So does a row whose answer comes after a change of direction and
+      ;; back, which collapses every row but the root.
+      (viz-tests--refresh)
+      (should (funcall shows with-missed))
+      (viz-tests--keys "M-< j j j j l i o")
+      (should (funcall stays '(" viz [Outgoing] (4)" "▾ entry  app.py:4"
+                               "  ▸ leaf ×2 [LSP]  app.py:1"
+                               "  ▸ missed [LSP]  app.py:12"
+                               "  ▸ Svc.__init__ [LSP]  app.py:9")))
+      ;; An answer that has nothing to add leaves the calls of the scan.
+      (viz-tests--keys "j l")
+      (should (funcall stays '(" viz [Outgoing] (5)" "▾ entry  app.py:4"
+                               "  ▾ leaf ×2 [LSP]  app.py:1"
+                               "    • helper ~  lib/util.zz:3"
+                               "  ▸ missed [LSP]  app.py:12"
+                               "  ▸ Svc.__init__ [LSP]  app.py:9")))
+      ;; A redraw for an answer leaves the preview where the user put it.
+      (viz-tests--keys "q")
+      (viz-tests--open #'viz dir)
+      (with-selected-window (get-buffer-window "*viz-preview*")
+        (goto-char (point-max)))
+      (should (funcall shows with-server))
+      (should (= (window-point (get-buffer-window "*viz-preview*"))
+                 (with-current-buffer "*viz-preview*" (point-max))))
+      ;; Without the option, the tree shows the scan alone.
+      (viz-tests--keys "q")
+      (let ((viz-lsp nil))
+        (viz-tests--open #'viz dir)
+        (should (funcall stays '(" viz [Outgoing] (2)" "▾ entry  app.py:4"
+                                 "  ▸ leaf ~  app.py:1")))))))
+
+(ert-deftest viz-loads-without-eglot ()
+  "The package does not load eglot: only a user of eglot pays for it."
+  (with-temp-buffer
+    (call-process (expand-file-name invocation-name invocation-directory) nil t nil
+                  "--batch" "-Q" "-L" (expand-file-name "emacs" viz-tests--repo)
+                  "--eval" "(progn (require 'viz) (princ (list (featurep 'eglot) \
+(featurep 'viz-eglot) (boundp 'viz-lsp-timeout))))")
+    (should (equal (buffer-string) "(nil nil t)"))))
 
 (provide 'viz-tests)
 ;;; viz-tests.el ends here

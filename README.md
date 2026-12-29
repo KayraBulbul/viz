@@ -208,6 +208,8 @@ Set these with `setq`, or with `M-x customize-group RET viz` once the package is
 (setq viz-bin nil             ; path to the viz binary
       viz-cache t             ; reuse the on-disk graph cache
       viz-show-external nil   ; show external and unresolved calls
+      viz-lsp t               ; add the language server's calls on expand
+      viz-lsp-timeout 0.8     ; seconds
       viz-scan-timeout 30     ; seconds
       viz-tree-width 0.42     ; share of the frame's width given to the tree
       viz-root-markers '(".git" "Cargo.toml" "go.mod" "package.json"
@@ -217,7 +219,7 @@ Set these with `setq`, or with `M-x customize-group RET viz` once the package is
 
 Colors come from the `viz-*` faces, which inherit from standard faces.
 
-The Emacs package does not ask a language server for calls yet.
+When [eglot](https://www.gnu.org/software/emacs/manual/html_mono/eglot.html) runs a language server for the file of a function, viz asks that server for calls when you expand the function, as the Neovim plugin does. Those calls are tagged `[LSP]`.
 
 ## CLI
 
