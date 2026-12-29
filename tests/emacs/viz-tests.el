@@ -1265,5 +1265,77 @@ of the function at its other end."
                        (list name (and want (list :line (car want)
                                                   :character (cadr want))))))))))
 
+(ert-deftest viz-tree-shows-the-calls-of-the-server ()
+  (skip-unless (executable-find "python3"))
+  (viz-tests--with-server dir
+    (let* ((with-server '(" viz [Outgoing] (4)" "▾ entry  app.py:4"
+                          "  ▸ leaf ×2 [LSP]  app.py:1" "  • missed [LSP]  app.py:12"
+                          "  • Svc.__init__ [LSP]  app.py:9"))
+           (with-missed '(" viz [Outgoing] (5)" "▾ entry  app.py:4"
+                          "  ▸ leaf ×2 [LSP]  app.py:1" "  ▾ missed [LSP]  app.py:12"
+                          "    ▸ leaf [LSP]  app.py:1" "  • Svc.__init__ [LSP]  app.py:9"))
+           (shows (lambda (tree)
+                    (viz-tests--wait (lambda () (equal (viz-tests--tree) tree)) 5)))
+           (stays (lambda (tree)
+                    "TREE comes to show, and no later answer changes it."
+                    (and (funcall shows tree)
+                         (not (viz-tests--wait
+                               (lambda () (not (equal (viz-tests--tree) tree)))
+                               0.5))))))
+      ;; The only root is expanded, so the server is asked about it.
+      (viz-tests--open #'viz dir)
+      (should (funcall shows with-server))
+      ;; The scan does not know missed at all.  The server knows its calls,
+      ;; and the row that the user wanted expanded expands with the answer.
+      (viz-tests--keys "j j l")
+      (should (funcall shows with-missed))
+      ;; After a refresh the server is asked again, also about the row that
+      ;; only the server knows.
+      (viz-tests--refresh)
+      (should (funcall shows with-missed))
+      ;; A row that the user left before its answer stays collapsed.
+      (viz-tests--keys "M-< j j j j l h")
+      (should (funcall stays (append (butlast with-missed)
+                                     '("  ▸ Svc.__init__ [LSP]  app.py:9"))))
+      ;; So does a row whose answer comes after a change of direction and
+      ;; back, which collapses every row but the root.
+      (viz-tests--refresh)
+      (should (funcall shows with-missed))
+      (viz-tests--keys "M-< j j j j l i o")
+      (should (funcall stays '(" viz [Outgoing] (4)" "▾ entry  app.py:4"
+                               "  ▸ leaf ×2 [LSP]  app.py:1"
+                               "  ▸ missed [LSP]  app.py:12"
+                               "  ▸ Svc.__init__ [LSP]  app.py:9")))
+      ;; An answer that has nothing to add leaves the calls of the scan.
+      (viz-tests--keys "j l")
+      (should (funcall stays '(" viz [Outgoing] (5)" "▾ entry  app.py:4"
+                               "  ▾ leaf ×2 [LSP]  app.py:1"
+                               "    • helper ~  lib/util.zz:3"
+                               "  ▸ missed [LSP]  app.py:12"
+                               "  ▸ Svc.__init__ [LSP]  app.py:9")))
+      ;; A redraw for an answer leaves the preview where the user put it.
+      (viz-tests--keys "q")
+      (viz-tests--open #'viz dir)
+      (with-selected-window (get-buffer-window "*viz-preview*")
+        (goto-char (point-max)))
+      (should (funcall shows with-server))
+      (should (= (window-point (get-buffer-window "*viz-preview*"))
+                 (with-current-buffer "*viz-preview*" (point-max))))
+      ;; Without the option, the tree shows the scan alone.
+      (viz-tests--keys "q")
+      (let ((viz-lsp nil))
+        (viz-tests--open #'viz dir)
+        (should (funcall stays '(" viz [Outgoing] (2)" "▾ entry  app.py:4"
+                                 "  ▸ leaf ~  app.py:1")))))))
+
+(ert-deftest viz-loads-without-eglot ()
+  "The package does not load eglot: only a user of eglot pays for it."
+  (with-temp-buffer
+    (call-process (expand-file-name invocation-name invocation-directory) nil t nil
+                  "--batch" "-Q" "-L" (expand-file-name "emacs" viz-tests--repo)
+                  "--eval" "(progn (require 'viz) (princ (list (featurep 'eglot) \
+(featurep 'viz-eglot) (boundp 'viz-lsp-timeout))))")
+    (should (equal (buffer-string) "(nil nil t)"))))
+
 (provide 'viz-tests)
 ;;; viz-tests.el ends here

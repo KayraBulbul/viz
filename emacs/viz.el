@@ -37,6 +37,12 @@ The preview takes the rest."
   :type 'number
   :group 'viz)
 
+(defcustom viz-lsp t
+  "Whether to ask the language server for the calls of an expanded function.
+That takes eglot, with a server for the file of the function."
+  :type 'boolean
+  :group 'viz)
+
 (defface viz-preview-line '((t :inherit highlight :extend t))
   "Face of the line that the preview points at."
   :group 'viz)
@@ -63,7 +69,7 @@ The preview takes the rest."
   "The overlay on the line that the preview points at.")
 
 (defvar-local viz--shown nil
-  "The row that the preview shows, or t when it shows that there is none.")
+  "What the preview shows: where a row leads to and its name, or the filter.")
 
 (defvar-local viz--file nil
   "The file whose text is in the preview.")
@@ -73,6 +79,11 @@ The preview takes the rest."
 
 (defvar-local viz--refreshing nil
   "Non-nil while a scan runs that will refresh this tree.")
+
+(defvar-local viz--asked nil
+  "What the language server was asked, as (OUTGOING . INCOMING).
+Each is a table from a node to t once the answer is in, and before that
+to (pending . PATHS) with the rows to expand when the answer has calls.")
 
 ;;; Rows in the buffer
 
@@ -112,6 +123,74 @@ which makes CALL-SITE non-nil."
   (insert (mapconcat (lambda (row)
                        (propertize (viz-tree-row-text row) 'viz-row row))
                      rows "\n")))
+
+(declare-function viz-eglot-calls "viz-eglot")
+
+(defun viz--call-in-tree (buffer function)
+  "Call FUNCTION in the tree BUFFER, if it lives.
+In its window when it has one, where point is the one the user sees."
+  (when (buffer-live-p buffer)
+    (if-let* ((window (get-buffer-window buffer t)))
+        (with-selected-window window
+          (funcall function))
+      (with-current-buffer buffer
+        (funcall function)))))
+
+(defun viz--asked (row)
+  "Return (TABLE . STATE): what the language server was asked about ROW.
+TABLE is the one of `viz--asked' for the direction of the tree."
+  (let ((table (if (eq (viz-tree-mode viz--tree) 'incoming)
+                   (cdr viz--asked)
+                 (car viz--asked))))
+    (cons table (gethash (viz-row-node row) table))))
+
+(defun viz--ask (row &optional expand)
+  "Ask the language server for the calls of the function of ROW, once.
+With EXPAND, the user wants ROW expanded: ask again after an answer that
+had nothing to add, and expand ROW when the answer has calls."
+  (pcase-let* ((tree viz--tree)
+               (index (viz-tree-index tree))
+               (mode (viz-tree-mode tree))
+               (node (viz-row-node row))
+               (buffer (current-buffer))
+               (`(,table . ,state) (viz--asked row)))
+    (when (and viz-lsp (featurep 'eglot)
+               (viz-node-file node)
+               (not (viz-row-cycle row))
+               (not (gethash node (viz-tree-lsp tree mode))))
+      (cond
+       ((consp state)
+        (when expand
+          (push (viz-row-path row) (cdr state))))
+       ((and state (not expand)))
+       (t
+        (require 'viz-eglot)
+        (puthash node (list 'pending (and expand (viz-row-path row))) table)
+        (viz-eglot-calls
+         index node mode
+         (lambda (edges)
+           (viz--call-in-tree
+            buffer
+            (lambda ()
+              ;; A refresh in between made this an answer about an old scan.
+              (when (eq index (viz-tree-index viz--tree))
+                (let ((paths (cdr (gethash node table))))
+                  (puthash node t table)
+                  (when edges
+                    (puthash node edges (viz-tree-lsp tree mode))
+                    (when (eq mode (viz-tree-mode tree))
+                      (dolist (path (delq nil paths))
+                        (puthash path t (viz-tree-expanded tree))))
+                    ;; New calls can change the rows anywhere.
+                    (viz--render)))))))))))))
+
+(defun viz--ask-rows (rows)
+  "Ask the language server about those of ROWS that the user expanded.
+That includes a row that shows no calls now: its calls may have come
+from the server before a refresh."
+  (dolist (row rows)
+    (when (gethash (viz-row-path row) (viz-tree-expanded viz--tree))
+      (viz--ask row))))
 
 (defun viz--update ()
   "Show the state of the tree in the header line, and the row at point."
@@ -154,14 +233,15 @@ or else stay on the line.  When WHERE is t, go to the first row."
           (goto-char (prop-match-beginning match))
         (forward-line (1- line))
         (goto-char (pos-bol))))
-    (setq viz--shown nil)
-    (viz--update)))
+    (viz--update)
+    (viz--ask-rows rows)))
 
 (defun viz--redraw-row ()
   "Draw the row at point and the rows below it again."
-  (let ((row (viz--row))
-        (start (pos-bol))
-        (end (pos-eol)))
+  (let* ((row (viz--row))
+         (rows (viz-tree-rows viz--tree row))
+         (start (pos-bol))
+         (end (pos-eol)))
     (while (and (< end (point-max))
                 (> (viz-row-depth (get-text-property (1+ end) 'viz-row))
                    (viz-row-depth row)))
@@ -170,9 +250,10 @@ or else stay on the line.  When WHERE is t, go to the first row."
     (with-silent-modifications
       (delete-region start end)
       (goto-char start)
-      (viz--insert (viz-tree-rows viz--tree row)))
+      (viz--insert rows))
     (goto-char start)
-    (viz--update)))
+    (viz--update)
+    (viz--ask-rows rows)))
 
 ;;; Preview
 
@@ -202,7 +283,7 @@ or else stay on the line.  When WHERE is t, go to the first row."
 SUFFIX is added to the header line."
   (let* ((path (expand-file-name file (viz-index-root (viz-tree-index viz--tree))))
          (overlay viz--overlay)
-         (window (get-buffer-window viz--preview))
+         (window (get-buffer-window viz--preview t))
          (load (not (equal path viz--file)))
          ;; Unsaved text is what the user will see after a jump.
          (visiting (find-buffer-visiting path))
@@ -251,10 +332,14 @@ SUFFIX is added to the header line."
 
 (defun viz--preview-row ()
   "Show the source that the row at point leads to in the preview."
-  (let ((row (viz--row)))
-    (unless (or (eq viz--shown (or row t))
+  (let* ((row (viz--row))
+         ;; A redraw makes new rows for the same place: the preview stays.
+         (shows (if row
+                    (list 'row (viz--target row) (viz-node-qname (viz-row-node row)))
+                  (list 'none (viz-tree-filter viz--tree)))))
+    (unless (or (equal viz--shown shows)
                 (not (buffer-live-p viz--preview)))
-      (setq viz--shown (or row t))
+      (setq viz--shown shows)
       (condition-case err
           (pcase (and row (viz--target row))
             (`(,file ,line ,_ ,call-site)
@@ -278,34 +363,54 @@ SUFFIX is added to the header line."
 
 ;;; Commands in the tree
 
+(defun viz--forget (row)
+  "Forget that an answer of the language server was to expand ROW."
+  (pcase-let ((`(,_table . ,state) (viz--asked row)))
+    (when (consp state)
+      (setcdr state (delete (viz-row-path row) (cdr state))))))
+
 (defun viz-toggle ()
   "Expand or collapse the function at point."
   (interactive nil viz-mode)
-  (when-let* ((row (viz--row))
-              ((viz-tree-set-expanded viz--tree row (not (viz-row-expanded row)))))
-    (viz--redraw-row)))
+  (when-let* ((row (viz--row)))
+    (if (viz-row-expanded row)
+        (viz--forget row)
+      ;; A language server may know calls where the scan found none.
+      (viz--ask row t))
+    (when (viz-tree-set-expanded viz--tree row (not (viz-row-expanded row)))
+      (viz--redraw-row))))
 
 (defun viz-collapse ()
   "Collapse the function at point, or go to the one above it in the tree."
   (interactive nil viz-mode)
   (when-let* ((row (viz--row)))
+    (viz--forget row)
     (if (viz-tree-set-expanded viz--tree row nil)
         (viz--redraw-row)
       (when (> (viz-row-depth row) 0)
         (while (>= (viz-row-depth (progn (forward-line -1) (viz--row)))
                    (viz-row-depth row)))))))
 
+(defun viz--set-mode (mode)
+  "Show the calls of the tree in the direction MODE."
+  (when (viz-tree-set-mode viz--tree mode)
+    ;; Every row is collapsed now, so no answer is to expand one.
+    (dolist (table (list (car viz--asked) (cdr viz--asked)))
+      (maphash (lambda (_node state)
+                 (when (consp state)
+                   (setcdr state nil)))
+               table))
+    (viz--render t)))
+
 (defun viz-outgoing ()
   "Show the calls that each function makes."
   (interactive nil viz-mode)
-  (when (viz-tree-set-mode viz--tree 'outgoing)
-    (viz--render t)))
+  (viz--set-mode 'outgoing))
 
 (defun viz-incoming ()
   "Show the callers of each function."
   (interactive nil viz-mode)
-  (when (viz-tree-set-mode viz--tree 'incoming)
-    (viz--render t)))
+  (viz--set-mode 'incoming))
 
 (defun viz-toggle-external ()
   "Show or hide the external and unresolved calls."
@@ -449,6 +554,7 @@ ROOTS are the nodes to start from, or nil for the entry points."
     (setq viz--tree (viz-tree-create index :roots roots
                                      :show-external viz-show-external)
           viz--windows windows
+          viz--asked (cons (make-hash-table :test 'eq) (make-hash-table :test 'eq))
           viz--preview preview
           viz--overlay (make-overlay 1 1 preview)
           default-directory (file-name-as-directory (viz-index-root index)))
@@ -538,13 +644,7 @@ Expanded rows stay expanded.  Without a tree, open one."
                (viz-index-root (viz-tree-index viz--tree))
                (lambda (err index)
                  (setq viz--scan nil)
-                 (when (buffer-live-p buffer)
-                   ;; In its window, where point is the one that the user sees.
-                   (if-let* ((window (get-buffer-window buffer t)))
-                       (with-selected-window window
-                         (viz--refreshed err index))
-                     (with-current-buffer buffer
-                       (viz--refreshed err index)))))))
+                 (viz--call-in-tree buffer (lambda () (viz--refreshed err index))))))
         (setq viz--refreshing t)
         (viz--update))
     (viz)))
@@ -558,9 +658,12 @@ Expanded rows stay expanded.  Without a tree, open one."
     (let ((roots (viz-tree-roots viz--tree))
           (path (viz-tree-update viz--tree index
                                  (and (viz--row) (viz-row-path (viz--row))))))
-      ;; The files may have changed too.
+      ;; The files may have changed too, and the language server is asked
+      ;; again about the new scan.
       (setq viz--file nil
             viz--shown nil)
+      (clrhash (car viz--asked))
+      (clrhash (cdr viz--asked))
       (viz--render path)
       (when (and roots (not (viz-tree-roots viz--tree)))
         (message "viz: the function of this tree is gone; showing the entry points")))))

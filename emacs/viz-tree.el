@@ -46,9 +46,12 @@
   "What the tree of INDEX shows.
 MODE is `outgoing' or `incoming'.  ROOTS are the nodes the tree was
 opened at, or nil for the entry points of the project.  EXPANDED holds
-the paths of the expanded rows."
+the paths of the expanded rows.  LSP-OUT and LSP-IN map a node to its
+edges with the calls of a language server merged in."
   index (mode 'outgoing) show-external (filter "") roots
-  (expanded (make-hash-table :test 'equal)))
+  (expanded (make-hash-table :test 'equal))
+  (lsp-out (make-hash-table :test 'eq))
+  (lsp-in (make-hash-table :test 'eq)))
 
 (cl-defstruct (viz-row (:constructor viz-row--create) (:copier nil))
   "A line of the tree: NODE, reached from the row PARENT over EDGE.
@@ -70,9 +73,15 @@ its ancestors, nearest first."
     (and (or (viz-tree-show-external tree) (not (viz-node-external node)))
          node)))
 
+(defun viz-tree-lsp (tree mode)
+  "Return the table of TREE with the edges of a language server for MODE."
+  (if (eq mode 'incoming) (viz-tree-lsp-in tree) (viz-tree-lsp-out tree)))
+
 (defun viz-tree--edges (tree node &optional unsorted)
-  "Return the calls of NODE in the direction of TREE, sorted unless UNSORTED."
-  (viz-cli-edges (viz-tree-index tree) node (viz-tree-mode tree) unsorted))
+  "Return the calls of NODE in the direction of TREE, sorted unless UNSORTED.
+Those of a language server come in place of the scan's."
+  (or (gethash node (viz-tree-lsp tree (viz-tree-mode tree)))
+      (viz-cli-edges (viz-tree-index tree) node (viz-tree-mode tree) unsorted)))
 
 (defun viz-tree--edge-rank (edge)
   "Return a list that sorts EDGE before the edges that say less about a call.
@@ -137,7 +146,8 @@ They come in the order of a breadth-first walk."
 (defun viz-tree--matching (tree matches)
   "Return the nodes of TREE's whole index that satisfy MATCHES.
 Entry points come first, then the other functions of the project by
-file, then the nodes that are in no file, by name."
+file, then the remaining nodes by name: the external ones, and those
+that a language server added."
   (let* ((index (viz-tree-index tree))
          (seen (make-hash-table :test 'eq))
          found rest)
@@ -367,9 +377,18 @@ Return what PATH, the path of a row, is in INDEX, or nil."
          (remap-path (lambda (path)
                        (let ((ids (mapcar
                                    (lambda (id)
-                                     (when-let* ((node (gethash id (viz-index-nodes old)))
-                                                 (new (funcall remap node)))
-                                       (viz-node-id new)))
+                                     (let* ((node (gethash id (viz-index-nodes old)))
+                                            (new (and node (funcall remap node))))
+                                       ;; A node that a language server added
+                                       ;; comes back under its id once the
+                                       ;; server is asked again.  Until then it
+                                       ;; is no node that the scan knew before.
+                                       (if (and (string-prefix-p "lsp::" id)
+                                                (or (null new)
+                                                    (gethash (viz-node-id new)
+                                                             (viz-index-nodes old))))
+                                           id
+                                         (and new (viz-node-id new)))))
                                    path)))
                          (and ids (not (memq nil ids)) ids))))
          (expanded (make-hash-table :test 'equal)))
@@ -379,6 +398,8 @@ Return what PATH, the path of a row, is in INDEX, or nil."
              (viz-tree-expanded tree))
     (setf (viz-tree-index tree) index
           (viz-tree-expanded tree) expanded)
+    (clrhash (viz-tree-lsp-out tree))
+    (clrhash (viz-tree-lsp-in tree))
     (when (viz-tree-roots tree)
       (unless (setf (viz-tree-roots tree)
                     (delete-dups (delq nil (mapcar remap (viz-tree-roots tree)))))
